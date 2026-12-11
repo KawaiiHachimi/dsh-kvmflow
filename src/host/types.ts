@@ -210,6 +210,8 @@ export interface RunAwaiting {
   /** Node the run is stopped at. */
   nodeId?: string;
   actions: string[];
+  /** Nodes in the actual graph that is awaiting an operator, including a nested workflow. */
+  jumpTargets?: Array<{ id: string; name: string }>;
   /** For `route`: connected ports the operator may send the run through. */
   routes?: string[];
   /** For `choose`: the options of a human node. */
@@ -264,6 +266,8 @@ export interface RunRecord {
   bios?: RunBiosState;
   /** Schema version of the workflow this run executes. */
   schema?: 2;
+  /** Node the run started from when it was not the document's default start. */
+  startNode?: string;
   currentNodeId?: string;
   /** Node-visit trace of a graph run, newest last, capped. */
   trace?: RunTraceEntry[];
@@ -274,6 +278,8 @@ export interface RunRecord {
   visits?: number;
   visionCalls?: number;
   outputs?: Record<string, unknown>;
+  /** Workflow repairs the AI applied while the run was paused. */
+  repairs?: Array<{ at: number; workflowId?: string; nodeId?: string; summary: string; ops: unknown }>;
 }
 
 export interface RunSummary {
@@ -289,6 +295,24 @@ export interface RunSummary {
   currentStepIndex: number;
   totalSteps: number;
 }
+
+/** Panel-wide preferences stored in settings.json. */
+export interface FlowSettings {
+  /** When a run waits for a human and nobody answers in time, let the vision model pick the next step. */
+  aiAutoDecide: boolean;
+  /** When a run pauses, let the model patch the workflow so the next run does not hit the same problem. */
+  aiAutoRepair: boolean;
+  /** Seconds of silence before the AI decides. */
+  aiDecideAfterSec: number;
+  /** Preserve the preference of older installations when unrelated settings are saved. */
+  nodeStyle?: 'border' | 'tint';
+  /** Optional global vision model for runs that do not pin one on the workflow. */
+  defaultModel?: { provider: string; model: string };
+  /** Optional reasoning effort for vision calls (empty = follow the model's default). */
+  reasoningEffort?: string;
+}
+
+export const DEFAULT_SETTINGS: FlowSettings = { aiAutoDecide: false, aiAutoRepair: true, aiDecideAfterSec: 10 };
 
 export interface ServerState {
   dataDir: string;
@@ -307,4 +331,5 @@ export interface ServerState {
   activeRun?: RunRecord;
   recentRuns: RunSummary[];
   biosArmed?: boolean;
+  settings?: FlowSettings;
 }

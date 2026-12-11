@@ -114,7 +114,7 @@ export class FlowService {
       // A new workflow keeps the creation time normalization assigned.
     }
     const path = await this.store.saveFlow(document);
-    if (input.layout !== undefined) await this.store.saveLayout(id, this.pruneLayout(document, input.layout));
+    if (input.layout !== undefined) await this.writeLayout(document, input.layout);
     return { ...(await this.view(id)), path };
   }
 
@@ -240,13 +240,26 @@ export class FlowService {
    */
   async saveLayout(id: string, layout: FlowLayout): Promise<void> {
     const document = await this.store.loadFlow(id);
-    await this.store.saveLayout(id, this.pruneLayout(document, layout));
+    await this.writeLayout(document, layout);
+  }
+
+  // Older clients may send a partial or empty sidecar. Retain saved coordinates
+  // for surviving nodes and use the normal layout only for genuinely new nodes.
+  private async writeLayout(document: FlowDocument, layout: FlowLayout): Promise<void> {
+    const valid = this.pruneLayout(document, layout);
+    if (Object.keys(document.nodes).length === Object.keys(valid.nodes).length) {
+      await this.store.saveLayout(document.id, valid);
+      return;
+    }
+    const stored = await this.store.readLayout(document.id);
+    const merged = { ...valid, nodes: { ...stored?.nodes, ...valid.nodes } };
+    await this.store.saveLayout(document.id, toGraph(document, merged).layout);
   }
 
   private pruneLayout(document: FlowDocument, layout: FlowLayout): FlowLayout {
     const nodes: FlowLayout['nodes'] = {};
     for (const [id, point] of Object.entries(layout.nodes ?? {})) {
-      if (Object.hasOwn(document.nodes, id)) nodes[id] = point;
+      if (Object.hasOwn(document.nodes, id) && Number.isFinite(point?.x) && Number.isFinite(point?.y)) nodes[id] = point;
     }
     return { version: layout.version ?? 1, nodes };
   }

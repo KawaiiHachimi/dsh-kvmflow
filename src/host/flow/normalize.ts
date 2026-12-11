@@ -597,7 +597,7 @@ export function normalizeFlow(
     ...(typeof input.deviceId === 'string' && input.deviceId !== '' ? { deviceId: input.deviceId } : {}),
     ...(typeof input.sourceRecording === 'string' && input.sourceRecording !== '' ? { sourceRecording: input.sourceRecording } : {}),
     createdAt: options.createdAt ?? asNumber(input.createdAt, now),
-    updatedAt: options.updatedAt ?? now,
+    updatedAt: options.updatedAt ?? asNumber(input.updatedAt, now),
     start,
     inputs: normalizeInputs(input.inputs, collector),
     vars: isRecord(input.vars) ? { ...input.vars } : {},

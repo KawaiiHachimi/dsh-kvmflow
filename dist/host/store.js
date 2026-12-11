@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import { mkdir, readFile, readdir, rm, stat, writeFile, chmod } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, stat, writeFile, chmod, rename } from 'node:fs/promises';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { parseYaml, dumpYaml, YamlError } from './yaml.js';
 import { flowToYaml, looksLikeV1, normalizeFlow, nodeCounts } from './flow/normalize.js';
@@ -10,6 +10,17 @@ import { upgradeV1 } from './flow/convert.js';
 import { analyzeFlow } from './flow/graph.js';
 import { validateEvent } from './linkr.js';
 import { normalizeViewMapping } from './view.js';
+import { DEFAULT_SETTINGS } from './types.js';
+async function writeStateFile(path, text) {
+    const temporary = path + '.' + randomUUID() + '.tmp';
+    try {
+        await writeFile(temporary, text, { flag: 'wx', mode: 0o600 });
+        await rename(temporary, path);
+    }
+    finally {
+        await rm(temporary, { force: true });
+    }
+}
 function newId(prefix) {
     return `${prefix}-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
 }
@@ -648,7 +659,7 @@ export class Store {
         const target = this.workflowPath(document.id);
         const value = flowToYaml(document);
         const yaml = dumpYaml({ ...value, createdAt: document.createdAt, updatedAt: document.updatedAt }, FLOW_HEADER);
-        await writeFile(target, yaml, 'utf8');
+        await writeStateFile(target, yaml);
         const info = await stat(target);
         this.workflowCache.set(document.id, { mtimeMs: info.mtimeMs, summary: flowSummary(document, target, options.upgraded === true) });
         return target;
@@ -677,7 +688,7 @@ export class Store {
                 nodes[key] = { x: Math.round(point.x), y: Math.round(point.y) };
             }
         }
-        await writeFile(this.layoutPath(id), `${JSON.stringify({ version: layout.version ?? 1, nodes }, null, 2)}\n`, 'utf8');
+        await writeStateFile(this.layoutPath(id), `${JSON.stringify({ version: layout.version ?? 1, nodes }, null, 2)}\n`);
     }
     async listWorkflows() {
         let names = [];
@@ -905,6 +916,70 @@ export class Store {
             workflows,
             ...(active.run !== undefined ? { activeRun: active.run } : {}),
             recentRuns: runs,
+            settings: await this.getSettings(),
         };
     }
+    /** Where panel-wide settings are persisted. */
+    get settingsPath() {
+        return join(this.dataDir, 'settings.json');
+    }
+    /** Read panel settings, filling defaults. */
+    async getSettings() {
+        try {
+            const raw = JSON.parse(await readFile(this.settingsPath, 'utf8'));
+            if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+                const defaultModel = raw.defaultModel !== null && typeof raw.defaultModel === 'object' && typeof raw.defaultModel?.provider === 'string' && typeof raw.defaultModel?.model === 'string' && raw.defaultModel.provider !== '' && raw.defaultModel.model !== ''
+                    ? { provider: raw.defaultModel.provider, model: raw.defaultModel.model }
+                    : undefined;
+                const effort = typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.trim() !== '' ? raw.reasoningEffort.trim().slice(0, 32) : '';
+                return {
+                    aiAutoDecide: raw.aiAutoDecide === true,
+                    aiAutoRepair: raw.aiAutoRepair !== false,
+                    aiDecideAfterSec: clampNumber(raw.aiDecideAfterSec, DEFAULT_SETTINGS.aiDecideAfterSec, 3, 600),
+                    ...(raw.nodeStyle === 'tint' || raw.nodeStyle === 'border' ? { nodeStyle: raw.nodeStyle } : {}),
+                    ...(defaultModel === undefined ? {} : { defaultModel }),
+                    ...(effort === '' ? {} : { reasoningEffort: effort }),
+                };
+            }
+        }
+        catch {
+            // Missing or unreadable settings fall back to defaults.
+        }
+        return { ...DEFAULT_SETTINGS };
+    }
+    /** Persist panel settings. */
+    async saveSettings(input) {
+        const raw = input !== null && typeof input === 'object' && !Array.isArray(input) ? input : {};
+        const current = await this.getSettings();
+        let defaultModel = current.defaultModel;
+        if (raw.defaultModel === null)
+            defaultModel = undefined;
+        else if (raw.defaultModel !== undefined && raw.defaultModel !== null && typeof raw.defaultModel === 'object' && !Array.isArray(raw.defaultModel)) {
+            const dm = raw.defaultModel;
+            if (typeof dm.provider === 'string' && typeof dm.model === 'string' && dm.provider.trim() !== '' && dm.model.trim() !== '') {
+                defaultModel = { provider: dm.provider.trim(), model: dm.model.trim() };
+            }
+            else {
+                defaultModel = undefined;
+            }
+        }
+        const effortRaw = raw.reasoningEffort === undefined ? current.reasoningEffort ?? '' : typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim().slice(0, 32) : '';
+        const next = {
+            aiAutoDecide: typeof raw.aiAutoDecide === 'boolean' ? raw.aiAutoDecide : current.aiAutoDecide,
+            aiAutoRepair: typeof raw.aiAutoRepair === 'boolean' ? raw.aiAutoRepair : current.aiAutoRepair,
+            aiDecideAfterSec: raw.aiDecideAfterSec === undefined ? current.aiDecideAfterSec : clampNumber(raw.aiDecideAfterSec, current.aiDecideAfterSec, 3, 600),
+            ...(current.nodeStyle ? { nodeStyle: current.nodeStyle } : {}),
+            ...(defaultModel === undefined ? {} : { defaultModel }),
+            ...(effortRaw === '' ? {} : { reasoningEffort: effortRaw }),
+        };
+        await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+        await writeStateFile(this.settingsPath, JSON.stringify(next, null, 2) + '\n');
+        return next;
+    }
+}
+function clampNumber(value, fallback, min, max) {
+    const number = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN;
+    if (!Number.isFinite(number))
+        return fallback;
+    return Math.min(max, Math.max(min, Math.round(number)));
 }

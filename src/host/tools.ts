@@ -930,11 +930,12 @@ export function registerTools(deps: ToolsDeps): void {
 
   register({
     name: 'kvmflow_run_start',
-    description: 'Start a KVMFlow run of one workflow graph. With armBios enabled (the default when the workflow declares a BIOS prelude), KVMFlow taps the BIOS hotkey before power-on and waits for the video signal, then walks the graph node by node. Pass values for the workflow\'s declared inputs. Only one run may be active.',
+    description: 'Start a KVMFlow run of one workflow graph. With armBios enabled (the default when the workflow declares a BIOS prelude), KVMFlow taps the BIOS hotkey before power-on and waits for the video signal, then walks the graph node by node. Pass startNode to begin in the middle of the graph (for example after a failure or when the target is already partway through). Pass values for the workflow\'s declared inputs. Only one run may be active.',
     parameters: objectSchema({
       workflowId: { type: 'string' },
       deviceId: { type: 'string' },
       armBios: { type: 'boolean', description: 'Run the BIOS prelude when present (default true).' },
+      startNode: { type: 'string', description: 'Node id to begin at instead of the workflow start node.' },
       inputs: { type: 'object', additionalProperties: true, description: 'Values for the workflow inputs, by name.' },
     }, ['workflowId']),
     output: {
@@ -944,6 +945,7 @@ export function registerTools(deps: ToolsDeps): void {
     async execute(args: any) {
       const run = await runner.start(requireString(args?.workflowId, 'workflowId'), optionalString(args?.deviceId), {
         armBios: args?.armBios !== false,
+        ...(optionalString(args?.startNode) === undefined ? {} : { startNode: optionalString(args?.startNode) }),
         ...(isRecord(args?.inputs) ? { inputs: args.inputs } : {}),
       });
       return { run: runForAgent(run) };
@@ -967,12 +969,13 @@ export function registerTools(deps: ToolsDeps): void {
 
   register({
     name: 'kvmflow_run_control',
-    description: 'Control a run. While running: pause or abort. While paused: retry the node, skip along its main path, route through a connected port (port), choose a human-node option (option), finish the run, resume after a pause, confirm_bios, or abort. Use only actions listed in awaiting.actions.',
+    description: 'Control a run. While running: pause or abort. While paused: retry the node, skip along its main path, route through a connected port (port), jump to any node in the workflow (jump + nodeId), choose a human-node option (option), finish the run, resume after a pause, confirm_bios, or abort. Use actions listed in awaiting.actions. For jump, select an id from awaiting.jumpTargets.',
     parameters: objectSchema({
       runId: { type: 'string' },
-      action: { type: 'string', enum: ['pause', 'resume', 'retry', 'skip', 'continue', 'route', 'choose', 'finish', 'abort', 'confirm_bios'] },
+      action: { type: 'string', enum: ['pause', 'resume', 'retry', 'skip', 'continue', 'route', 'choose', 'jump', 'finish', 'abort', 'confirm_bios'] },
       port: { type: 'string', description: 'For route: a port from awaiting.routes.' },
       option: { type: 'string', description: 'For choose: an option name from awaiting.options.' },
+      nodeId: { type: 'string', description: 'For jump: target node id.' },
     }, ['runId', 'action']),
     output: {
       schema: anyObjectSchema(),
@@ -982,6 +985,7 @@ export function registerTools(deps: ToolsDeps): void {
       const run = await runner.control(requireString(args?.runId, 'runId'), requireString(args?.action, 'action') as any, {
         ...(optionalString(args?.port) === undefined ? {} : { port: optionalString(args?.port) }),
         ...(optionalString(args?.option) === undefined ? {} : { option: optionalString(args?.option) }),
+        ...(optionalString(args?.nodeId) === undefined ? {} : { nodeId: optionalString(args?.nodeId) }),
       });
       return { run: runForAgent(run) };
     },

@@ -938,3 +938,130 @@ test('a failed vision call inside a verify is one failed poll, not a failed node
   assert.equal(calls, 2);
   assert.equal(fake.asked.length, 0);
 });
+
+test('interpreter: run(startNode) begins mid-graph; jump decision moves to any node; human jump output routes', async () => {
+  const doc = {
+    version: 2, name: 'j', start: 'a',
+    nodes: {
+      a: { type: 'text', config: { text: 'skipped-first-step' }, next: { next: 'b' } },
+      b: { type: 'click', config: { x: 0.5, y: 0.5 }, verify: { mode: 'vision', prompt: 'shows C', timeoutSec: 1 }, next: { next: 'c' } },
+      c: { type: 'click', config: { x: 0.5, y: 0.5 }, next: { next: 'done' } },
+      done: { type: 'end', config: { result: 'success' } },
+    },
+  };
+  // Starting at b skips a.
+  const fake = fakeHost({});
+  const { document } = normalizeFlow(doc, { fallbackId: 'wf-j' });
+  const state = freshState();
+  const outcome = await new Interpreter(document, fake.host, state).run('b');
+  assert.equal(outcome.result, 'success');
+  assert.deepEqual(state.trace.map(entry => entry.nodeId), ['b', 'c', 'done']);
+  assert.ok(!fake.sent.flat().some(event => event[0] === 'text'));
+
+  // Unknown start node is rejected.
+  await assert.rejects(new Interpreter(document, fake.host, freshState()).run('missing'), /start node .* does not exist/);
+
+  // A failed node without an error port accepts jump.
+  const failing = fakeHost({
+    check: () => ({ passed: false, reason: 'nope', raw: '' }),
+    decisions: [{ action: 'jump', nodeId: 'done' }],
+    screens: ['x', 'y', 'z'],
+  });
+  const st2 = freshState();
+  const doc2 = normalizeFlow({ ...doc, nodes: { ...doc.nodes, b: { ...doc.nodes.b, next: { next: 'a' } } } }, { fallbackId: 'wf-j' });
+  const out2 = await new Interpreter(doc2.document, failing.host, st2).run('b');
+  assert.equal(out2.result, 'success');
+  assert.equal(st2.trace.at(-1).nodeId, 'done');
+});
+
+test('store: settings default aiAutoRepair on and persist edits', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kvmflow-settings-'));
+  try {
+    const store = new Store({ dataDir: dir });
+    const initial = await store.getSettings();
+    assert.equal(initial.aiAutoDecide, false);
+    assert.equal(initial.aiAutoRepair, true);
+    assert.equal(initial.aiDecideAfterSec, 10);
+    assert.equal(initial.nodeStyle, undefined);
+    const saved = await store.saveSettings({ aiAutoDecide: true, aiAutoRepair: false, aiDecideAfterSec: 25, reasoningEffort: 'high', defaultModel: { provider: 'p', model: 'm' } });
+    assert.deepEqual(saved, { aiAutoDecide: true, aiAutoRepair: false, aiDecideAfterSec: 25, reasoningEffort: 'high', defaultModel: { provider: 'p', model: 'm' } });
+    assert.deepEqual(await new Store({ dataDir: dir }).getSettings(), saved);
+    const cleared = await store.saveSettings({ defaultModel: null, reasoningEffort: '' });
+    assert.equal(cleared.defaultModel, undefined);
+    assert.equal(cleared.reasoningEffort, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('layout saves retain manual positions and fill missing coordinates on legacy workflows', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kvmflow-layout-'));
+  try {
+    const store = new Store({ dataDir: dir });
+    store.initSync();
+    const flows = new FlowService(store);
+    const view = await flows.create({ name: 'Layout compatibility' });
+    const { id, nodes } = view.document;
+    const manual = { x: -123, y: 47 };
+    await store.saveLayout(id, { version: 1, nodes: { begin: manual } });
+    const yaml = await store.readWorkflowYaml(id);
+    const savedTime = parseYaml(yaml).updatedAt;
+    assert.equal((await flows.view(id)).document.updatedAt, savedTime);
+    await flows.saveLayout(id, { version: 1, nodes: {} });
+    const repaired = await store.readLayout(id);
+    assert.deepEqual(Object.keys(repaired.nodes).sort(), Object.keys(nodes).sort());
+    assert.deepEqual(repaired.nodes.begin, manual);
+    assert.equal(await store.readWorkflowYaml(id), yaml);
+    await flows.save({ id, document: view.document, layout: { version: 1, nodes: { begin: { x: NaN, y: 0 } } } });
+    assert.deepEqual(await store.readLayout(id), repaired);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Runner repairs the paused subflow, waits for its operator and jumps within that subflow', async () => {
+  const { Runner } = await import('../dist/host/runner.js');
+  const dir = mkdtempSync(join(tmpdir(), 'kvmflow-run-supervisor-'));
+  const store = new Store({ dataDir: dir });
+  store.initSync();
+  const reply = { label: 'unknown', reason: 'wait for the operator', repair: { reason: 'Clarify the prompt',
+    ops: [{ op: 'update_node', id: 'ask', name: 'Operator review' }] } };
+  const services = {
+    attachments: { saveImage: async () => 'test-frame' },
+    llm: { async *stream() { yield { type: 'text-delta', text: JSON.stringify(reply) }; } },
+  };
+  const runner = new Runner({ ctx: { get: key => services[key] }, store,
+    clientFor: () => ({ snapshot: async () => ({ data: jpeg('setup') }), control: async () => {} }) });
+  async function until(predicate) {
+    const timeout = Date.now() + 8000;
+    while (!predicate() && Date.now() < timeout) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(predicate(), 'expected run transition');
+  }
+  try {
+    await store.addDevice({ id: 'test', name: 'Fixture', baseUrl: 'http://fixture.invalid', token: 'fixture' });
+    await store.saveSettings({ aiAutoRepair: true, aiAutoDecide: false, aiDecideAfterSec: 3, defaultModel: { provider: 'fake', model: 'vision' } });
+    const flows = new FlowService(store);
+    await flows.save({ id: 'child', document: { version: 2, start: 'ask', nodes: {
+      ask: { type: 'human', config: { message: 'Review', options: ['yes'] }, next: { yes: 'childDone' } },
+      childDone: { type: 'end', config: { result: 'success' } },
+    } } });
+    await flows.save({ id: 'parent', document: { version: 2, start: 'call', nodes: {
+      call: { type: 'subflow', config: { workflow: 'child' }, next: { success: 'parentDone' } },
+      parentDone: { type: 'end', config: { result: 'success' } },
+    } } });
+    const parentYaml = await store.readWorkflowYaml('parent');
+    const run = await runner.start('parent');
+    await until(() => run.repairs?.length === 1);
+    assert.equal(run.repairs[0].workflowId, 'child');
+    assert.equal(run.status, 'paused');
+    assert.equal((await store.loadFlow('child')).nodes.ask.name, 'Operator review');
+    assert.equal(await store.readWorkflowYaml('parent'), parentYaml);
+    await assert.rejects(runner.control(run.id, 'jump', {nodeId:'parentDone'}), /unavailable at this pause/);
+    await runner.control(run.id, 'jump', {nodeId:'childDone'});
+    await until(() => runner.activeRun() === undefined);
+    assert.equal(run.status, 'succeeded');
+  } finally {
+    runner.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -273,6 +273,7 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
           str(args.deviceId),
           {
             armBios: args.armBios !== false,
+            ...(str(args.startNode) === undefined || str(args.startNode) === '' ? {} : { startNode: str(args.startNode) }),
             ...(isRecord(args.inputs) ? { inputs: args.inputs } : {}),
             ...(vm === undefined ? {} : { visionModel: vm }),
           },
@@ -284,6 +285,11 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         const run = id === undefined ? await deps.runner.latestRun() : await deps.store.getRun(id);
         return { ok: true, value: { run: run ?? null } };
       }
+      case 'run.lastInputs': {
+        const id = str(args.workflowId);
+        if (id === undefined) return fail('kvmflow/INVALID_INPUT', 'workflowId is required');
+        return { ok: true, value: { inputs: deps.runner.rememberedInputs(id) ?? null } };
+      }
       case 'run.control': {
         const id = str(args.id);
         if (id === undefined) return fail('kvmflow/INVALID_INPUT', 'id is required');
@@ -292,8 +298,13 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         const run = await deps.runner.control(id, action as any, {
           ...(str(args.port) === undefined ? {} : { port: str(args.port) }),
           ...(str(args.option) === undefined ? {} : { option: str(args.option) }),
+          ...(str(args.nodeId) === undefined ? {} : { nodeId: str(args.nodeId) }),
         });
         return { ok: true, value: { run } };
+      }
+      case 'settings.set': {
+        const settings = await deps.store.saveSettings(args.settings);
+        return { ok: true, value: { settings } };
       }
       case 'run.list': {
         return { ok: true, value: { runs: await deps.store.listRuns(30) } };

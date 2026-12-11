@@ -6,6 +6,7 @@
  * `/kvmflow` RPC channel.
  */
 import type { FlowUi } from './flow/types';
+import { solarIcons } from './solar-icons';
 
 /**
  * Build the client plugin.
@@ -49,7 +50,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-pill-device { max-width: 10rem; min-width: 0; }
 .kvmflow-pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .kvmflow-head-right .kvmflow-btn { flex: none; }
-.kvmflow-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--dsw-alias-border-l1); margin: 6px 0 12px; }
+.kvmflow-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--dsw-alias-border-l1); margin: 6px 0 12px; position: sticky; top: 0; z-index: 20; background: var(--dsw-alias-bg-base); }
 .kvmflow-tab { appearance: none; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); padding: 6px 10px 7px; font: inherit; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; border-radius: 6px 6px 0 0; }
 @media (hover: hover) {
   .kvmflow-tab:hover { color: var(--dsw-alias-label-primary); background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 70%, transparent); }
@@ -67,7 +68,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 @media (max-width: 980px) { .kvmflow-grid.two { grid-template-columns: minmax(0, 1fr); } }
 .kvmflow-card { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md, 12px); padding: 14px 16px; }
 .kvmflow-card + .kvmflow-card { margin-top: 12px; }
-.kvmflow-card-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-weight: 600; font-size: 13px; margin: 0 0 10px; }
+.kvmflow-card-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-weight: 600; font-size: 13px; margin: 0 0 10px; flex-wrap: nowrap; min-height: 28px; }
 .kvmflow-card-sub { color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 400; }
 .kvmflow-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .kvmflow-col { display: flex; flex-direction: column; gap: 8px; }
@@ -102,7 +103,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); display: inline-block; }
 .kvmflow-dot.on { background: var(--dsw-alias-state-success-primary); }
 .kvmflow-dot.err { background: var(--dsw-alias-state-error-primary); }
-.kvmflow-notice { border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2); border-radius: 8px; padding: 7px 10px; margin-bottom: 10px; font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; line-height: 1.45; }
+.kvmflow-notice { animation: kvmflow-fade-in 0.18s ease; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2); border-radius: 8px; padding: 7px 10px; margin-bottom: 10px; font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; line-height: 1.45; }
 /* The message keeps the row height and wraps; the actions stay one compact row,
    vertically centred against it, so a one-line notice is not top-heavy. */
 .kvmflow-notice > :first-child { flex: 1 1 auto; min-width: 0; }
@@ -112,10 +113,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-screen-wrap { position: relative; background: #000; border-radius: 9px; overflow: hidden; border: 1px solid var(--dsw-alias-border-l1); outline: none; touch-action: none; overscroll-behavior: contain; }
 .kvmflow-screen-wrap:focus { border-color: var(--dsw-alias-brand-primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary) 35%, transparent); }
 .kvmflow-screen-stage { position: relative; display: block; line-height: 0; }
+.kvmflow-screen-stage.kvmflow-screen-pending { aspect-ratio: 16 / 9; background: #000; }
+.kvmflow-screen-stage.kvmflow-screen-pending .kvmflow-screen { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .kvmflow-screen { display: block; width: 100%; height: auto; background: #000; user-select: none; -webkit-user-drag: none; cursor: crosshair; }
 .kvmflow-screen-target { position: absolute; border: 1px dashed color-mix(in srgb, var(--dsw-alias-brand-primary) 75%, transparent); border-radius: 2px; pointer-events: none; box-sizing: border-box; }
 .kvmflow-screen-readout { font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); }
-.kvmflow-screen-empty { aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; color: var(--dsw-alias-label-secondary); font-size: 12px; background: var(--dsw-alias-bg-layer-2); }
+.kvmflow-screen-empty { aspect-ratio: 16 / 9; width: 100%; display: flex; align-items: center; justify-content: center; color: color-mix(in srgb, #fff 55%, transparent); font-size: 12px; background: #000; border-radius: 8px; }
 /* Square icon control that lines up with the text buttons beside it. */
 .kvmflow-icon-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; flex: none; width: var(--kvmflow-control-h); height: var(--kvmflow-control-h); padding: 0; border-radius: 7px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); cursor: pointer; }
 @media (hover: hover) {
@@ -139,6 +142,27 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-step-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kvmflow-step-body { margin-top: 5px; display: flex; flex-direction: column; gap: 4px; }
 .kvmflow-thumb-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.kvmflow-preview { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #000; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l1); cursor: pointer; }
+.kvmflow-rec { display: grid; grid-template-columns: minmax(240px, 290px) minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 860px) { .kvmflow-rec { grid-template-columns: minmax(0, 1fr); } }
+.kvmflow-rec-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.kvmflow-rec-list-item { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 8px 10px; background: var(--dsw-alias-bg-layer-1); cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; transition: border-color 0.12s ease, background-color 0.12s ease; }
+@media (hover: hover) { .kvmflow-rec-list-item:hover { border-color: var(--dsw-alias-border-l2); } }
+.kvmflow-rec-list-item.selected { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-1)); }
+.kvmflow-rec-list-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.kvmflow-rec-list-name { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kvmflow-events { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; max-height: 460px; overflow: auto; }
+.kvmflow-event-row { display: grid; grid-template-columns: 58px 68px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 4px 8px; border-bottom: 1px solid var(--dsw-alias-border-l1); font-size: 11.5px; }
+.kvmflow-event-row:last-child { border-bottom: 0; }
+.kvmflow-event-seq { color: var(--dsw-alias-label-secondary); font-family: var(--ds-font-family-code, ui-monospace, monospace); font-size: 10.5px; }
+.kvmflow-event-kind { display: inline-flex; align-items: center; gap: 4px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
+.kvmflow-event-data { font-family: var(--ds-font-family-code, ui-monospace, monospace); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-primary); }
+.kvmflow-event-shots { display: flex; gap: 4px; align-items: center; }
+.kvmflow-event-shot { width: 54px; height: 30px; object-fit: cover; border-radius: 4px; border: 1px solid var(--dsw-alias-border-l1); cursor: zoom-in; background: #000; }
+.kvmflow-step-shot { cursor: zoom-in; }
+.kvmflow-image-full { display: block; width: 100%; height: auto; max-height: calc(100vh - 160px); object-fit: contain; background: #000; border-radius: 8px; }
+.kvmflow-thumb-empty { width: 54px; height: 30px; border-radius: 4px; border: 1px dashed var(--dsw-alias-border-l1); }
+.kvmflow-thumb.kvmflow-clickable-thumb { cursor: zoom-in; }
 .kvmflow-thumb { width: 170px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l1); display: block; background: #000; }
 .kvmflow-empty { border: 1px dashed var(--dsw-alias-border-l2); border-radius: 9px; padding: 26px; text-align: center; color: var(--dsw-alias-label-secondary); font-size: 12px; }
 .kvmflow-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; font-size: 12px; }
@@ -146,10 +170,11 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-kv dd { margin: 0; }
 .kvmflow-device { border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-sm, 8px); padding: 11px 13px; display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; background: var(--dsw-alias-bg-layer-1); flex-wrap: wrap; min-width: 0; }
 .kvmflow-device > div:first-child { min-width: 0; flex: 1 1 160px; }
-.kvmflow-device.kvmflow-run-item { flex-wrap: nowrap; align-items: center; gap: 8px; padding: 9px 11px; }
-.kvmflow-device.kvmflow-run-item > div:first-child { flex: 1 1 0; min-width: 0; }
-.kvmflow-device.kvmflow-run-item .kvmflow-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.kvmflow-device.kvmflow-run-item > .kvmflow-actions { flex: none; flex-wrap: nowrap; }
+.kvmflow-device.kvmflow-run-item { display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 9px 11px; min-width: 0; max-width: 100%; overflow: hidden; }
+.kvmflow-device.kvmflow-run-item > div:first-child { min-width: 0; max-width: 100%; flex: none; display: flex; flex-direction: column; gap: 2px; overflow: hidden; }
+.kvmflow-device.kvmflow-run-item .kvmflow-device-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; display: block; }
+.kvmflow-device.kvmflow-run-item .kvmflow-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; display: block; }
+.kvmflow-device.kvmflow-run-item > .kvmflow-actions { flex-wrap: wrap; justify-content: flex-start; min-width: 0; }
 .kvmflow-device-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kvmflow-device.selected { border-color: var(--dsw-alias-brand-primary); }
 .kvmflow-device-name { font-weight: 600; min-width: 0; }
@@ -172,6 +197,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-busy { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
 .kvmflow-spinner { width: 10px; height: 10px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 35%, transparent); border-top-color: var(--dsw-alias-brand-primary); animation: kvmflow-spin 0.8s linear infinite; }
 @keyframes kvmflow-spin { to { transform: rotate(360deg); } }
+@keyframes kvmflow-fade-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+@keyframes kvmflow-pop-in { from { opacity: 0; transform: translateY(4px) scale(0.985); } to { opacity: 1; transform: none; } }
+.kvmflow-btn, .kvmflow-icon-btn, .kvmflow-tab, .kvmflow-wf-item, .kvmflow-device { transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease; }
+.kvmflow-preview { transition: opacity 0.15s ease; }
 @media (prefers-reduced-motion: reduce) { .kvmflow-spinner { animation: none; } }
 .kvmflow-thumb-error { display: inline-flex; align-items: center; justify-content: center; width: 130px; height: 74px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-xs, 4px); color: var(--dsw-alias-label-secondary); font-size: 11px; text-align: center; padding: 4px; }
 .kvmflow-confirm { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--dsw-alias-state-warn-primary); flex-wrap: wrap; justify-content: flex-end; }
@@ -179,6 +208,35 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-confirm-text { white-space: nowrap; }
 .kvmflow-root.compact { padding: 12px 14px 40px; }
 .kvmflow-device-select { flex: 0 1 auto; min-width: 7rem; max-width: 18rem; width: auto; }
+
+/* Solar line icons shared by buttons, tabs and cards. */
+.kvmflow-glyph { flex: none; display: block; overflow: visible; }
+.kvmflow-btn.has-icon { gap: 6px; }
+.kvmflow-btn .kvmflow-btn-label { display: inline-flex; align-items: center; gap: 5px; }
+.kvmflow-btn.icon-only { padding: 0 6px; }
+.kvmflow-btn.small.icon-only { width: 24px; padding: 0; }
+.kvmflow-icon-btn-sm { width: 24px; height: 24px; border-radius: 6px; }
+.kvmflow-card-title-main { display: inline-flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
+.kvmflow-card-title-main > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kvmflow-card-title > .kvmflow-actions { flex: none; flex-wrap: nowrap; }
+.kvmflow-card-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--dsw-alias-label-secondary); }
+.kvmflow-notice-msg { display: inline-flex; align-items: flex-start; gap: 8px; }
+.kvmflow-notice-msg > .kvmflow-glyph { margin-top: 2px; }
+.kvmflow-tab .kvmflow-glyph { opacity: 0.8; }
+.kvmflow-tab.active .kvmflow-glyph { opacity: 1; }
+.kvmflow-pill .kvmflow-glyph { flex: none; }
+.kvmflow-dot.brand { background: var(--dsw-alias-brand-primary); }
+.kvmflow-dot.warn { background: var(--dsw-alias-state-warn-primary); }
+.kvmflow-section-title { display: inline-flex; align-items: center; gap: 6px; }
+.kvmflow-inline-icon { display: inline-flex; align-items: center; gap: 6px; }
+.kf-flip-up { display: inline-flex; transform: rotate(180deg); }
+.kvmflow-card-title-main + .kvmflow-actions, .kvmflow-card-title-main { letter-spacing: -0.005em; }
+.kvmflow-tab { font-weight: 500; }
+.kvmflow-tab.active { font-weight: 600; }
+.kvmflow-wf-item-name .kvmflow-glyph { color: var(--dsw-alias-label-secondary); }
+.kvmflow-device-name { display: inline-flex; align-items: center; gap: 6px; }
+.kvmflow-btn.primary .kvmflow-glyph, .kvmflow-btn.danger .kvmflow-glyph { opacity: 0.95; }
+.kvmflow-tag { display: inline-flex; align-items: center; gap: 4px; }
 @container (max-width: 720px) {
   /* The selector already names the device, so the pill's text goes first. */
   .kvmflow-pill-device { display: none; }
@@ -204,17 +262,28 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-tab-badge.alert { color: var(--dsw-alias-state-warn-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 50%, transparent); }
 
 /* Workflows: a narrow list beside a full-height editor. */
-.kvmflow-wf { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 12px; align-items: start; }
-.kvmflow-wf.collapsed { grid-template-columns: minmax(0, 1fr); }
-.kvmflow-wf.collapsed .kvmflow-wf-list { display: none; }
-.kvmflow-wf-list { display: flex; flex-direction: column; gap: 8px; position: sticky; top: 0; max-height: calc(100vh - 170px); overflow: auto; }
+.kvmflow-wf { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 12px; align-items: start; transition: grid-template-columns 0.22s ease, gap 0.22s ease; }
+.kvmflow-wf.collapsed { grid-template-columns: 0 minmax(0, 1fr); gap: 0; }
+.kvmflow-wf.collapsed .kvmflow-wf-list { opacity: 0; pointer-events: none; }
+.kvmflow-wf-list { display: flex; flex-direction: column; gap: 8px; position: sticky; top: 0; max-height: calc(100vh - 170px); overflow: auto; min-width: 0; transition: opacity 0.16s ease; }
+@media (prefers-reduced-motion: reduce) { .kvmflow-wf, .kvmflow-wf-list { transition: none; } }
 .kvmflow-wf-list-head { display: flex; align-items: center; gap: 6px; }
 .kvmflow-wf-list-title { font-weight: 650; flex: 1 1 auto; }
+.kvmflow-search { position: relative; display: flex; align-items: center; }
+.kvmflow-search > .kvmflow-glyph { position: absolute; left: 8px; color: var(--dsw-alias-label-secondary); pointer-events: none; }
+.kvmflow-search > .kvmflow-input { padding-left: 26px; }
 .kvmflow-wf-items { display: flex; flex-direction: column; gap: 6px; }
 .kvmflow-wf-item { border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; padding: 8px 10px; background: var(--dsw-alias-bg-layer-1); cursor: pointer; display: flex; flex-direction: column; gap: 3px; outline: none; }
 .kvmflow-wf-item:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
 @media (hover: hover) { .kvmflow-wf-item:hover { border-color: var(--dsw-alias-border-l2); } }
-.kvmflow-wf-item.selected { border-color: var(--dsw-alias-brand-primary); box-shadow: inset 3px 0 0 var(--dsw-alias-brand-primary); }
+.kvmflow-wf-item.selected { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-1)); }
+.kvmflow-wf-item { position: relative; }
+.kvmflow-wf-item.dragging { opacity: 0.5; }
+.kvmflow-wf-item.drop-before { box-shadow: 0 -2px 0 var(--dsw-alias-brand-primary); }
+.kvmflow-wf-item.drop-after { box-shadow: 0 2px 0 var(--dsw-alias-brand-primary); }
+.kvmflow-wf-handle { position: absolute; left: 2px; top: 50%; transform: translateY(-50%); width: 12px; height: 24px; display: inline-flex; align-items: center; justify-content: center; color: var(--dsw-alias-label-secondary); opacity: 0; cursor: grab; border-radius: 4px; }
+.kvmflow-wf-item:hover .kvmflow-wf-handle, .kvmflow-wf-item.selected .kvmflow-wf-handle { opacity: 0.75; }
+.kvmflow-wf-item { padding-left: 16px; }
 .kvmflow-wf-item-name { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12.5px; min-width: 0; }
 .kvmflow-wf-item-name > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kvmflow-wf-item-meta { font-size: 11px; color: var(--dsw-alias-label-secondary); }
@@ -248,6 +317,18 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-trace-port { color: var(--dsw-alias-brand-primary); white-space: nowrap; }
 .kvmflow-trace-port.err { color: var(--dsw-alias-state-error-primary); }
 .kvmflow-trace-reason { color: var(--dsw-alias-label-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kvmflow-trace-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0 6px; }
+.kvmflow-trace-toolbar .kvmflow-section-title { margin: 0; }
+.kvmflow-trace-filter { width: 200px; max-width: 45%; height: 24px; font-size: 11px; }
+.kvmflow-settings { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 22px; max-width: 560px; }
+.kvmflow-settings-group { display: flex; flex-direction: column; gap: 10px; }
+.kvmflow-settings-group + .kvmflow-settings-group { padding-top: 4px; }
+.kvmflow-settings-group-title { font-size: 12px; font-weight: 650; color: var(--dsw-alias-label-primary); }
+.kvmflow-settings label.kvmflow-checkline { cursor: pointer; align-items: flex-start; line-height: 1.45; }
+.kvmflow-settings label.kvmflow-checkline input { margin-top: 2px; }
+.kvmflow-settings-field { display: flex; flex-direction: column; gap: 4px; max-width: 340px; }
+.kvmflow-settings-field-wide { max-width: 480px; }
+.kvmflow-settings-field > span { font-size: 11px; color: var(--dsw-alias-label-secondary); }
 .kvmflow-trace-focus { border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; padding: 9px 11px; background: var(--dsw-alias-bg-layer-2); display: flex; flex-direction: column; gap: 6px; }
 .kvmflow-pre { margin: 0; font-size: 11px; font-family: var(--ds-font-family-code, ui-monospace, monospace); white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow: auto; }
 @container (max-width: 560px) {
@@ -258,7 +339,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 /* Modal dialog & workflow composer. Portaled to document.body so container-type / sticky / canvas stacking contexts never clip it. */
 .kvmflow-modal-backdrop { --kvmflow-control-h: 28px; position: fixed; inset: 0; z-index: 9999; background: color-mix(in srgb, #000 52%, transparent); display: flex; align-items: center; justify-content: center; padding: 20px; font-size: 13px; line-height: 1.5; color: var(--dsw-alias-label-primary); box-sizing: border-box; }
 .kvmflow-modal-backdrop * { box-sizing: border-box; }
-.kvmflow-modal { width: min(520px, 100%); max-height: calc(100vh - 48px); display: flex; flex-direction: column; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md, 12px); box-shadow: 0 18px 44px color-mix(in srgb, #000 32%, transparent); color: var(--dsw-alias-label-primary); overflow: hidden; }
+.kvmflow-modal { animation: kvmflow-pop-in 0.16s ease; width: min(520px, 100%); max-height: calc(100vh - 48px); display: flex; flex-direction: column; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md, 12px); box-shadow: 0 18px 44px color-mix(in srgb, #000 32%, transparent); color: var(--dsw-alias-label-primary); overflow: hidden; }
 .kvmflow-modal.wide { width: min(760px, 100%); }
 .kvmflow-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 13px 16px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
 .kvmflow-modal-title { font-size: 14px; font-weight: 650; margin: 0; }
@@ -504,6 +585,29 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       return values.filter(Boolean).join(' ');
     }
 
+    /** Solar Linear line icon (CC BY 4.0, 480 Design) rendered with the current text colour. */
+    function Glyph(props: any): any {
+      const shapes: any[] = (solarIcons as any)[props.name] ?? solarIcons.info;
+      const size = typeof props.size === 'number' ? props.size : 15;
+      return h('svg', {
+        className: cn('kvmflow-glyph', props.className),
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+        strokeLinecap: 'round',
+        'aria-hidden': 'true',
+        focusable: 'false',
+      }, shapes.map((shape: any, index: number) => {
+        if (shape.tag === 'circle') return h('circle', { key: index, cx: shape.cx, cy: shape.cy, r: shape.r, fill: shape.fill, stroke: shape.stroke, strokeWidth: shape.strokeWidth });
+        if (shape.tag === 'ellipse') return h('ellipse', { key: index, cx: shape.cx, cy: shape.cy, rx: shape.rx, ry: shape.ry, fill: shape.fill, stroke: shape.stroke, strokeWidth: shape.strokeWidth });
+        return h('path', { key: index, d: shape.d, fill: shape.fill, stroke: shape.stroke, strokeLinejoin: shape.strokeLinejoin, strokeLinecap: shape.strokeLinecap, strokeWidth: shape.strokeWidth });
+      }));
+    }
+    const icon = (name: string, size = 15, className?: string) => h(Glyph, { name, size, className });
+
     // Mirrors src/host/view.ts. The client half cannot import the Host module
     // across the bundle boundary, so the same two formulas live here.
     function isFullFrameMapping(mapping: any): boolean {
@@ -643,18 +747,24 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       for (const key of Object.keys(props)) {
         if (key.startsWith('aria-')) aria[key] = props[key];
       }
+      const iconNode = typeof props.icon === 'string' ? icon(props.icon, props.small ? 13 : 15) : null;
       return h('button', {
         type: 'button',
-        className: cn('kvmflow-btn', props.kind, props.className),
+        className: cn('kvmflow-btn', props.kind, props.className, iconNode !== null && typeof props.children !== 'string' ? '' : '', iconNode !== null ? 'has-icon' : '', props.iconOnly ? 'icon-only' : ''),
         onClick: props.onClick,
         disabled: props.disabled === true,
         title: props.title,
         ...aria,
-      }, props.children);
+      }, iconNode, props.children === undefined || props.children === null ? null : h('span', { className: 'kvmflow-btn-label' }, props.children));
     }
 
     function Pill(props: any): any {
       return h('span', { className: cn('kvmflow-pill', props.tone) }, props.children);
+    }
+    /** Status pill with a small leading dot so tones read even at a glance. */
+    function StatusPill(props: any): any {
+      const tone = props.tone ?? '';
+      return h('span', { className: cn('kvmflow-pill', tone) }, tone === '' ? null : h('span', { className: cn('kvmflow-dot', tone === 'ok' ? 'on' : tone === 'err' ? 'err' : tone === 'warn' ? 'warn' : 'brand') }), props.children);
     }
 
     function Field(props: any): any {
@@ -673,7 +783,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         : props.actions;
       return h('section', { className: cn('kvmflow-card', props.className), style: props.style },
         props.title === undefined ? null : h('h2', { className: 'kvmflow-card-title' },
-          h('span', null, props.title, props.subtitle === undefined ? null : h('span', { className: 'kvmflow-card-sub' }, ` · ${props.subtitle}`)),
+          h('span', { className: 'kvmflow-card-title-main' },
+            typeof props.icon === 'string' ? h('span', { className: 'kvmflow-card-icon' }, icon(props.icon, 15)) : null,
+            h('span', null, props.title, props.subtitle === undefined ? null : h('span', { className: 'kvmflow-card-sub' }, ` · ${props.subtitle}`)),
+          ),
           actions === undefined ? null : h('div', { className: 'kvmflow-actions' }, actions),
         ),
         props.children,
@@ -693,24 +806,24 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 
     function Notice(props: any): any {
       if (props.message === undefined || props.message === null) return null;
+      const toneIcon = props.tone === 'ok' ? 'check' : props.tone === 'err' ? 'bug' : props.tone === 'warn' ? 'idea' : 'info';
       return h('div', {
         className: cn('kvmflow-notice', props.tone),
         role: props.tone === 'err' ? 'alert' : 'status',
       },
-        h('span', null, props.message),
+        h('span', { className: 'kvmflow-notice-msg' }, h(Glyph, { name: toneIcon, size: 15 }), h('span', null, props.message)),
         h('span', { className: 'kvmflow-actions' },
-          props.action === undefined ? null : h('button', {
-            type: 'button',
-            className: 'kvmflow-btn small',
+          props.action === undefined ? null : h(Btn, {
+            small: true,
             onClick: () => { props.action.onClick(); props.onClose(); },
           }, props.action.label),
           h('button', {
             type: 'button',
-            className: 'kvmflow-btn small',
+            className: 'kvmflow-icon-btn kvmflow-icon-btn-sm',
             'aria-label': props.dismissLabel ?? tr('关闭提示', 'Dismiss'),
             title: props.dismissLabel ?? tr('关闭提示', 'Dismiss'),
             onClick: props.onClose,
-          }, '×'),
+          }, icon('close', 13)),
         ),
       );
     }
@@ -749,11 +862,11 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             ),
             h('button', {
               type: 'button',
-              className: 'kvmflow-icon-btn',
+              className: 'kvmflow-icon-btn kvmflow-icon-btn-sm',
               'aria-label': tr('关闭', 'Close'),
               title: tr('关闭', 'Close'),
               onClick: () => props.onClose?.(),
-            }, '×'),
+            }, icon('close', 14)),
           ),
           h('div', { className: 'kvmflow-modal-body' }, props.children),
           props.footer ? h('div', { className: 'kvmflow-modal-foot' }, props.footer) : null,
@@ -771,6 +884,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         h(Btn, {
           kind: props.kind,
           className: props.small ? 'small' : props.className,
+          icon: props.icon ?? (props.kind === 'danger' ? 'trash' : undefined),
           disabled: props.disabled,
           title: props.title,
           onClick: (event: any) => {
@@ -827,6 +941,50 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       }
       if (source === undefined) return h('span', { className: 'kvmflow-hint' }, props.label ?? props.shared.t('载入中…', 'loading…'));
       return h('img', { className: 'kvmflow-thumb', src: source, alt: props.label ?? tr('截图', 'screen capture') });
+    }
+
+    /** Read-only image body for the screenshot lightbox. */
+    function ImageViewer(props: any): any {
+      const [source, setSource] = useState(undefined);
+      const [failed, setFailed] = useState(false);
+      useEffect(() => {
+        let alive = true;
+        setSource(undefined);
+        setFailed(false);
+        props.shared.rpc('image.read', { path: props.path })
+          .then((value: any) => { if (alive) setSource(`data:${value.mediaType};base64,${value.data}`); })
+          .catch(() => { if (alive) setFailed(true); });
+        return () => { alive = false; };
+      }, [props.path]);
+      if (failed) return h('div', { className: 'kvmflow-hint' }, props.shared.t('截图不可用', 'Screenshot unavailable'));
+      if (source === undefined) return h('div', { className: 'kvmflow-hint' }, props.shared.t('载入中…', 'loading…'));
+      return h('img', { className: 'kvmflow-image-full', src: source, alt: props.label ?? props.shared.t('截图', 'screen capture') });
+    }
+
+    /** Clickable screenshot thumbnail that loads a stored JPEG through the image RPC. */
+    function ClickableShot(props: any): any {
+      const [source, setSource] = useState(undefined);
+      const [failed, setFailed] = useState(false);
+      useEffect(() => {
+        let alive = true;
+        setSource(undefined);
+        setFailed(false);
+        if (typeof props.path !== 'string' || props.path === '') return undefined;
+        props.shared.rpc('image.read', { path: props.path })
+          .then((value: any) => { if (alive) setSource(`data:${value.mediaType};base64,${value.data}`); })
+          .catch(() => { if (alive) setFailed(true); });
+        return () => { alive = false; };
+      }, [props.path]);
+      if (typeof props.path !== 'string' || props.path === '') return null;
+      if (failed) return h('span', { className: props.className === 'kvmflow-event-shot' ? 'kvmflow-thumb-empty' : 'kvmflow-thumb-error', title: props.path }, props.className === 'kvmflow-event-shot' ? null : tr('截图不可用', 'Screenshot unavailable'));
+      if (source === undefined) return h('span', { className: props.className === 'kvmflow-event-shot' ? 'kvmflow-thumb-empty kvmflow-thumb-loading' : 'kvmflow-hint' }, props.className === 'kvmflow-event-shot' ? null : tr('载入中…', 'loading…'));
+      return h('img', {
+        className: props.className,
+        src: source,
+        alt: props.label,
+        title: props.label,
+        onClick: (event: any) => { event.stopPropagation(); props.onOpen?.(); },
+      });
     }
 
     /** Human-readable run and step status through the active locale. */
@@ -896,10 +1054,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
     function IconExpand(props: any): any {
       const size = typeof props.size === 'number' ? props.size : 15;
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
-        h('path', { d: 'M4 9V4h5', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
-        h('path', { d: 'M15 4h5v5', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
-        h('path', { d: 'M20 15v5h-5', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
-        h('path', { d: 'M9 20H4v-5', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M4 9V4h5', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M15 4h5v5', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M20 15v5h-5', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M9 20H4v-5', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }),
       );
     }
 
@@ -907,10 +1065,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
     function IconCollapse(props: any): any {
       const size = typeof props.size === 'number' ? props.size : 15;
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
-        h('path', { d: 'M9 4v5H4', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
-        h('path', { d: 'M20 9h-5V4', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
-        h('path', { d: 'M15 20v-5h5', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
-        h('path', { d: 'M4 15h5v5', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M9 4v5H4', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M20 9h-5V4', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M15 20v-5h5', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M4 15h5v5', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }),
       );
     }
 
@@ -966,6 +1124,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         // Drafts live above the tab switch so an unsaved YAML edit or a half-typed
         // step never disappears when the user looks at another tab.
         const [workflowDraft, setWorkflowDraft] = useState({ id: '', yaml: '', dirty: false });
+        // Last run inputs per workflow, kept in page memory only so secrets are never stored.
+        const lastRunInputs = useRef(new Map());
+        const [runPrefill, setRunPrefill] = useState(undefined);
+        const rememberRunInputs = useCallback((workflowId: string, runId: string, inputs: Record<string, unknown>) => {
+          lastRunInputs.current.set(workflowId, { runId, inputs: { ...inputs } });
+        }, []);
         const [recordDraft, setRecordDraft] = useState({ name: '', description: '', stepName: '', stepDesc: '' });
         const [promptFallback, setPromptFallback] = useState('');
         const [logs, setLogs] = useState([]);
@@ -973,12 +1137,14 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const reportDeviceHealth = useCallback((id: string, status: 'ok' | 'err') => {
           if (id === '') return;
           setDeviceHealth((current: Record<string, 'ok' | 'err'>) => (current[id] === status ? current : { ...current, [id]: status }));
+          // A reconnected device invalidates its connection errors: drop them automatically.
+          if (status === 'ok') setNotice((current: any) => (current?.connection === true && (current.tone === 'err' || current.tone === 'warn') ? undefined : current));
         }, []);
         const log = useCallback((kind: 'info' | 'err' | 'warn', message: string) => {
           setLogs(current => [...current.slice(-119), { at: Date.now(), kind, message }]);
         }, []);
-        const notify = useCallback((message: string, tone?: string, action?: { label: string; onClick: () => void }) => {
-          setNotice({ message, tone, ...(action === undefined ? {} : { action }) });
+        const notify = useCallback((message: string, tone?: string, action?: { label: string; onClick: () => void }, meta?: { connection?: boolean }) => {
+          setNotice({ message, tone, ...(action === undefined ? {} : { action }), ...(meta?.connection === true ? { connection: true } : {}) });
           log(tone === 'err' ? 'err' : tone === 'ok' ? 'info' : 'warn', message);
         }, [log]);
         /** Hand one prompt to the agent in a new Session, or surface it for manual copy. */
@@ -1011,6 +1177,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           try {
             const next = await rpc('state');
             setLoadError('');
+            setNotice((current: any) => (current?.backend === true ? undefined : current));
             setState((previous: any) => {
               if (previous === undefined && (next.devices ?? []).length === 0) setTab('devices');
               return next;
@@ -1024,7 +1191,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             // whole panel can render at all, and the polling retry below heals a
             // transient failure without the user reloading the page.
             setLoadError(error?.message ?? String(error));
-            setNotice({ message: error?.message ?? String(error), tone: 'err' });
+            setNotice({ message: error?.message ?? String(error), tone: 'err', backend: true });
           }
         }, [deviceId, setDeviceId]);
         useEffect(() => {
@@ -1032,24 +1199,42 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           const timer = setInterval(() => { void refresh(); }, 4000);
           return () => clearInterval(timer);
         }, [refresh]);
-        const runRpc = useCallback(async (label: string, method: string, params: any = {}) => {
+        const runRpc = useCallback(async (label: string, method: string, params: any = {}, meta?: { connection?: boolean }) => {
           setBusy(label);
           try {
             const value = await rpc(method, params);
             return value;
           } catch (error: any) {
-            notify(error.message ?? String(error), 'err');
+            notify(error.message ?? String(error), 'err', undefined, meta);
             return undefined;
           } finally {
             setBusy('');
           }
         }, [notify]);
+        const requestRerun = useCallback(async (summary: any) => {
+          const value = await runRpc(t('读取执行记录', 'Load run record'), 'run.get', { id: summary.id });
+          if (!value?.run || value.run.id !== summary.id) return;
+          const run = value.run;
+          const remembered = lastRunInputs.current.get(run.workflowId);
+          const fromRecord = Object.fromEntries(Object.entries(run.inputs ?? {})
+            .filter(([, spec]: [string, any]) => spec && spec.secret !== true && spec.value !== undefined && spec.value !== null && spec.value !== '')
+            .map(([name, spec]: [string, any]) => [name, spec.value]));
+          setRunPrefill({
+            token: Date.now(),
+            workflowId: run.workflowId,
+            targetWorkflowId: run.workflowId,
+            inputs: { ...(remembered?.runId === run.id ? remembered.inputs : {}), ...fromRecord },
+            ...(run.startNode ? { startNode: run.startNode } : {}),
+          });
+          setTab('workflows');
+        }, [runRpc, t]);
+
         const probe = useCallback(async (id: string) => {
           if (id === '') {
             notify(t('请先选择设备。', 'Select a device first.'), 'warn');
             return;
           }
-          const value = await runRpc(t('测试连接', 'Test connection'), 'device.probe', { deviceId: id });
+          const value = await runRpc(t('测试连接', 'Test connection'), 'device.probe', { deviceId: id }, { connection: true });
           if (value === undefined) {
             reportDeviceHealth(id, 'err');
             return;
@@ -1058,27 +1243,37 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           const connected = probeValue.video === true || (probeValue.reachable === true && probeValue.authenticated === true);
           reportDeviceHealth(id, connected ? 'ok' : 'err');
           if (probeValue.video === true) notify(t('连接成功，已获取画面信号。', 'Connected; video signal available.'), 'ok');
-          else if (probeValue.reachable === false) notify(t('无法连接设备，请检查地址与网络。', 'Cannot reach the device; check the origin and network.'), 'err');
-          else if (probeValue.authenticated === false) notify(t('设备可达但访问令牌被拒绝。', 'Device reachable but the access token was rejected.'), 'err');
-          else notify(t('设备与令牌有效，但当前没有画面信号（目标机可能未开机）。', 'Device and token are valid, but there is no video signal (the target may be off).'), 'warn');
+          else if (probeValue.reachable === false) notify(t('无法连接设备，请检查地址与网络。', 'Cannot reach the device; check the origin and network.'), 'err', undefined, { connection: true });
+          else if (probeValue.authenticated === false) notify(t('设备可达但访问令牌被拒绝。', 'Device reachable but the access token was rejected.'), 'err', undefined, { connection: true });
+          else notify(t('设备与令牌有效，但当前没有画面信号（目标机可能未开机）。', 'Device and token are valid, but there is no video signal (the target may be off).'), 'warn', undefined, { connection: true });
         }, [notify, reportDeviceHealth, runRpc, t]);
         useEffect(() => {
           if (deviceId === '' || state === undefined) return undefined;
           let cancelled = false;
-          void rpc('device.probe', { deviceId }).then((value: any) => {
-            if (cancelled) return;
-            const probeValue = value?.probe ?? {};
-            const connected = probeValue.video === true || (probeValue.reachable === true && probeValue.authenticated === true);
-            reportDeviceHealth(deviceId, connected ? 'ok' : 'err');
-          }).catch(() => {
-            if (!cancelled) reportDeviceHealth(deviceId, 'err');
-          });
-          return () => { cancelled = true; };
+          let timer: any;
+          const check = (): void => {
+            void rpc('device.probe', { deviceId }).then((value: any) => {
+              if (cancelled) return;
+              const probeValue = value?.probe ?? {};
+              const connected = probeValue.video === true || (probeValue.reachable === true && probeValue.authenticated === true);
+              reportDeviceHealth(deviceId, connected ? 'ok' : 'err');
+              // Keep polling while the device is unreachable so reconnection is noticed promptly.
+              timer = setTimeout(check, connected ? 15000 : 5000);
+            }).catch(() => {
+              if (cancelled) return;
+              reportDeviceHealth(deviceId, 'err');
+              timer = setTimeout(check, 5000);
+            });
+          };
+          check();
+          return () => { cancelled = true; clearTimeout(timer); };
         }, [deviceId, state !== undefined, reportDeviceHealth]);
         const shared = useMemo(() => ({
           state, setState, tab, setTab, deviceId, setDeviceId, busy, setBusy, notify, log, logs, setLogs, refresh, rpc, runRpc, t,
           workflowDraft, setWorkflowDraft, recordDraft, setRecordDraft, handPrompt, probe, reportDeviceHealth, compact,
-        }), [state, tab, deviceId, busy, notify, log, logs, refresh, runRpc, t, workflowDraft, recordDraft, handPrompt, probe, reportDeviceHealth, compact]);
+          lastRunInputs: lastRunInputs.current, rememberRunInputs, runPrefill, setRunPrefill, requestRerun,
+        }), [state, tab, deviceId, busy, notify, log, logs, refresh, runRpc, t, workflowDraft, recordDraft, handPrompt, probe, reportDeviceHealth, compact,
+          rememberRunInputs, runPrefill, requestRerun]);
         if (state === undefined) {
           return h('div', { className: 'kvmflow-root' },
             h('style', null, CSS),
@@ -1092,17 +1287,18 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     'The plugin may be disabled, replaced by a DSH update, or failed to load on the Host. Check that KVMFlow is enabled in the Plugins page; after changing code, reinstall the plugin. This page retries every 4 seconds.'),
                 ),
                 h('div', { className: 'kvmflow-actions' },
-                  h(Btn, { onClick: () => { void refresh(); }, disabled: busy !== '' }, t('立即重试', 'Retry now')),
+                  h(Btn, { icon: 'refresh', onClick: () => { void refresh(); }, disabled: busy !== '' }, t('立即重试', 'Retry now')),
                 ),
               ),
           );
         }
-        const tabs: Array<{ id: string; zh: string; en: string }> = [
-          { id: 'live', zh: '实时画面', en: 'Live screen' },
-          { id: 'devices', zh: '设备', en: 'Devices' },
-          { id: 'recorder', zh: '录制器', en: 'Recorder' },
-          { id: 'workflows', zh: '工作流', en: 'Workflows' },
-          { id: 'runs', zh: '执行', en: 'Runs' },
+        const tabs: Array<{ id: string; zh: string; en: string; glyph: string }> = [
+          { id: 'live', zh: '实时画面', en: 'Live screen', glyph: 'monitor' },
+          { id: 'devices', zh: '设备', en: 'Devices', glyph: 'tune' },
+          { id: 'recorder', zh: '录制器', en: 'Recorder', glyph: 'record' },
+          { id: 'workflows', zh: '工作流', en: 'Workflows', glyph: 'workflow' },
+          { id: 'runs', zh: '执行', en: 'Runs', glyph: 'play' },
+          { id: 'settings', zh: '设置', en: 'Settings', glyph: 'gear' },
         ];
         const selectedDevice = (state.devices ?? []).find((device: any) => device.id === deviceId);
         return h('div', { className: cn('kvmflow-root', compact ? 'compact' : '') },
@@ -1152,7 +1348,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   (state.devices ?? []).map((device: any) => h('option', { key: device.id, value: device.id }, `${device.name} — ${device.baseUrl}`)),
                 ),
               ),
-              h(Btn, { onClick: () => { void refresh(); }, disabled: busy !== '' }, t('刷新', 'Refresh')),
+              h(Btn, { icon: 'refresh', onClick: () => { void refresh(); }, disabled: busy !== '', title: t('刷新设备状态与工作流', 'Refresh devices and workflows') }, t('刷新', 'Refresh')),
               busy === '' ? null : h('span', { className: 'kvmflow-busy', role: 'status' }, h('span', { className: 'kvmflow-spinner' }), busy),
             ),
           ),
@@ -1165,8 +1361,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           }),
           promptFallback === '' ? null : h('div', { className: 'kvmflow-card', style: { marginBottom: '10px' } },
             h('div', { className: 'kvmflow-card-title' },
-              h('span', null, t('复制这段提示词给 AI', 'Copy this prompt to the agent')),
-              h(Btn, { small: true, onClick: () => setPromptFallback('') }, t('收起', 'Hide')),
+              h('span', { className: 'kvmflow-card-title-main' }, h('span', { className: 'kvmflow-card-icon' }, icon('sparkles', 15)), t('复制这段提示词给 AI', 'Copy this prompt to the agent')),
+              h(Btn, { small: true, icon: 'down', onClick: () => setPromptFallback('') }, t('收起', 'Hide')),
             ),
             h('textarea', { className: 'kvmflow-textarea compact', readOnly: true, value: promptFallback, onFocus: (event: any) => event.target.select() }),
           ),
@@ -1209,7 +1405,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 'aria-controls': 'kvmflow-tabpanel',
                 className: cn('kvmflow-tab', tab === entry.id ? 'active' : ''),
                 onClick: () => setTab(entry.id),
-              }, t(entry.zh, entry.en), badge === '' ? null : h('span', { className: cn('kvmflow-tab-badge', alert ? 'alert' : '') }, badge));
+              }, icon(entry.glyph, 15), h('span', null, t(entry.zh, entry.en)), badge === '' ? null : h('span', { className: cn('kvmflow-tab-badge', alert ? 'alert' : '') }, badge));
             }),
           ),
           h('div', { role: 'tabpanel', id: 'kvmflow-tabpanel', 'aria-labelledby': `kvmflow-tab-${tab}` },
@@ -1218,6 +1414,153 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             tab === 'recorder' ? h(RecorderTab, shared) : null,
             tab === 'workflows' ? h(WorkflowsTab, shared) : null,
             tab === 'runs' ? h(RunsTab, shared) : null,
+            tab === 'settings' ? h(SettingsTab, shared) : null,
+          ),
+        );
+      }
+
+      function SettingsTab(shared: any): any {
+        const { state, rpc, runRpc, refresh, t } = shared;
+        const [settings, setSettings] = useState(state.settings ?? {
+          aiAutoDecide: false, aiAutoRepair: true, aiDecideAfterSec: 10, reasoningEffort: '',
+        });
+        const [models, setModels] = useState([]);
+        const [saveStatus, setSaveStatus] = useState('idle');
+        useEffect(() => {
+          if (state.settings !== undefined && state.settings !== null) setSettings(state.settings);
+        }, [state.settings]);
+        useEffect(() => {
+          let live = true;
+          void rpc('model.list').then((value: any) => {
+            if (live && Array.isArray(value?.models)) setModels(value.models);
+          }).catch(() => undefined);
+          return () => { live = false; };
+        }, [rpc]);
+        const save = async (patch: any): Promise<void> => {
+          if (saveStatus === 'saving') return;
+          setSaveStatus('saving');
+          setSettings((current: any) => {
+            const next = { ...current, ...patch };
+            if ('defaultModel' in patch && patch.defaultModel === null) delete next.defaultModel;
+            if (typeof next.reasoningEffort !== 'string') next.reasoningEffort = '';
+            return next;
+          });
+          const value = await runRpc(t('保存设置', 'Save settings'), 'settings.set', { settings: patch });
+          if (value === undefined) {
+            setSettings(state.settings ?? settings);
+            setSaveStatus('error');
+            return;
+          }
+          setSettings(value.settings);
+          await refresh();
+          setSaveStatus('saved');
+        };
+        // Schema-driven sections so new settings only need another item here.
+        const sections = [
+          {
+            id: 'ai',
+            title: t('AI 自动化', 'AI automation'),
+            items: [
+              { kind: 'checkbox', key: 'aiAutoDecide', label: t('暂停等待人工时，超时后由 AI 自主判断下一步', 'After a pause times out, let the AI pick the next step from the screen') },
+              { kind: 'checkbox', key: 'aiAutoRepair', label: t('暂停时允许 AI 自动修复并保存工作流（修正校验、坐标、连线等，下次可完整跑通）', 'When a run pauses, let the AI repair and save the workflow (verify text, coordinates, edges) so the next run passes') },
+              { kind: 'number', key: 'aiDecideAfterSec', label: t('AI 等待时间（秒）', 'AI delay (s)'), min: 3, max: 600, disabled: (s0: any) => s0.aiAutoDecide !== true && s0.aiAutoRepair === false },
+            ],
+          },
+          {
+            id: 'model',
+            title: t('视觉模型', 'Vision model'),
+            items: [
+              { kind: 'model', key: 'defaultModel', label: t('默认模型', 'Default model'), hint: t('工作流单独指定了模型时以工作流为准；这里作为所有屏幕判断、定位和自动修复的默认模型。', 'A workflow-level model overrides this; otherwise this is used for checks, locate and AI repair.') },
+              {
+                kind: 'select', key: 'reasoningEffort', label: t('思考强度', 'Reasoning effort'),
+                options: [['', t('跟随模型默认', 'Model default')], ['off', t('off（关闭思考）', 'off (no thinking)')], ['minimal', 'minimal'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh']],
+              },
+            ],
+          },
+        ];
+        const renderItem = (item: any) => {
+          if (item.kind === 'checkbox') {
+            return h('label', { key: item.key, className: 'kvmflow-checkline' },
+              h('input', {
+                type: 'checkbox',
+                checked: settings[item.key] === true || (item.key === 'aiAutoRepair' && settings[item.key] !== false),
+                onChange: (event: any) => { void save({ [item.key]: event.target.checked }); },
+              }),
+              h('span', null, item.label),
+            );
+          }
+          if (item.kind === 'number') {
+            return h('label', { key: item.key, className: 'kvmflow-settings-field' },
+              h('span', null, item.label),
+              h('input', {
+                className: 'kvmflow-input',
+                type: 'number',
+                min: item.min,
+                max: item.max,
+                key: settings[item.key] ?? 10,
+                defaultValue: settings[item.key] ?? 10,
+                disabled: item.disabled === undefined ? false : item.disabled(settings),
+                onBlur: (event: any) => {
+                  const previous = settings[item.key] ?? 10;
+                  const raw = event.currentTarget.valueAsNumber;
+                  const seconds = Number.isFinite(raw) ? Math.min(item.max, Math.max(item.min, Math.round(raw))) : previous;
+                  event.currentTarget.value = String(seconds);
+                  if (seconds !== previous) void save({ [item.key]: seconds });
+                },
+              }),
+            );
+          }
+          if (item.kind === 'select') {
+            return h('label', { key: item.key, className: 'kvmflow-settings-field' },
+              h('span', null, item.label),
+              h('select', {
+                className: 'kvmflow-input',
+                value: String(settings[item.key] ?? ''),
+                onChange: (event: any) => { void save({ [item.key]: event.target.value }); },
+              }, item.options.map(([value, label]: [string, string]) => h('option', { key: value, value }, label))),
+            );
+          }
+          if (item.kind === 'model') {
+            const current = settings.defaultModel;
+            const currentKey = current === undefined || current === null ? '' : `${current.provider}\u0000${current.model}`;
+            const known = current === undefined || current === null || models.some((model: any) => `${model.provider}\u0000${model.id}` === currentKey);
+            const byProvider = new Map();
+            for (const model of models as any[]) {
+              const list = byProvider.get(model.providerName ?? model.provider) ?? [];
+              list.push(model);
+              byProvider.set(model.providerName ?? model.provider, list);
+            }
+            return h('label', { key: item.key, className: 'kvmflow-settings-field kvmflow-settings-field-wide' },
+              h('span', null, item.label),
+              h('select', {
+                className: 'kvmflow-input',
+                value: currentKey,
+                onChange: (event: any) => {
+                  const raw = event.target.value;
+                  if (raw === '') { void save({ defaultModel: null }); return; }
+                  const split = raw.indexOf('\u0000');
+                  if (split <= 0) return;
+                  void save({ defaultModel: { provider: raw.slice(0, split), model: raw.slice(split + 1) } });
+                },
+              },
+                h('option', { value: '' }, t('跟随 DSH 当前模型', 'Follow the DSH default model')),
+                !known && currentKey !== '' ? h('option', { value: currentKey }, `${current.provider}/${current.model}`) : null,
+                [...byProvider.entries()].map(([providerName, list]: [string, any[]]) => h('optgroup', { key: providerName, label: providerName },
+                  list.map((model: any) => h('option', { key: `${model.provider}\u0000${model.id}`, value: `${model.provider}\u0000${model.id}` },
+                    `${model.name}${model.supportsImage ? '' : t('（仅文本）', ' (text only)')}`)),
+                )),
+              ),
+              item.hint ? h('span', { className: 'kvmflow-hint' }, item.hint) : null,
+            );
+          }
+          return null;
+        };
+        return h(Card, { icon: 'gear', title: t('设置', 'Settings'), subtitle: saveStatus === 'saving' ? t('正在保存…', 'Saving…') : saveStatus === 'error' ? t('保存失败', 'Save failed') : saveStatus === 'saved' ? t('已保存', 'Saved') : t('自动保存到本机', 'Saved locally automatically') },
+          h('fieldset', { className: 'kvmflow-settings', disabled: saveStatus === 'saving' },
+            sections.map(section => h('div', { key: section.id, className: 'kvmflow-settings-group' },
+              h('div', { className: 'kvmflow-settings-group-title' }, section.title),
+              section.items.map(renderItem),
+            )),
           ),
         );
       }
@@ -1304,16 +1647,17 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const canSave = busy === '' && form.baseUrl.trim() !== '' && (editingId !== '' || form.token.trim() !== '');
         return h('div', null,
           h(Card, {
+            icon: 'tune',
             title: t('KVM 设备', 'KVM devices'),
             subtitle: `${state.devices?.length ?? 0}`,
             actions: [
-              h(Btn, { kind: 'primary', onClick: openAdd, disabled: busy !== '' }, t('+ 添加设备', '+ Add device')),
+              h(Btn, { kind: 'primary', icon: 'plus', onClick: openAdd, disabled: busy !== '' }, t('添加设备', 'Add device')),
             ],
           },
             (state.devices ?? []).length === 0
               ? h('div', { className: 'kvmflow-empty' },
                 h('div', { style: { marginBottom: '10px' } }, t('还没有配置 IP-KVM 设备。支持同时管理多台设备并随时切换。', 'No IP-KVM devices yet. You can manage multiple devices and switch between them at any time.')),
-                h(Btn, { kind: 'primary', onClick: openAdd }, t('+ 添加第一台设备', '+ Add your first device')),
+                h(Btn, { kind: 'primary', icon: 'plus', onClick: openAdd }, t('添加第一台设备', 'Add your first device')),
               )
               : h('div', { className: 'kvmflow-col' }, (state.devices ?? []).map((device: any) => h('div', {
                 key: device.id,
@@ -1335,9 +1679,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   )),
                 ),
                 h('div', { className: 'kvmflow-actions' },
-                  h(Btn, { onClick: () => { setDeviceId(device.id); }, disabled: device.id === deviceId }, device.id === deviceId ? t('使用中', 'Active') : t('使用', 'Use')),
-                  h(Btn, { onClick: () => openEdit(device) }, t('编辑', 'Edit')),
-                  h(Btn, { onClick: () => { void shared.probe(device.id); }, disabled: busy !== '' }, t('测试', 'Test')),
+                  h(Btn, { small: true, icon: 'check', onClick: () => { setDeviceId(device.id); }, disabled: device.id === deviceId }, device.id === deviceId ? t('使用中', 'Active') : t('使用', 'Use')),
+                  h(Btn, { small: true, icon: 'tune', onClick: () => openEdit(device) }, t('编辑', 'Edit')),
+                  h(Btn, { small: true, icon: 'link', onClick: () => { void shared.probe(device.id); }, disabled: busy !== '' }, t('测试', 'Test')),
                   h(ConfirmButton, {
                     kind: 'danger',
                     disabled: busy !== '',
@@ -1358,7 +1702,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             onClose: closeModal,
             footer: h(React.Fragment, null,
               h(Btn, { onClick: closeModal }, t('取消', 'Cancel')),
-              h(Btn, { kind: 'primary', onClick: () => { void save(); }, disabled: !canSave }, editingId === '' ? t('添加', 'Add') : t('保存', 'Save')),
+              h(Btn, { kind: 'primary', icon: editingId === '' ? 'plus' : 'check', onClick: () => { void save(); }, disabled: !canSave }, editingId === '' ? t('添加', 'Add') : t('保存', 'Save')),
             ),
           },
             h('div', { className: 'kvmflow-form-grid' },
@@ -1659,7 +2003,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         }, [deviceId]);
         const videoLive = previewMode === 'video' && videoStream !== undefined;
         useEffect(() => {
-          if (videoLive && deviceId !== '') shared.reportDeviceHealth?.(deviceId, 'ok');
+          if (videoLive && deviceId !== '') {
+            shared.reportDeviceHealth?.(deviceId, 'ok');
+            setFrameError('');
+          }
         }, [videoLive, deviceId, shared.reportDeviceHealth]);
         const rpcRef = useRef(rpc);
         rpcRef.current = rpc;
@@ -1888,11 +2235,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         return h('div', { className: cn('kvmflow-grid', wide ? 'wide' : 'two') },
           h('div', null,
             h(Card, {
+              icon: 'monitor',
               title: t('实时画面', 'Live screen'),
               subtitle: device?.name ?? t('未选择设备', 'No device'),
               // Viewer controls stay on the title line, right-aligned.
               actions: [
-                  h(Btn, { onClick: () => { void capture(); }, disabled: deviceId === '' }, t('截图', 'Snapshot')),
+                  h(Btn, { icon: 'camera', onClick: () => { void capture(); }, disabled: deviceId === '' }, t('截图', 'Snapshot')),
                   h('select', {
                     className: 'kvmflow-select kvmflow-inline-select',
                     value: previewMode,
@@ -1903,6 +2251,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                       setPreviewMode(next);
                       try { window.localStorage.setItem('kvmflow.preview', next); } catch { /* ignore */ }
                       if (deviceId !== '') void rpc('device.update', { id: deviceId, preview: next }).catch(() => {});
+                      setFrameError('');
+                      setVideoError('');
                     },
                   },
                     h('option', { value: 'video' }, t('实时视频', 'Live video')),
@@ -1920,8 +2270,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     h('option', { value: '700' }, t('1.5 帧/秒', '1.5 fps')),
                     h('option', { value: '500' }, t('2 帧/秒', '2 fps')),
                   ),
-                  h(Btn, { onClick: () => setLive(value => !value) }, live ? t('暂停', 'Pause') : t('继续', 'Resume')),
-                  h(Btn, { onClick: () => { void shared.probe(deviceId); } }, t('测试', 'Test')),
+                  h(Btn, { icon: live ? 'pause' : 'play', onClick: () => setLive(value => !value) }, live ? t('暂停', 'Pause') : t('继续', 'Resume')),
                   h('button', {
                     type: 'button',
                     className: 'kvmflow-icon-btn',
@@ -1934,7 +2283,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   }, wide ? h(IconCollapse) : h(IconExpand)),
               ],
             },
-              deviceId === '' ? h(Empty, null, t('先在“设备”页添加并选择一个 KVM。', 'Add and select a KVM on the Devices tab first.')) : null,
+              deviceId === '' ? h('div', { className: 'kvmflow-screen-wrap' }, h('div', { className: 'kvmflow-screen-empty' }, t('先在“设备”页添加并选择一个 KVM。', 'Add and select a KVM on the Devices tab first.'))) : null,
               deviceId === '' ? null : h('div', {
                 ref: screenRef,
                 className: 'kvmflow-screen-wrap',
@@ -1979,7 +2328,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 },
               },
                 videoLive
-                  ? h('div', { className: 'kvmflow-screen-stage' },
+                  ? h('div', { className: cn('kvmflow-screen-stage', videoSize === undefined ? 'kvmflow-screen-pending' : '') },
                     h('video', {
                       ref: videoRef,
                       className: 'kvmflow-screen',
@@ -2058,11 +2407,14 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   'aria-label': t('添加快捷键', 'Add a shortcut'),
                 }, '+'),
               ),
-              frameError === '' ? null : h('div', { className: 'kvmflow-notice err', style: { marginTop: '10px', marginBottom: 0 } }, frameError),
+              frameError === '' || videoLive ? null : h('div', { className: 'kvmflow-notice err', style: { marginTop: '10px', marginBottom: 0 } },
+                h('span', { className: 'kvmflow-notice-msg' }, h(Glyph, { name: 'bug', size: 15 }), h('span', null, frameError)),
+                h(Btn, { small: true, icon: 'refresh', onClick: () => { void capture(); } }, t('重试截图', 'Retry snapshot')),
+              ),
               videoError === '' || videoLive ? null : h('div', { className: 'kvmflow-notice', style: { marginTop: '10px', marginBottom: 0 } },
                 h('span', null, t(`实时视频不可用：${videoError}`, `Live video unavailable: ${videoError}`)),
                 h('span', { className: 'kvmflow-actions' },
-                  h(Btn, { onClick: () => { setVideoError(''); setVideoRetry(value => value + 1); }, disabled: deviceId === '' }, t('重试', 'Retry')),
+                  h(Btn, { icon: 'refresh', onClick: () => { setVideoError(''); setVideoRetry(value => value + 1); }, disabled: deviceId === '' }, t('重试', 'Retry')),
                 ),
               ),
 
@@ -2089,7 +2441,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     }
                   },
                 }),
-                h(Btn, { onClick: typeText, disabled: text === '' || deviceId === '' }, t('输入', 'Type')),
+                h(Btn, { kind: 'primary', icon: 'send', onClick: typeText, disabled: text === '' || deviceId === '' }, t('输入', 'Type')),
                 h(Btn, {
                   onClick: () => setHistoryOpen((open: boolean) => !open),
                   disabled: textHistory.length === 0,
@@ -2251,9 +2603,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   }, t('删除', 'Delete')),
                 ))),
             ),
-            h(Card, { title: t('键鼠操作日志', 'Input log') },
+            h(Card, { icon: 'detailed', title: t('键鼠操作日志', 'Input log') },
               h(CardActions, null,
-                h(Btn, { onClick: () => shared.setLogs([]), disabled: logs.length === 0 }, t('清空', 'Clear')),
+                h(Btn, { small: true, icon: 'trash', onClick: () => shared.setLogs([]), disabled: logs.length === 0 }, t('清空', 'Clear')),
               ),
               logs.length === 0
                 ? h('div', { className: 'kvmflow-hint' }, t('尚无操作。', 'No actions yet.'))
@@ -2264,7 +2616,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             ),
           ),
           h('div', null,
-            h(Card, { title: t('录制', 'Recording') },
+            h(Card, { icon: 'record', title: t('录制', 'Recording') },
               recording === undefined
                 ? h('div', { className: 'kvmflow-col' },
                   h(Field, { label: t('录制名称', 'Recording name') },
@@ -2332,7 +2684,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   }, t('停止录制', 'Stop recording')),
                 ),
             ),
-            h(Card, { title: t('设备与数据', 'Device and data') },
+            h(Card, { icon: 'document', title: t('设备与数据', 'Device and data') },
               h('dl', { className: 'kvmflow-kv' },
                 h('dt', null, t('设备', 'Device')), h('dd', null, device?.name ?? '—'),
                 h('dt', null, t('地址', 'Origin')), h('dd', { className: 'kvmflow-mono' }, device?.baseUrl ?? '—'),
@@ -2475,27 +2827,49 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           );
         };
         const selected = detail ?? (active !== undefined && active.id === selectedId ? { id: active.id, name: active.name, status: 'recording', events: [], steps: [], createdAt: active.startedAt } : undefined);
-        return h('div', { className: 'kvmflow-grid two' },
-          h('div', null,
+        const [preview, setPreview] = useState(undefined as undefined | { path: string; label: string });
+        const recordingBase = selected === undefined ? '' : `recordings/${selected.id}/`;
+        const openShot = (path: string | undefined, label: string): void => {
+          if (typeof path === 'string' && path !== '') setPreview({ path, label });
+        };
+        const shotSrc = (path: string | undefined): string | undefined => (typeof path === 'string' && path !== '' && selected !== undefined ? `${recordingBase}${path}` : undefined);
+        const describeEvent = (event: any): string => {
+          const raw = Array.isArray(event) ? event : [];
+          if (raw[0] === 'mouse_abs') return `${raw[2] >= 0 ? '' : ''}x=${Number(raw[2]).toFixed(3)}, y=${Number(raw[3]).toFixed(3)}${raw[1] ? ` · button ${raw[1]}` : ''}`;
+          if (raw[0] === 'mouse_rel') return `Δx=${raw[2]}, Δy=${raw[3]}${raw[1] ? ` · button ${raw[1]}` : ''}`;
+          if (raw[0] === 'keyboard') return `${raw[1]} ${raw[2] ? '↓' : '↑'}`;
+          if (raw[0] === 'text') return `“${String(raw[1]).replace(/\n/g, '↵')}”`;
+          if (raw[0] === 'delay') return `${raw[1]} ms`;
+          return JSON.stringify(raw);
+        };
+        const eventKind = (event: any): { icon: string; label: string } => {
+          const kind = Array.isArray(event) ? event[0] : '';
+          if (kind === 'mouse_abs' || kind === 'mouse_rel') return { icon: 'target', label: t('鼠标', 'Mouse') };
+          if (kind === 'keyboard') return { icon: 'keyboard', label: t('按键', 'Key') };
+          if (kind === 'text') return { icon: 'send', label: t('文本', 'Text') };
+          if (kind === 'delay') return { icon: 'pause', label: t('延迟', 'Delay') };
+          return { icon: 'info', label: String(kind || '?') };
+        };
+        return h('div', { className: 'kvmflow-rec' },
+          h('div', { className: 'kvmflow-rec-side' },
             h(Card, {
+              icon: 'record',
               title: t('录制器', 'Recorder'),
               subtitle: active === undefined ? t('未在录制', 'idle') : t('录制中', 'recording'),
             },
               active === undefined ? null : h(CardActions, null,
-                h(Btn, { kind: 'primary', onClick: () => { void stop(); }, disabled: busy !== '' }, t('停止录制', 'Stop')),
+                h(Btn, { kind: 'danger', icon: 'stop', onClick: () => { void stop(); }, disabled: busy !== '' }, t('停止录制', 'Stop')),
               ),
               active === undefined
                 ? h('div', { className: 'kvmflow-col' },
-                  h('div', { className: 'kvmflow-form-grid' },
-                    h(Field, { label: t('名称', 'Name'), className: 'wide' },
-                      h('input', { className: 'kvmflow-input', value: recordName, placeholder: t('例如：BIOS 开启虚拟化', 'e.g. Enable virtualization in BIOS'), onChange: (event: any) => setRecordName(event.target.value) }),
-                    ),
-                    h(Field, { label: t('说明', 'Description'), className: 'wide' },
-                      h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: recordDesc, placeholder: t('这次录制要完成什么？', 'What should this recording accomplish?'), onChange: (event: any) => setRecordDesc(event.target.value) }),
-                    ),
+                  h(Field, { label: t('名称', 'Name') },
+                    h('input', { className: 'kvmflow-input', value: recordName, placeholder: t('例如：BIOS 开启虚拟化', 'e.g. Enable virtualization in BIOS'), onChange: (event: any) => setRecordName(event.target.value) }),
+                  ),
+                  h(Field, { label: t('说明', 'Description') },
+                    h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: recordDesc, placeholder: t('这次录制要完成什么？', 'What should this recording accomplish?'), onChange: (event: any) => setRecordDesc({ ...draft, description: event.target.value }) }),
                   ),
                   h('div', { className: 'kvmflow-actions' },
-                    h(Btn, { kind: 'primary', onClick: () => { void start(); }, disabled: deviceId === '' || busy !== '' }, t('开始录制', 'Start recording')),
+                    h(Btn, { kind: 'primary', icon: 'record', onClick: () => { void start(); }, disabled: deviceId === '' || busy !== '' }, t('开始录制', 'Start recording')),
                   ),
                   h('p', { className: 'kvmflow-hint' }, t('开始后，请在“实时画面”中操作目标机，并在每个有意义的阶段点击“标记步骤”。', 'After starting, drive the target from the Live screen and mark each meaningful stage as a step.')),
                 )
@@ -2506,104 +2880,123 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     h('dt', null, t('步骤', 'Steps')), h('dd', null, String(active.stepCount)),
                   ),
                   h('div', { className: 'kvmflow-split' }),
-                  h('div', { className: 'kvmflow-form-grid' },
-                    h(Field, { label: t('步骤名称', 'Step name'), className: 'wide' },
-                      h('input', { className: 'kvmflow-input', value: stepName, placeholder: t('例如：打开 Advanced', 'e.g. Open Advanced'), onChange: (event: any) => setStepName(event.target.value) }),
-                    ),
-                    h(Field, { label: t('步骤描述', 'Step description'), className: 'wide' },
-                      h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: stepDesc, placeholder: t('完成什么，画面应出现什么', 'What completes and what should appear'), onChange: (event: any) => setStepDesc(event.target.value) }),
-                    ),
+                  h(Field, { label: t('步骤名称', 'Step name') },
+                    h('input', { className: 'kvmflow-input', value: stepName, placeholder: t('例如：打开 Advanced', 'e.g. Open Advanced'), onChange: (event: any) => setStepName(event.target.value) }),
+                  ),
+                  h(Field, { label: t('步骤描述', 'Step description') },
+                    h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: stepDesc, placeholder: t('完成什么，画面应出现什么', 'What completes and what should appear'), onChange: (event: any) => setStepDesc(event.target.value) }),
                   ),
                   h('div', { className: 'kvmflow-actions' },
-                    h(Btn, { onClick: () => { void mark(); }, disabled: busy !== '' }, t('标记步骤', 'Mark step')),
+                    h(Btn, { kind: 'primary', icon: 'star', onClick: () => { void mark(); }, disabled: busy !== '' }, t('标记步骤', 'Mark step')),
                   ),
                 ),
             ),
-            h(Card, { title: t('录制列表', 'Recordings'), subtitle: `${recordings.length}` },
+            h(Card, { icon: 'files', title: t('录制列表', 'Recordings'), subtitle: `${recordings.length}` },
               recordings.length === 0
                 ? h(Empty, null, t('还没有录制。从上方开始一次录制。', 'No recordings yet. Start one above.'))
                 : h('div', { className: 'kvmflow-col' }, recordings.map((recording: any) => h('div', {
                   key: recording.id,
-                  className: cn('kvmflow-device', recording.id === selectedId ? 'selected' : ''),
+                  role: 'button',
+                  tabIndex: 0,
+                  className: cn('kvmflow-rec-list-item', recording.id === selectedId ? 'selected' : ''),
                   onClick: () => setSelectedId(recording.id),
-                  style: { cursor: 'pointer' },
+                  onKeyDown: (event: any) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedId(recording.id); } },
                 },
-                  h('div', null,
-                    h('div', { className: 'kvmflow-device-name' }, recording.name),
-                    h('div', { className: 'kvmflow-hint' }, `${t('事件', 'events')} ${recording.eventCount} · ${t('步骤', 'steps')} ${recording.stepCount} · ${formatDateTime(recording.updatedAt)}`),
+                  h('div', { className: 'kvmflow-rec-list-main' },
+                    h('div', { className: 'kvmflow-rec-list-name' }, recording.name),
+                    h('div', { className: 'kvmflow-hint' }, `${t('事件', 'events')} ${recording.eventCount} · ${t('步骤', 'steps')} ${recording.stepCount}`),
+                    h('div', { className: 'kvmflow-hint' }, formatDateTime(recording.updatedAt)),
                   ),
                   h(Pill, { tone: recording.status === 'recording' ? 'warn' : '' }, recording.status),
                 ))),
             ),
           ),
-          h('div', null,
-            h(Card, {
-              title: t('录制详情', 'Recording detail'),
-              subtitle: selected === undefined ? t('未选择', 'none') : selected.status,
-            },
-              selected === undefined ? null : h(CardActions, null,
-                h(Btn, { onClick: () => { void askAi(selected); } }, t('让 AI 生成工作流', 'Generate with AI')),
-                selected.status === 'recording' ? null : h(ConfirmButton, {
-                  kind: 'danger',
-                  disabled: busy !== '',
-                  confirmTitle: t('删除录制', 'Delete recording'),
-                  confirmLabel: t(`确定要删除录制“${selected.name}”吗？`, `Delete recording "${selected.name}"?`),
-                  confirmDetail: t('录制的 HID 事件流、人工步骤以及所有截图都会永久删除。', 'All recorded HID events, steps, and screenshots will be permanently deleted.'),
-                  confirmAction: t('删除', 'Delete'),
-                  cancelLabel: t('取消', 'Cancel'),
-                  onConfirm: () => { void removeRecording(); },
-                }, t('删除', 'Delete')),
-              ),
-              selected === undefined
-                ? h(Empty, null, t('选择一条录制查看步骤和事件。', 'Select a recording to inspect steps and events.'))
-                : h('div', { className: 'kvmflow-col' },
-                  h('div', { className: 'kvmflow-kv' },
-                    h('dt', null, t('ID', 'ID')), h('dd', { className: 'kvmflow-mono' }, selected.id),
-                    h('dt', null, t('名称', 'Name')), h('dd', null, selected.name),
-                    h('dt', null, t('说明', 'Description')), h('dd', null, selected.description || '—'),
-                    h('dt', null, t('开始', 'Started')), h('dd', null, formatDateTime(selected.createdAt)),
-                  ),
-                  h('div', { className: 'kvmflow-split' }),
-                  h('h3', { className: 'kvmflow-card-title' }, h('span', null, t('人工步骤', 'Human steps')), h('span', { className: 'kvmflow-hint' }, `${selected.steps?.length ?? 0}`)),
-                  (selected.steps ?? []).length === 0
-                    ? h('div', { className: 'kvmflow-hint' }, t('尚未标记步骤。', 'No steps marked.'))
-                    : h('div', { className: 'kvmflow-steps' }, (selected.steps ?? []).map((step: any) => h('div', { key: step.id, className: 'kvmflow-step' },
-                      h('div', { className: 'kvmflow-step-head' },
-                        h('div', { className: 'kvmflow-step-name' }, step.name),
-                        h('div', { className: 'kvmflow-actions' },
-                          h('span', { className: 'kvmflow-hint' }, `#${step.startSeq}–${step.endSeq}`),
-                          h(Btn, { small: true, onClick: () => setEditing({ ...step }) }, t('编辑', 'Edit')),
-                        ),
-                      ),
-                      step.description ? h('div', { className: 'kvmflow-step-body' }, h('div', { className: 'kvmflow-muted' }, step.description)) : null,
-                      h('div', { className: 'kvmflow-thumb-row' },
-                        h(ImageThumb, { shared, path: step.before ? `recordings/${selected.id}/${step.before}` : undefined, label: t('步骤前', 'before') }),
-                        h(ImageThumb, { shared, path: step.after ? `recordings/${selected.id}/${step.after}` : undefined, label: t('步骤后', 'after') }),
-                      ),
-                    ))),
-                  editing === undefined ? null : h('div', { className: 'kvmflow-step', style: { marginTop: '8px' } },
-                    h(Field, { label: t('步骤名称', 'Step name') },
-                      h('input', { className: 'kvmflow-input', value: editing.name ?? '', onChange: (event: any) => setEditing({ ...editing, name: event.target.value }) }),
-                    ),
-                    h(Field, { label: t('步骤描述', 'Step description') },
-                      h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: editing.description ?? '', onChange: (event: any) => setEditing({ ...editing, description: event.target.value }) }),
-                    ),
-                    h('div', { className: 'kvmflow-actions', style: { marginTop: '8px' } },
-                      h(Btn, { kind: 'primary', onClick: () => { void saveStep(); }, disabled: busy !== '' }, t('保存步骤', 'Save step')),
-                      h(Btn, { onClick: () => setEditing(undefined) }, t('取消', 'Cancel')),
-                    ),
-                  ),
-                  h('div', { className: 'kvmflow-split' }),
-                  h('h3', { className: 'kvmflow-card-title' }, h('span', null, t('事件流', 'Events')), h('span', { className: 'kvmflow-hint' }, `${selected.events?.length ?? 0}`)),
-                  (selected.events ?? []).length === 0
-                    ? h('div', { className: 'kvmflow-hint' }, t('尚无事件。', 'No events yet.'))
-                    : h('div', { className: 'kvmflow-scroll-y kvmflow-log' }, (selected.events ?? []).map((entry: any) => h('div', { key: entry.seq, className: 'kvmflow-log-row' },
-                      h('span', { className: 'kvmflow-log-time' }, `#${entry.seq} ${formatTime(entry.at)}`),
-                      h('span', null, JSON.stringify(entry.event)),
-                    ))),
+          h(Card, {
+            icon: 'document',
+            title: selected === undefined ? t('录制详情', 'Recording detail') : selected.name,
+            subtitle: selected === undefined ? t('未选择', 'none') : selected.status,
+            actions: selected === undefined ? undefined : [
+              h(Btn, { kind: 'primary', small: true, icon: 'sparkles', onClick: () => { void askAi(selected); } }, t('让 AI 生成工作流', 'Generate with AI')),
+              selected.status === 'recording' ? null : h(ConfirmButton, {
+                kind: 'danger',
+                small: true,
+                disabled: busy !== '',
+                confirmTitle: t('删除录制', 'Delete recording'),
+                confirmLabel: t(`确定要删除录制“${selected.name}”吗？`, `Delete recording "${selected.name}"?`),
+                confirmDetail: t('录制的 HID 事件流、人工步骤以及所有截图都会永久删除。', 'All recorded HID events, steps, and screenshots will be permanently deleted.'),
+                confirmAction: t('删除', 'Delete'),
+                cancelLabel: t('取消', 'Cancel'),
+                onConfirm: () => { void removeRecording(); },
+              }, t('删除', 'Delete')),
+            ],
+          },
+            selected === undefined
+              ? h(Empty, null, t('选择左侧的一条录制查看步骤和事件截图。', 'Select a recording on the left to inspect steps and screenshots.'))
+              : h('div', { className: 'kvmflow-col' },
+                h('div', { className: 'kvmflow-kv' },
+                  h('dt', null, t('ID', 'ID')), h('dd', { className: 'kvmflow-mono' }, selected.id),
+                  h('dt', null, t('说明', 'Description')), h('dd', null, selected.description || '—'),
+                  h('dt', null, t('开始', 'Started')), h('dd', null, formatDateTime(selected.createdAt)),
+                  h('dt', null, t('事件', 'Events')), h('dd', null, String(selected.events?.length ?? 0)),
                 ),
-            ),
+                h('div', { className: 'kvmflow-split' }),
+                h('div', { className: 'kvmflow-section-title kvmflow-inline-icon' }, icon('star', 14), t(`人工步骤（${selected.steps?.length ?? 0}）`, `Human steps (${selected.steps?.length ?? 0})`)),
+                (selected.steps ?? []).length === 0
+                  ? h('div', { className: 'kvmflow-hint' }, t('尚未标记步骤。', 'No steps marked.'))
+                  : h('div', { className: 'kvmflow-steps' }, (selected.steps ?? []).map((step: any) => h('div', { key: step.id, className: 'kvmflow-step' },
+                    h('div', { className: 'kvmflow-step-head' },
+                      h('div', { className: 'kvmflow-step-name' }, step.name),
+                      h('div', { className: 'kvmflow-actions' },
+                        h('span', { className: 'kvmflow-hint' }, `#${step.startSeq}–${step.endSeq}`),
+                        h(Btn, { small: true, icon: 'tune', onClick: () => setEditing({ ...step }) }, t('编辑', 'Edit')),
+                      ),
+                    ),
+                    step.description ? h('div', { className: 'kvmflow-step-body' }, h('div', { className: 'kvmflow-muted' }, step.description)) : null,
+                    h('div', { className: 'kvmflow-thumb-row' },
+                      h(ClickableShot, { shared, path: shotSrc(step.before), label: t('步骤前', 'before'), className: 'kvmflow-thumb kvmflow-clickable-thumb', onOpen: () => openShot(shotSrc(step.before), t('步骤前', 'before')) }),
+                      h(ClickableShot, { shared, path: shotSrc(step.after), label: t('步骤后', 'after'), className: 'kvmflow-thumb kvmflow-clickable-thumb', onOpen: () => openShot(shotSrc(step.after), t('步骤后', 'after')) }),
+                    ),
+                  ))),
+                editing === undefined ? null : h('div', { className: 'kvmflow-step' },
+                  h(Field, { label: t('步骤名称', 'Step name') },
+                    h('input', { className: 'kvmflow-input', value: editing.name ?? '', onChange: (event: any) => setEditing({ ...editing, name: event.target.value }) }),
+                  ),
+                  h(Field, { label: t('步骤描述', 'Step description') },
+                    h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: editing.description ?? '', onChange: (event: any) => setEditing({ ...editing, description: event.target.value }) }),
+                  ),
+                  h('div', { className: 'kvmflow-actions' },
+                    h(Btn, { kind: 'primary', icon: 'check', onClick: () => { void saveStep(); }, disabled: busy !== '' }, t('保存步骤', 'Save step')),
+                    h(Btn, { onClick: () => setEditing(undefined) }, t('取消', 'Cancel')),
+                  ),
+                ),
+                h('div', { className: 'kvmflow-split' }),
+                h('div', { className: 'kvmflow-section-title kvmflow-inline-icon' }, icon('detailed', 14), t(`事件流（${selected.events?.length ?? 0}）`, `Events (${selected.events?.length ?? 0})`)),
+                (selected.events ?? []).length === 0
+                  ? h('div', { className: 'kvmflow-hint' }, t('尚无事件。', 'No events yet.'))
+                  : h('div', { className: 'kvmflow-events' }, [...(selected.events ?? [])].reverse().map((entry: any) => {
+                    const kind = eventKind(entry.event);
+                    return h('div', { key: entry.seq, className: 'kvmflow-event-row' },
+                      h('span', { className: 'kvmflow-event-seq' }, `#${entry.seq} ${formatTime(entry.at)}`),
+                      h('span', { className: 'kvmflow-event-kind' }, icon(kind.icon as any, 13), kind.label),
+                      h('span', { className: 'kvmflow-event-data', title: JSON.stringify(entry.event) }, describeEvent(entry.event)),
+                      h('div', { className: 'kvmflow-event-shots' },
+                        ...([['before', t('操作前', 'before')], ['after', t('操作后', 'after')]] as const).map(([side, label]) => {
+                          const path = shotSrc(entry[side]);
+                          return path === undefined
+                            ? h('span', { key: side, className: 'kvmflow-thumb-empty', title: t('无截图', 'No screenshot') })
+                            : h(ClickableShot, { key: `${entry.seq}-${side}`, shared, path, label, className: 'kvmflow-event-shot', onOpen: () => openShot(path, label) });
+                        }),
+                      ),
+                    );
+                  })),
+              ),
           ),
+          h(Modal, {
+            open: preview !== undefined,
+            wide: true,
+            title: preview?.label ?? t('截图', 'Screenshot'),
+            onClose: () => setPreview(undefined),
+          }, preview === undefined ? null : h(ImageViewer, { shared, path: preview.path, label: preview.label })),
         );
       }
 
@@ -2622,7 +3015,45 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const [composeName, setComposeName] = useState('');
         const [composeMode, setComposeMode] = useState('subflow');
         const [composeItems, setComposeItems] = useState([]);
+        const [editorPrefill, setEditorPrefill] = useState(undefined);
+        const [orderTick, setOrderTick] = useState(0);
+        const [dragWfId, setDragWfId] = useState('');
+        const [dropTarget, setDropTarget] = useState(undefined as undefined | { id: string; after: boolean });
+        // User-defined stable order (new ids appended). Selecting or editing never reorders.
+        const readOrder = (): string[] => {
+          try {
+            const raw = JSON.parse(window.localStorage.getItem('kvmflow.workflowOrder') ?? '[]');
+            return Array.isArray(raw) ? raw.filter((id: unknown) => typeof id === 'string') : [];
+          } catch { return []; }
+        };
+        const orderedWorkflows = (() => {
+          const order = readOrder();
+          const byId = new Map(workflows.map((entry: any) => [entry.id, entry] as [string, any]));
+          const result: any[] = [];
+          for (const id of order) {
+            const entry = byId.get(id);
+            if (entry !== undefined) { result.push(entry); byId.delete(id); }
+          }
+          for (const entry of workflows) if (byId.has(entry.id)) result.push(entry);
+          return result;
+        })();
+        const reorderWorkflows = (draggedId: string, targetId: string, after: boolean): void => {
+          const ids = orderedWorkflows.map((entry: any) => entry.id).filter((id: string) => id !== draggedId);
+          const at = ids.indexOf(targetId);
+          if (at < 0) return;
+          ids.splice(after ? at + 1 : at, 0, draggedId);
+          try { window.localStorage.setItem('kvmflow.workflowOrder', JSON.stringify(ids)); } catch { /* ignore */ }
+          setOrderTick((value: number) => value + 1);
+        };
         const importInputRef = useRef(null);
+        useEffect(() => {
+          const request = shared.runPrefill;
+          if (request === undefined || request === null) return;
+          setEditorPrefill(request);
+          setSelectedId(request.targetWorkflowId);
+          setListOpen(true);
+          shared.setRunPrefill(undefined);
+        }, [shared.runPrefill]);
         const importYamlFile = async (file: File | undefined): Promise<void> => {
           if (file === undefined) return;
           let text = '';
@@ -2717,9 +3148,15 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           : activeRun !== undefined && activeRun !== null
             ? t('已有执行进行中', 'A run is already active')
             : undefined;
-        const onRun = async (inputs: Record<string, unknown>): Promise<void> => {
-          const value = await runRpc(t('启动执行', 'Start run'), 'run.start', { workflowId: selectedId, deviceId: shared.deviceId, inputs });
+        const onRun = async (inputs: Record<string, unknown>, options?: { startNode?: string }): Promise<boolean> => {
+          const value = await runRpc(t('启动执行', 'Start run'), 'run.start', {
+            workflowId: selectedId,
+            deviceId: shared.deviceId,
+            inputs,
+            ...(options?.startNode === undefined ? {} : { startNode: options.startNode }),
+          });
           if (value !== undefined) {
+            shared.rememberRunInputs(selectedId, value.run.id, inputs);
             notify(
               value.run.status === 'armed'
                 ? t('已就绪：现在按下目标机电源键。', 'Armed: press the target power button now.')
@@ -2728,7 +3165,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               { label: t('查看执行', 'Supervise run'), onClick: () => setTab('runs') },
             );
             await refresh();
+            return true;
           }
+          return false;
         };
         const askAi = async (doc: any): Promise<void> => {
           const prompt = [
@@ -2747,18 +3186,18 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           );
         };
         const needle = filter.trim().toLowerCase();
-        const visible = workflows.filter((entry: any) => needle === '' || `${entry.name} ${entry.id} ${entry.description ?? ''}`.toLowerCase().includes(needle));
+        const visible = orderedWorkflows.filter((entry: any) => needle === '' || `${entry.name} ${entry.id} ${entry.description ?? ''}`.toLowerCase().includes(needle));
         const Editor = flowUi.FlowEditor;
         return h('div', { className: cn('kvmflow-wf', listOpen ? '' : 'collapsed') },
           h('aside', { className: 'kvmflow-wf-list', 'aria-label': t('工作流列表', 'Workflows') },
             h('div', { className: 'kvmflow-wf-list-head' },
-              h('span', { className: 'kvmflow-wf-list-title' }, t('工作流', 'Workflows'), h('span', { className: 'kvmflow-hint' }, ` ${workflows.length}`)),
-              h('button', { type: 'button', className: 'kvmflow-icon-btn', onClick: () => setListOpen(false), title: t('收起列表', 'Collapse the list'), 'aria-label': t('收起列表', 'Collapse the list') }, '‹'),
+              h('span', { className: 'kvmflow-wf-list-title kvmflow-inline-icon' }, icon('workflow', 15), t('工作流', 'Workflows'), h('span', { className: 'kvmflow-hint' }, ` ${workflows.length}`)),
+              h('button', { type: 'button', className: 'kvmflow-icon-btn kvmflow-icon-btn-sm', onClick: () => setListOpen(false), title: t('收起列表', 'Collapse the list'), 'aria-label': t('收起列表', 'Collapse the list') }, icon('back', 14)),
             ),
             h('div', { className: 'kvmflow-actions' },
-              h(Btn, { kind: 'primary', small: true, onClick: () => { void create(); }, disabled: busy !== '' }, t('+ 新建', '+ New')),
-              h(Btn, { small: true, onClick: () => importInputRef.current?.click(), disabled: busy !== '', title: t('从本地选择 YAML 文件导入工作流', 'Import a workflow from a local YAML file') }, t('导入', 'Import')),
-              validWorkflows.length >= 1 ? h(Btn, { small: true, onClick: openCompose, disabled: busy !== '', title: t('将多个工作流按顺序组合成一个大工作流', 'Combine multiple workflows in order into one') }, t('组合', 'Compose')) : null,
+              h(Btn, { kind: 'primary', small: true, icon: 'plus', onClick: () => { void create(); }, disabled: busy !== '' }, t('新建', 'New')),
+              h(Btn, { small: true, icon: 'download', onClick: () => importInputRef.current?.click(), disabled: busy !== '', title: t('从本地选择 YAML 文件导入工作流', 'Import a workflow from a local YAML file') }, t('导入', 'Import')),
+              validWorkflows.length >= 1 ? h(Btn, { small: true, icon: 'merge', onClick: openCompose, disabled: busy !== '', title: t('将多个工作流按顺序组合成一个大工作流', 'Combine multiple workflows in order into one') }, t('组合', 'Compose')) : null,
               h('input', {
                 ref: importInputRef,
                 type: 'file',
@@ -2772,21 +3211,46 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 },
               }),
             ),
-            workflows.length > 4 ? h('input', { className: 'kvmflow-input', placeholder: t('搜索…', 'Search…'), value: filter, onChange: (event: any) => setFilter(event.target.value) }) : null,
+            workflows.length > 4 ? h('div', { className: 'kvmflow-search' }, icon('search', 13), h('input', { className: 'kvmflow-input', placeholder: t('搜索工作流…', 'Search workflows…'), value: filter, onChange: (event: any) => setFilter(event.target.value) })) : null,
             workflows.length === 0
               ? h('div', { className: 'kvmflow-wf-empty' },
                 h('p', null, t('还没有工作流。', 'No workflows yet.')),
                 h('p', { className: 'kvmflow-hint' }, t('新建一个空白工作流在画布上搭建，或者先在“录制器”录一遍操作，让 AI 生成。', 'Create one and build it on the canvas, or record a run-through in the Recorder and let the agent generate it.')),
-                h(Btn, { onClick: () => setTab('recorder') }, t('去录制', 'Go to Recorder')),
+                h(Btn, { small: true, icon: 'record', onClick: () => setTab('recorder') }, t('去录制', 'Go to Recorder')),
               )
               : h('div', { className: 'kvmflow-wf-items' }, visible.map((entry: any) => h('div', {
                 key: entry.id,
                 role: 'button',
                 tabIndex: 0,
-                className: cn('kvmflow-wf-item', entry.id === selectedId ? 'selected' : '', entry.error ? 'invalid' : ''),
+                className: cn(
+                  'kvmflow-wf-item',
+                  entry.id === selectedId ? 'selected' : '',
+                  entry.error ? 'invalid' : '',
+                  dragWfId === entry.id ? 'dragging' : '',
+                  dropTarget?.id === entry.id && dragWfId !== entry.id ? (dropTarget.after ? 'drop-after' : 'drop-before') : '',
+                ),
+                draggable: true,
+                onDragStart: (event: any) => { setDragWfId(entry.id); event.dataTransfer.effectAllowed = 'move'; try { event.dataTransfer.setData('text/plain', entry.id); } catch { /* ignore */ } },
+                onDragEnd: () => { setDragWfId(''); setDropTarget(undefined); },
+                onDragOver: (event: any) => {
+                  if (dragWfId === '' || dragWfId === entry.id) return;
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = 'move';
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  const after = event.clientY > rect.top + rect.height / 2;
+                  if (dropTarget?.id !== entry.id || dropTarget.after !== after) setDropTarget({ id: entry.id, after });
+                },
+                onDrop: (event: any) => {
+                  event.preventDefault();
+                  const dragged = dragWfId || event.dataTransfer.getData('text/plain');
+                  if (dragged !== '' && dragged !== entry.id) reorderWorkflows(dragged, entry.id, dropTarget?.after ?? false);
+                  setDragWfId('');
+                  setDropTarget(undefined);
+                },
                 onClick: () => select(entry.id),
                 onKeyDown: (event: any) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(entry.id); } },
               },
+                h('span', { className: 'kvmflow-wf-handle', title: t('拖动调整顺序', 'Drag to reorder'), 'aria-hidden': true }, icon('grip', 12)),
                 h('div', { className: 'kvmflow-wf-item-name' },
                   activeRun?.workflowId === entry.id ? h('span', { className: 'kvmflow-dot on', title: t('执行中', 'running') }) : null,
                   h('span', null, entry.name),
@@ -2816,11 +3280,17 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               ))),
           ),
           h('section', { className: 'kvmflow-wf-main' },
-            listOpen ? null : h('button', { type: 'button', className: 'kvmflow-wf-reopen', onClick: () => setListOpen(true), 'aria-label': t('展开工作流列表', 'Show the workflow list') }, `› ${t('工作流', 'Workflows')}`),
             selectedId === ''
               ? h(Empty, null, t('从左侧选择或新建工作流。', 'Select or create a workflow on the left.'))
               : h(Editor, {
                 key: selectedId,
+                leading: listOpen ? undefined : h('button', {
+                  type: 'button',
+                  className: 'kvmflow-icon-btn kvmflow-icon-btn-sm',
+                  onClick: () => setListOpen(true),
+                  title: t('展开工作流列表', 'Show the workflow list'),
+                  'aria-label': t('展开工作流列表', 'Show the workflow list'),
+                }, icon('right', 14)),
                 rpc,
                 t,
                 workflowId: selectedId,
@@ -2829,6 +3299,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 run: activeRun?.workflowId === selectedId ? activeRun : undefined,
                 compact: shared.compact === true,
                 runDisabledReason,
+                ...(shared.lastRunInputs.has(selectedId) ? { lastInputs: shared.lastRunInputs.get(selectedId).inputs } : {}),
+                ...(editorPrefill !== undefined && editorPrefill.workflowId === selectedId ? { runPrefill: editorPrefill } : {}),
                 notify,
                 onRun,
                 onAskAi: (doc: any) => { void askAi(doc); },
@@ -2868,7 +3340,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 t(`已编排 ${composeItems.length} 个环节`, `${composeItems.length} stage${composeItems.length === 1 ? '' : 's'} selected`),
               ),
               h(Btn, { onClick: () => setComposeOpen(false) }, t('取消', 'Cancel')),
-              h(Btn, { kind: 'primary', disabled: busy !== '' || composeItems.length === 0, onClick: () => { void submitCompose(); } }, t('生成大工作流', 'Create composed workflow')),
+              h(Btn, { kind: 'primary', icon: 'merge', disabled: busy !== '' || composeItems.length === 0, onClick: () => { void submitCompose(); } }, t('生成大工作流', 'Create composed workflow')),
             ),
           },
             h(Field, { label: t('新工作流名称', 'New workflow name') },
@@ -2909,7 +3381,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                       h('div', { className: 'kvmflow-compose-item-name' }, wf.name),
                       h('div', { className: 'kvmflow-hint' }, t(`${wf.stepCount} 个节点`, `${wf.stepCount} nodes`)),
                     ),
-                    h(Btn, { small: true, onClick: () => addComposeItem(wf.id) }, t('+ 加入', '+ Add')),
+                    h(Btn, { small: true, icon: 'plus', onClick: () => addComposeItem(wf.id) }, t('加入', 'Add')),
                   )),
               ),
               h('div', { className: 'kvmflow-compose-col' },
@@ -2927,9 +3399,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                         h('div', { className: 'kvmflow-compose-item-info' },
                           h('div', { className: 'kvmflow-compose-item-name' }, wf?.name ?? item.workflowId),
                         ),
-                        h(Btn, { small: true, disabled: index === 0, onClick: () => moveComposeItem(index, -1), title: t('上移', 'Move up') }, '↑'),
-                        h(Btn, { small: true, disabled: index === composeItems.length - 1, onClick: () => moveComposeItem(index, 1), title: t('下移', 'Move down') }, '↓'),
-                        h(Btn, { small: true, kind: 'danger', onClick: () => setComposeItems((list: any[]) => list.filter((_: any, i: number) => i !== index)), title: t('移除', 'Remove') }, '×'),
+                        h(Btn, { small: true, iconOnly: true, disabled: index === 0, onClick: () => moveComposeItem(index, -1), title: t('上移', 'Move up'), 'aria-label': t('上移', 'Move up') }, h('span', { className: 'kf-flip-up' }, icon('down', 12))),
+                        h(Btn, { small: true, iconOnly: true, disabled: index === composeItems.length - 1, onClick: () => moveComposeItem(index, 1), title: t('下移', 'Move down'), 'aria-label': t('下移', 'Move down') }, icon('down', 12)),
+                        h(Btn, { small: true, kind: 'danger', iconOnly: true, onClick: () => setComposeItems((list: any[]) => list.filter((_: any, i: number) => i !== index)), title: t('移除', 'Remove'), 'aria-label': t('移除', 'Remove') }, icon('close', 12)),
                       ),
                       h('div', { className: 'kvmflow-row', style: { justifyContent: 'space-between' } },
                         h('span', { className: 'kvmflow-hint' }, t('该段失败时：', 'On stage failure:')),
@@ -2963,12 +3435,69 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         pause: ['暂停', 'Pause'],
       };
 
+      function RunPreview(shared: any): any {
+        const { state, deviceId, rpc, t, setTab, setDeviceId } = shared;
+        const id = deviceId !== '' ? deviceId : (state.defaultDeviceId ?? '');
+        const device = (state.devices ?? []).find((entry: any) => entry.id === id);
+        const [frame, setFrame] = useState(undefined);
+        const [frameError, setFrameError] = useState('');
+        const [paused, setPaused] = useState(false);
+        const inFlight = useRef(false);
+        const rateBackoffUntil = useRef(0);
+        const capture = useCallback(async () => {
+          if (!device || inFlight.current || Date.now() < rateBackoffUntil.current) return;
+          inFlight.current = true;
+          try {
+            const value = await rpc('screen.snapshot', { deviceId: id });
+            setFrame(value);
+            setFrameError('');
+          } catch (error: any) {
+            setFrameError(error?.message ?? String(error));
+            if (typeof error?.code === 'string' && error.code.includes('RATE_LIMITED')) rateBackoffUntil.current = Date.now() + 3000;
+          } finally {
+            inFlight.current = false;
+          }
+        }, [id, rpc, !!device]);
+        useEffect(() => { setFrame(undefined); setFrameError(''); }, [id]);
+        useEffect(() => {
+          if (id === '' || paused) return undefined;
+          const poll = () => { if (!document.hidden) void capture(); };
+          poll();
+          const timer = setInterval(poll, 1500);
+          return () => clearInterval(timer);
+        }, [id, paused, capture]);
+        const openLive = () => { setDeviceId(id); setTab('live'); };
+        if (!device) return null;
+        return h(Card, {
+          icon: 'monitor',
+          title: t('实时画面', 'Live screen'),
+          subtitle: device?.name ?? id,
+          actions: [
+            h(Btn, { small: true, iconOnly: true, icon: 'refresh', onClick: () => { void capture(); }, disabled: inFlight.current, title: t('刷新', 'Refresh'), 'aria-label': t('刷新', 'Refresh') }),
+            h(Btn, { small: true, iconOnly: true, icon: paused ? 'play' : 'pause', onClick: () => setPaused((value: boolean) => !value), title: paused ? t('继续', 'Resume') : t('暂停', 'Pause'), 'aria-label': paused ? t('继续', 'Resume') : t('暂停', 'Pause') }),
+            h(Btn, { small: true, iconOnly: true, icon: 'external', onClick: openLive, title: t('打开大屏实时画面', 'Open the live screen tab'), 'aria-label': t('打开大屏实时画面', 'Open the live screen tab') }),
+          ],
+        },
+          frame === undefined
+            ? h('div', { className: 'kvmflow-preview kvmflow-screen-empty', style: { aspectRatio: '16 / 9' } }, frameError === '' ? t('正在获取画面…', 'Loading screen…') : t('暂无画面', 'No signal'))
+            : h('img', {
+              className: 'kvmflow-preview',
+              src: `data:${frame.mediaType};base64,${frame.data}`,
+              alt: t('目标机实时画面', 'Target live screen'),
+              onClick: openLive,
+              title: t('点击打开实时画面页', 'Click to open the live screen tab'),
+            }),
+        );
+      }
+
       function RunsTab(shared: any): any {
         const { state, runRpc, rpc, refresh, busy, t } = shared;
         const [run, setRun] = useState(state.activeRun ?? undefined);
         const [selectedRunId, setSelectedRunId] = useState('');
         const [pollError, setPollError] = useState('');
         const [focusNode, setFocusNode] = useState(undefined);
+        const [jumpNode, setJumpNode] = useState('');
+        const [traceFilter, setTraceFilter] = useState('');
         const refreshRun = useCallback(async (): Promise<void> => {
           const id = selectedRunId || state.activeRun?.id;
           try {
@@ -3030,20 +3559,30 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const graphRun = current?.schema === 2;
         const nodeName = (id: string): string => (current?.steps ?? []).find((step: any) => step.id === id)?.name ?? id;
         const focusTrace = focusNode === undefined ? undefined : [...trace].reverse().find((entry: any) => entry.nodeId === focusNode);
+        const awaitingShot: string | undefined = awaiting?.nodeId === undefined
+          ? undefined
+          : ([...trace].reverse().find((entry: any) => entry.nodeId === awaiting.nodeId && entry.after !== undefined)?.after
+            ?? [...trace].reverse().find((entry: any) => entry.after !== undefined)?.after);
         const RunGraph = flowUi.RunGraph;
         const portName = (port: string): string => ({ next: t('下一步', 'next'), error: t('出错', 'error'), true: t('是', 'true'), false: t('否', 'false'), ok: t('满足', 'ok'), timeout: t('超时', 'timeout'), body: t('循环体', 'body'), done: t('结束循环', 'done'), found: t('找到', 'found'), not_found: t('未找到', 'not found'), unknown: t('无法识别', 'unknown'), default: t('其他', 'default'), success: t('成功', 'success'), failure: t('失败', 'failure') } as Record<string, string>)[port] ?? port;
         return h('div', { className: 'kvmflow-grid two' },
           h('div', null,
             h(Card, {
+              icon: 'play',
               title: current === undefined ? t('执行状态', 'Run status') : current.workflowName,
               subtitle: current === undefined ? t('暂无执行', 'none') : `${current.id} · ${formatDateTime(current.createdAt)}`,
             },
               h(CardActions, null,
-                current === undefined ? null : h(Pill, { tone: statusTone(current.status) }, statusLabel(t, current.status)),
+                current === undefined ? null : h(StatusPill, { tone: statusTone(current.status) }, statusLabel(t, current.status)),
                 current === undefined ? null : h('span', { className: 'kvmflow-hint' }, current.phase),
                 h('span', { style: { flex: '1 1 auto' } }),
-                canPause ? h(Btn, { onClick: () => { void control('pause'); }, disabled: busy !== '' }, t('暂停', 'Pause')) : null,
-                live ? h(Btn, { kind: 'danger', onClick: () => { void control('abort'); }, disabled: busy !== '' }, t('中止', 'Abort')) : null,
+                current !== undefined && !live ? h(Btn, {
+                  icon: 'refresh',
+                  onClick: () => shared.requestRerun(current),
+                  title: t('用上一次的输入重新打开执行表单', 'Reopen the run form prefilled with the last inputs'),
+                }, t('再次执行', 'Run again')) : null,
+                canPause ? h(Btn, { icon: 'pause', onClick: () => { void control('pause'); }, disabled: busy !== '' }, t('暂停', 'Pause')) : null,
+                live ? h(Btn, { kind: 'danger', icon: 'stop', onClick: () => { void control('abort'); }, disabled: busy !== '' }, t('中止', 'Abort')) : null,
               ),
               pollError === '' ? null : h('div', { className: 'kvmflow-notice err' }, pollError),
               current === undefined
@@ -3062,12 +3601,27 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                       awaiting.nodeId ? h('span', { className: 'kvmflow-hint' }, ` · ${nodeName(awaiting.nodeId)}`) : null,
                     ),
                     h('div', { className: 'kvmflow-awaiting-msg' }, awaiting.message),
+                    awaitingShot !== undefined ? h('div', { className: 'kvmflow-thumb-row' }, h(ImageThumb, { shared, path: awaitingShot, label: t('当前画面', 'screen') })) : null,
                     (awaiting.options ?? []).length === 0 ? null : h('div', { className: 'kvmflow-actions' },
-                      (awaiting.options ?? []).map((option: any) => h(Btn, { key: option.name, kind: 'primary', onClick: () => { void control('choose', { option: option.name }); }, disabled: busy !== '' }, option.label ?? option.name)),
+                      (awaiting.options ?? []).map((option: any, index: number) => h(Btn, { key: option.name, kind: index === 0 ? 'primary' : undefined, icon: index === 0 ? 'check' : undefined, onClick: () => { void control('choose', { option: option.name }); }, disabled: busy !== '' }, option.label ?? option.name)),
                     ),
                     (awaiting.routes ?? []).length === 0 ? null : h('div', { className: 'kvmflow-actions' },
                       h('span', { className: 'kvmflow-hint' }, t('改走：', 'Route via:')),
                       (awaiting.routes ?? []).map((port: string) => h(Btn, { key: port, onClick: () => { void control('route', { port }); }, disabled: busy !== '' }, portName(port))),
+                    ),
+                    !awaiting.jumpTargets?.length ? null : h('div', { className: 'kvmflow-actions' },
+                      h('span', { className: 'kvmflow-hint' }, t('跳到节点：', 'Jump to node:')),
+                      h('select', {
+                        className: 'kvmflow-input',
+                        style: { width: 'auto', maxWidth: '280px', height: 'var(--kvmflow-control-h)' },
+                        value: jumpNode,
+                        onChange: (event: any) => setJumpNode(event.target.value),
+                        'aria-label': t('选择要跳转的节点', 'Choose a node to jump to'),
+                      },
+                        h('option', { value: '' }, t('选择节点…', 'Choose a node…')),
+                        (awaiting.jumpTargets ?? []).map((step: any) => h('option', { key: step.id, value: step.id }, `${step.name} · ${step.id}`)),
+                      ),
+                      h(Btn, { disabled: busy !== '' || !awaiting.jumpTargets?.some((step: any) => step.id === jumpNode), onClick: () => { void control('jump', { nodeId: jumpNode }); } }, t('跳转', 'Jump')),
                     ),
                     h('div', { className: 'kvmflow-actions' }, actions.map(action => h(Btn, {
                       key: action,
@@ -3075,6 +3629,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                       onClick: () => { void control(action); },
                       disabled: busy !== '',
                     }, t(...(CONTROL_LABELS[action] ?? [action, action]) as [string, string])))),
+                    h('div', { className: 'kvmflow-hint' },
+                      awaiting.kind === 'human'
+                        ? t('这是工作流设置的人工确认节点，请根据目标机画面选择下一步。', 'This workflow stopped at a manual confirmation node; choose the next step that matches the target screen.')
+                        : t('重试：重跑此节点 · 跳过：走主路径 · 也可跳到任意节点或中止', 'Retry reruns this node · Skip takes the main path · Jump to any node or abort')),
                   ) : null,
                   !awaiting && current.reason && current.status !== 'succeeded' ? h('div', { className: 'kvmflow-notice err', style: { marginBottom: 0 } }, current.reason) : null,
                   current.status === 'succeeded' && current.outputs !== undefined ? h('div', { className: 'kvmflow-notice ok', style: { marginBottom: 0 } }, `${t('输出', 'Outputs')}: ${JSON.stringify(current.outputs)}`) : null,
@@ -3092,6 +3650,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     h('span', null, t(`视觉调用 ${current.visionCalls ?? 0}`, `${current.visionCalls ?? 0} vision calls`)),
                     Object.keys(current.vars ?? {}).length === 0 ? null : h('span', { className: 'kvmflow-mono', title: JSON.stringify(current.vars, null, 2) }, `vars ${JSON.stringify(current.vars).slice(0, 80)}`),
                   ) : null,
+                  (current.repairs ?? []).length === 0 ? null : h('div', { className: 'kvmflow-notice ok', style: { marginBottom: 0, flexDirection: 'column', alignItems: 'stretch' } },
+                    h('div', null, t(`AI 已自动修复工作流 ${current.repairs.length} 次（已保存）`, `AI repaired and saved the workflow ${current.repairs.length} time(s)`)),
+                    ...current.repairs.slice(-3).map((repair: any, index: number) => h('div', { key: index, className: 'kvmflow-hint' }, `${formatTime(repair.at)} · ${repair.summary}`)),
+                  ),
                   focusTrace !== undefined ? h('div', { className: 'kvmflow-trace-focus' },
                     h('div', { className: 'kvmflow-step-head' },
                       h('div', { className: 'kvmflow-step-name' }, nodeName(focusTrace.nodeId)),
@@ -3105,10 +3667,23 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     ),
                   ) : null,
                   graphRun ? h('div', null,
-                    h('div', { className: 'kvmflow-section-title' }, t(`执行轨迹（${trace.length}）`, `Trace (${trace.length})`)),
+                    h('div', { className: 'kvmflow-trace-toolbar' },
+                      h('div', { className: 'kvmflow-section-title' }, traceFilter.trim() === '' ? t(`执行轨迹（${trace.length}）`, `Trace (${trace.length})`) : t(`匹配 ${trace.filter((entry: any) => `${entry.nodeId} ${entry.port ?? ''} ${entry.reason ?? ''} ${nodeName(entry.nodeId)}`.toLowerCase().includes(traceFilter.trim().toLowerCase())).length} / ${trace.length}`, `${trace.filter((entry: any) => `${entry.nodeId} ${entry.port ?? ''} ${entry.reason ?? ''} ${nodeName(entry.nodeId)}`.toLowerCase().includes(traceFilter.trim().toLowerCase())).length} / ${trace.length} matched`)),
+                      trace.length === 0 ? null : h('input', {
+                        className: 'kvmflow-input kvmflow-trace-filter',
+                        placeholder: t('筛选轨迹…', 'Filter trace…'),
+                        value: traceFilter,
+                        onChange: (event: any) => setTraceFilter(event.target.value),
+                        'aria-label': t('筛选执行轨迹', 'Filter trace'),
+                      }),
+                    ),
                     trace.length === 0
                       ? h('div', { className: 'kvmflow-hint' }, live ? t('等待第一个节点…', 'Waiting for the first node…') : '—')
-                      : h('ol', { className: 'kvmflow-trace' }, [...trace].reverse().slice(0, 120).map((entry: any) => h('li', {
+                      : (() => {
+                        const needle = traceFilter.trim().toLowerCase();
+                        const visibleTrace = [...trace].reverse().filter((entry: any) => needle === '' || `${entry.nodeId} ${entry.port ?? ''} ${entry.reason ?? ''} ${nodeName(entry.nodeId)}`.toLowerCase().includes(needle));
+                        if (visibleTrace.length === 0) return h('div', { className: 'kvmflow-hint' }, t('没有匹配的轨迹。', 'No matching trace entries.'));
+                        return h('ol', { className: 'kvmflow-trace' }, visibleTrace.slice(0, 120).map((entry: any) => h('li', {
                         key: entry.seq,
                         className: cn('kvmflow-trace-row', entry.status, entry.nodeId === focusNode ? 'focus' : ''),
                         style: entry.depth > 0 ? { paddingLeft: `${8 + entry.depth * 14}px` } : undefined,
@@ -3119,7 +3694,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                         entry.port ? h('span', { className: cn('kvmflow-trace-port', entry.port === 'error' ? 'err' : '') }, `→ ${portName(entry.port)}`) : h('span', { className: 'kvmflow-trace-port' }, t('结束', 'end')),
                         h('span', { className: 'kvmflow-trace-reason', title: entry.reason }, entry.reason ?? ''),
                         h('span', { className: 'kvmflow-trace-time' }, `${formatTime(entry.at)} · ${entry.durationMs}ms`),
-                      ))),
+                      )));
+                      })(),
                   ) : h('div', { className: 'kvmflow-steps' }, (current.steps ?? []).map((step: any) => h('div', { key: step.id, className: cn('kvmflow-step', step.status) },
                     h('div', { className: 'kvmflow-step-head' },
                       h('div', { className: 'kvmflow-step-name' }, `${step.index + 1}. ${step.name}`),
@@ -3135,7 +3711,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             ),
           ),
           h('div', null,
-            h(Card, { title: t('执行日志', 'Run log'), subtitle: `${current?.log?.length ?? 0}` },
+            h(RunPreview, { ...shared, key: current?.deviceId ?? shared.deviceId, deviceId: current?.deviceId ?? shared.deviceId }),
+            h(Card, { icon: 'detailed', title: t('执行日志', 'Run log'), subtitle: `${current?.log?.length ?? 0}` },
               current === undefined
                 ? h('div', { className: 'kvmflow-hint' }, '—')
                 : h('div', { className: 'kvmflow-log' }, (current.log ?? []).slice(-80).reverse().map((entry: any, index: number) => h('div', { key: index, className: cn('kvmflow-log-row', entry.level === 'error' ? 'err' : entry.level === 'warn' ? 'warn' : '') },
@@ -3144,6 +3721,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 ))),
             ),
             h(Card, {
+              icon: 'versions',
               title: t('历史执行', 'Recent runs'),
               subtitle: `${state.recentRuns?.length ?? 0}`,
               actions: (state.recentRuns ?? []).some((entry: any) => entry.id !== state.activeRun?.id) ? [
@@ -3178,6 +3756,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     ),
                     h('div', { className: 'kvmflow-actions' },
                       h(Pill, { tone: statusTone(entry.status) }, statusLabel(t, entry.status)),
+                      isActive ? null : h(Btn, { small: true, onClick: () => shared.requestRerun(entry) }, t('重复执行', 'Run again')),
                       isActive ? null : h(ConfirmButton, {
                         small: true,
                         kind: 'danger',
@@ -3236,7 +3815,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         name: 'sidebar.right.pane.tab.title',
         key: RIGHT_TAB_ID,
       }, function KvmflowSidebarTabTitle(): any {
-        return h('span', null, 'KVMFlow');
+        return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } }, h(Icon, { size: 16 }), h('span', null, 'KVMFlow'));
       }));
 
     }

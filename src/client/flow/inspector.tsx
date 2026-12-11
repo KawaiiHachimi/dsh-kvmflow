@@ -5,6 +5,7 @@
  */
 import { useEffect, useState, type ReactNode } from 'react';
 import { portLabel } from './canvas';
+import { Icon } from './icons';
 import { portsFor, pruneEdges } from './model';
 import type { AvailableModel, FieldSpec, FlowDoc, FlowInputSpec, FlowIssue, FlowNodeDoc, NodeTypeSpec, Translate, VerifySpec } from './types';
 
@@ -81,7 +82,7 @@ function Row(props: { label: string; help?: string; children: ReactNode; wide?: 
 function Section(props: { title: string; children: ReactNode; open?: boolean; aside?: ReactNode }): ReactNode {
   return (
     <details className="kf-section" open={props.open !== false}>
-      <summary><span>{props.title}</span>{props.aside}</summary>
+      <summary><Icon name="right" size={12} className="kf-section-caret" /><span className="kf-section-title">{props.title}</span>{props.aside}</summary>
       <div className="kf-section-body">{props.children}</div>
     </details>
   );
@@ -374,6 +375,9 @@ export interface NodeInspectorProps {
   onRename: (to: string) => void;
   onDelete: () => void;
   onSetStart: () => void;
+  /** Open the run form starting at this node. */
+  onRunFrom?: () => void;
+  runFromDisabledReason?: string;
   onConnect: (port: string, target: string | undefined) => void;
   testing: boolean;
   testResult?: { port?: string; reason?: string; output?: unknown; after?: string; before?: string; durationMs?: number; error?: string };
@@ -470,6 +474,13 @@ export function NodeInspector(props: NodeInspectorProps): ReactNode {
               )}
             </div>
           ) : null}
+        </Section>
+      ) : null}
+      {props.onRunFrom !== undefined ? (
+        <Section title={t('从中间运行', 'Start here')}>
+          <button type="button" className="kf-btn" disabled={props.runFromDisabledReason !== undefined} title={props.runFromDisabledReason} onClick={props.onRunFrom}>
+            ▶ {t('从此节点开始运行', 'Run from this node')}
+          </button>
         </Section>
       ) : null}
       <div className="kf-inspector-foot">
@@ -577,17 +588,74 @@ export function DocumentInspector(props: {
           value={doc.inputs ?? {}}
           onChange={inputs => setInputs(inputs as Record<string, FlowInputSpec>)}
           makeValue={() => ({ type: 'string', required: true })}
-          renderValue={(spec: FlowInputSpec, update) => (
-            <div className="kf-inline">
-              <select className="kf-input kf-select" value={spec.type} onChange={event => update({ ...spec, type: event.target.value })}>
-                <option value="string">{t('文本', 'text')}</option>
-                <option value="secret">{t('密码（不落盘）', 'secret (never stored)')}</option>
-                <option value="number">{t('数字', 'number')}</option>
-                <option value="boolean">{t('是/否', 'boolean')}</option>
-              </select>
-              <label className="kf-check"><input type="checkbox" checked={spec.required !== false} onChange={event => update({ ...spec, required: event.target.checked })} />{t('必填', 'required')}</label>
-            </div>
-          )}
+          renderValue={(spec: FlowInputSpec, update) => {
+            const setDefault = (value: unknown): void => {
+              const next: FlowInputSpec = { ...spec };
+              if (value === undefined || value === null || value === '') delete next.default;
+              else next.default = value;
+              update(next);
+            };
+            const setType = (type: FlowInputSpec['type']): void => {
+              const next: FlowInputSpec = { ...spec, type };
+              if (type === 'secret') delete next.default;
+              else if (next.default !== undefined) {
+                if (type === 'number') {
+                  const number = Number(next.default);
+                  if (Number.isFinite(number)) next.default = number;
+                  else delete next.default;
+                } else if (type === 'boolean') {
+                  if (typeof next.default !== 'boolean') delete next.default;
+                } else {
+                  next.default = String(next.default);
+                }
+              }
+              update(next);
+            };
+            return (
+              <>
+                <div className="kf-inline">
+                  <select className="kf-input kf-select" value={spec.type} onChange={event => setType(event.target.value as FlowInputSpec['type'])}>
+                    <option value="string">{t('文本', 'text')}</option>
+                    <option value="secret">{t('密码（不落盘）', 'secret (never stored)')}</option>
+                    <option value="number">{t('数字', 'number')}</option>
+                    <option value="boolean">{t('是/否', 'boolean')}</option>
+                  </select>
+                  <label className="kf-check"><input type="checkbox" checked={spec.required !== false} onChange={event => update({ ...spec, required: event.target.checked })} />{t('必填', 'required')}</label>
+                </div>
+                {spec.type === 'secret' ? (
+                  <div className="kf-hint">{t('密码类输入不设预设值，执行时填写。', 'Secrets have no stored default; enter at run time.')}</div>
+                ) : (
+                  <div className="kf-inline">
+                    {spec.type === 'boolean' ? (
+                      <select
+                        className="kf-input kf-select"
+                        aria-label={t('预设值', 'Default value')}
+                        value={spec.default === undefined ? '' : String(spec.default)}
+                        onChange={event => setDefault(event.target.value === '' ? undefined : event.target.value === 'true')}
+                      >
+                        <option value="">{t('无预设值', 'No default')}</option>
+                        <option value="true">{t('是', 'true')}</option>
+                        <option value="false">{t('否', 'false')}</option>
+                      </select>
+                    ) : spec.type === 'number' ? (
+                      <NumberInput
+                        ariaLabel={t('预设值', 'Default value')}
+                        value={spec.default === undefined ? undefined : Number(spec.default)}
+                        onCommit={value => setDefault(value)}
+                      />
+                    ) : (
+                      <Text
+                        ariaLabel={t('预设值', 'Default value')}
+                        placeholder={t('预设值（可选）', 'Default value (optional)')}
+                        value={spec.default === undefined ? '' : String(spec.default)}
+                        onCommit={value => setDefault(value)}
+                      />
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          }}
         />
       </Section>
       <Section title={t('初始变量', 'Variables')} open={Object.keys(doc.vars ?? {}).length > 0} aside={<span className="kf-hint">{'{{vars.name}}'}</span>}>

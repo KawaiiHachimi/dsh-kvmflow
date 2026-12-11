@@ -49,6 +49,7 @@ const created = await flows.create({ name: 'OOBE graph' });
 const workflowId = created.document.id;
 
 const calls = [];
+const runRecords = new Map();
 let activeRun = null;
 let recentRuns = [];
 const hidEvents = [];
@@ -56,10 +57,12 @@ const device = { id: 'dev-1', name: 'Linkr', driver: 'linkr', baseUrl: 'http://x
 async function handle(method, params) {
   calls.push([method, params]);
   switch (method) {
-    case 'state': return { dataDir, devices: [device], defaultDeviceId: 'dev-1', recordings: [], workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}) };
+    case 'state': return { dataDir, settings: await store.getSettings(), devices: [device], defaultDeviceId: 'dev-1', recordings: [], workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}) };
     case 'flow.catalog': return { nodes: flows.catalog() };
     case 'flow.get': return flows.view(params.id);
     case 'flow.save': return flows.save({ id: params.id, ...(params.yaml ? { yaml: params.yaml } : {}), ...(params.document ? { document: params.document } : {}), ...(params.layout ? { layout: params.layout } : {}) });
+    case 'settings.set': return { settings: await store.saveSettings(params.settings) };
+    case 'flow.layout': return flows.saveLayout(params.id, params.layout);
     case 'flow.check': return flows.check(params);
     case 'flow.compose': return flows.compose(params);
     case 'model.list': return {
@@ -69,7 +72,7 @@ async function handle(method, params) {
       ],
       defaultModel: { provider: 'deepseek', model: 'deepseek-chat' },
     };
-    case 'run.get': return { run: activeRun };
+    case 'run.get': return { run: runRecords.get(params.id) ?? activeRun };
     case 'run.control': calls.push(['control', params]); return { run: activeRun };
     case 'run.delete': recentRuns = recentRuns.filter(entry => entry.id !== params.id); return { removed: params.id };
     case 'run.clear': { const n = recentRuns.length; recentRuns = []; return { removed: n }; }
@@ -209,7 +212,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   await settle(100);
   const composeDialog = document.querySelector('[role="dialog"]');
   assert.ok(composeDialog, 'compose modal opened');
-  await click(byText('.kvmflow-compose-col button', '+ 加入'));
+  await click(byText('.kvmflow-compose-col button', '加入'));
   await click(byText('.kvmflow-compose-modes button', '展平合并'));
   await click(byText('.kvmflow-modal-foot button', '生成大工作流'));
   await settle(300);
@@ -218,12 +221,37 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.equal(all.length, 3, 'original + imported + composed workflows persisted');
 });
 
+test('settings persist and a node can open the run form with the correct start', async () => {
+  await click(byText('[role="tab"]', '设置'));
+  const settings = document.querySelector('.kvmflow-settings');
+  assert.ok(settings && settings.textContent.includes('视觉模型'));
+  assert.ok(!settings.textContent.includes('画布外观'));
+  await click(settings.querySelector('input[type=checkbox]'));
+  assert.equal((await store.getSettings()).aiAutoDecide, true);
+  const delay = settings.querySelector('input[type=number]');
+  await act(async () => {
+    delay.focus();
+    delay.value = '25';
+    delay.blur();
+  });
+  await settle();
+  assert.equal((await store.getSettings()).aiDecideAfterSec, 25);
+  await click(byText('[role="tab"]', '工作流'));
+  await click(byText('.kvmflow-wf-item', 'OOBE graph'));
+  const card = byText('.kf-card', 'begin');
+  assert.ok(card);
+  await click(card);
+  await click(byText('.kf-inspector button', '从此节点开始运行'));
+  assert.equal(document.querySelector('.kf-run-form select').value, 'begin');
+  assert.ok(!calls.some(([method]) => method === 'run.start'), 'opening the form does not control a device');
+});
+
 test('devices tab uses modals for add/edit and delete confirmation, and unifies control heights', async () => {
   await click(byText('[role="tab"]', '设备'));
   await settle(150);
   assert.equal(document.querySelector('[role="dialog"]'), null, 'no modal initially');
   // Open Add Device modal.
-  await click(byText('button', '+ 添加设备'));
+  await click(byText('button', '添加设备'));
   await settle(80);
   const addDialog = document.querySelector('[role="dialog"]');
   assert.ok(addDialog && addDialog.textContent.includes('添加 IP-KVM 设备'), 'add device modal opened');
@@ -422,10 +450,36 @@ test('live tab: the + button adds a custom shortcut, which sends its chord and c
   assert.deepEqual(JSON.parse(dom.window.localStorage.getItem('kvmflow.shortcuts.hidden')), []);
 });
 
-test('no React errors were logged', () => {
+test('rerun loads the selected historical record and asks for missing secrets', async () => {
+  const id = 'wf-rerun';
+  await flows.save({ id, document: { version: 2, name: 'Rerun fixture', start: 'begin',
+    inputs: { label: { type: 'string' }, enabled: { type: 'boolean', required: true }, password: { type: 'secret', required: true } },
+    nodes: { begin: { type: 'key', config: { key: 'Enter' }, next: { next: 'done' } }, done: { type: 'end', config: { result: 'success' } } },
+  } });
+  activeRun = null;
+  const summary = { id: 'archived', workflowId: id, workflowName: 'Rerun fixture', deviceId: 'dev-1',
+    status: 'succeeded', phase: 'done', createdAt: 1, updatedAt: 2, currentStepIndex: 1, totalSteps: 2 };
+  recentRuns = [summary];
+  runRecords.set(summary.id, { ...summary, startNode: 'done', inputs: { label: { value: 'original' },
+    enabled: { value: false }, password: { provided: true, secret: true } }, steps: [], trace: [], log: [] });
+  await click(byText('button', '刷新'));
+  await click(byText('[role="tab"]', '执行'));
+  await click(byText('button', '重复执行'));
+  await settle(200);
+  const form = document.querySelector('.kf-run-form');
+  assert.ok(form);
+  assert.equal(form.querySelector('select').value, 'done');
+  assert.equal(form.querySelector('input[type=text]').value, 'original');
+  assert.equal(form.querySelectorAll('select')[1].value, 'false');
+  assert.equal(form.querySelector('input[type=password]').value, '');
+  assert.equal(byText('.kf-run-form button', '开始执行').disabled, true);
+  assert.ok(!calls.some(([method]) => method === 'run.start'));
+});
+
+test('no React errors were logged', async () => {
   console.error = originalError;
   const relevant = errors.filter(message => !/act\(|not wrapped in act/.test(message));
   assert.deepEqual(relevant, []);
-  root.unmount();
+  await act(async () => root.unmount());
   rmSync(dataDir, { recursive: true, force: true });
 });

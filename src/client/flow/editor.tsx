@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ReactFlowProvider } from '@xyflow/react';
 import { DRAG_MIME, FlowCanvas } from './canvas';
+import { Icon } from './icons';
 import { DocumentInspector, NodeInspector } from './inspector';
 import { clone, defaultConfig, forwardPort, freshId, portsFor, removeNode, renameNode, runOverlay } from './model';
 import type { AvailableModel, FlowDoc, FlowEditorProps, FlowIssue, FlowNodeDoc, FlowView, NodeTypeSpec, Point, RunGraphProps } from './types';
@@ -17,6 +18,12 @@ const CATEGORY_LABEL: Record<string, [string, string]> = {
   flow: ['流程', 'Control flow'],
   action: ['操作', 'Act'],
   data: ['数据', 'Data'],
+};
+const CATEGORY_ICON: Record<string, 'target' | 'workflow' | 'play' | 'hash'> = {
+  sense: 'target',
+  flow: 'workflow',
+  action: 'play',
+  data: 'hash',
 };
 
 /** The catalog is the same for every editor instance; fetch it once per page. */
@@ -97,16 +104,48 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   const [paletteFilter, setPaletteFilter] = useState('');
   const [showRunForm, setShowRunForm] = useState(false);
   const [runInputs, setRunInputs] = useState<Record<string, string>>({});
+  const [startNode, setStartNode] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResults, setTestResults] = useState<Record<string, any>>({});
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const history = useRef<{ past: FlowDoc[]; future: FlowDoc[] }>({ past: [], future: [] });
   const editSeq = useRef(0);
+  const savedDoc = useRef<FlowDoc>();
+  const writes = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueue = useCallback(<T,>(write: () => Promise<T>) => {
+    const next = writes.current.then(write);
+    writes.current = next.catch(() => undefined);
+    return next;
+  }, []);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const latest = useRef<{ doc?: FlowDoc; positions: Record<string, Point> }>({ positions: {} });
+  const asStrings = (values: Record<string, unknown> | undefined): Record<string, string> =>
+    Object.fromEntries(Object.entries(values ?? {}).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)]));
+  // Remember the previous run's inputs to save typing; kept only in page memory.
+  useEffect(() => {
+    let live = true;
+    setRunInputs(asStrings(props.lastInputs));
+    setStartNode(props.runPrefill?.startNode ?? '');
+    if (props.runPrefill) return;
+    if (props.lastInputs === undefined) {
+      void rpc('run.lastInputs', { workflowId }).then((value: any) => {
+        if (live && value?.inputs != null) {
+          setRunInputs(asStrings(value.inputs));
+        }
+      }).catch(() => undefined);
+    }
+    return () => { live = false; };
+  }, [workflowId, props.runPrefill?.token, rpc]);
+  useEffect(() => {
+    if (props.runPrefill === undefined) return;
+    setRunInputs(asStrings(props.runPrefill.inputs));
+    setStartNode(props.runPrefill.startNode ?? '');
+    setShowRunForm(true);
+  }, [props.runPrefill?.token]);
   latest.current = { doc, positions };
 
   const applyView = useCallback((value: FlowView, keepSelection = true) => {
+    savedDoc.current = value.document;
     setDoc(value.document);
     setPositions(value.graph.layout.nodes ?? {});
     setIssues(value.issues ?? []);
@@ -130,6 +169,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     }).catch((error: any) => { if (live) setLoadError(error?.message ?? String(error)); });
     return () => {
       live = false;
+      editSeq.current++;
       if (saveTimer.current !== undefined) clearTimeout(saveTimer.current);
     };
   }, [workflowId, rpc, applyView]);
@@ -138,20 +178,30 @@ function EditorInner(props: FlowEditorProps): ReactNode {
 
   const persist = useCallback(async (): Promise<boolean> => {
     const current = latest.current;
-    if (current.doc === undefined) return false;
+    if (current.doc?.id !== workflowId) return false;
     const seq = editSeq.current;
     setSaveState('saving');
     try {
-      const value: FlowView = await rpc('flow.save', { id: workflowId, document: current.doc, layout: { version: 1, nodes: current.positions } });
-      // A newer edit arrived while saving: keep it and let its own save win.
+      const layout = { version: 1, nodes: current.positions };
+      const value = await enqueue(async (): Promise<FlowView | undefined> => {
+        if (current.doc === savedDoc.current) {
+          await rpc('flow.layout', { id: workflowId, layout });
+          return;
+        }
+        return rpc('flow.save', { id: workflowId, document: current.doc, layout });
+      });
       if (seq !== editSeq.current) return true;
-      setIssues(value.issues ?? []);
-      setYaml(value.yaml);
+      if (value) {
+        savedDoc.current = current.doc;
+        setIssues(value.issues ?? []);
+        setYaml(value.yaml);
+      }
       setSaveState('saved');
       setSaveError('');
       props.onSaved();
       return true;
     } catch (error: any) {
+      if (seq !== editSeq.current) return false;
       const structural = issuesFromError(error);
       if (structural !== undefined) {
         setIssues(structural);
@@ -293,14 +343,22 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   const autoLayout = useCallback(async () => {
     const current = latest.current.doc;
     if (current === undefined) return;
+    const seq = editSeq.current;
     try {
       const checked = await rpc('flow.check', { document: current, id: workflowId });
+      if (current !== latest.current.doc || seq !== editSeq.current) return;
       if (checked.graph === undefined) {
         notify(t('先修正错误再自动排版。', 'Fix the errors before auto layout.'), 'warn');
         return;
       }
-      setPositions(checked.graph.layout.nodes);
-      latest.current = { doc: current, positions: checked.graph.layout.nodes };
+      const points = checked.graph.layout?.nodes;
+      if (!Object.keys(current.nodes).every(id => Number.isFinite(points?.[id]?.x) && Number.isFinite(points?.[id]?.y))) {
+        notify(t('排版结果缺少节点坐标，已保留原布局。', 'Layout returned incomplete node positions. Keeping the saved layout.'), 'warn');
+        return;
+      }
+      editSeq.current++;
+      setPositions(points);
+      latest.current = { doc: current, positions: points };
       setSaveState('dirty');
       scheduleSave(200);
       setFitToken(token => token + 1);
@@ -313,7 +371,10 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     if (yamlDraft === undefined) return;
     setSaveState('saving');
     try {
-      const value: FlowView = await rpc('flow.save', { id: workflowId, yaml: yamlDraft });
+      clearTimeout(saveTimer.current);
+      const revision = ++editSeq.current;
+      const value: FlowView = await enqueue(() => rpc('flow.save', { id: workflowId, yaml: yamlDraft }));
+      if (editSeq.current !== revision) return;
       history.current.past.push(clone(latest.current.doc as FlowDoc));
       applyView(value);
       setSaveState('saved');
@@ -393,29 +454,26 @@ function EditorInner(props: FlowEditorProps): ReactNode {
 
   const startRun = useCallback(async () => {
     const current = latest.current.doc;
-    if (current === undefined) return;
-    if (saveState !== 'saved') {
-      if (saveTimer.current !== undefined) clearTimeout(saveTimer.current);
-      if (!(await persist())) {
-        notify(t('工作流有错误，修正后再执行。', 'The workflow has errors; fix them before running.'), 'err');
-        return;
-      }
-    }
-    if (Object.keys(current.inputs ?? {}).length > 0 && !showRunForm) {
-      setShowRunForm(true);
-      return;
-    }
-    setShowRunForm(false);
+    if (!current || props.runDisabledReason) return;
     const inputs: Record<string, unknown> = {};
     for (const [name, spec] of Object.entries(current.inputs ?? {})) {
-      const raw = runInputs[name];
-      if (raw === undefined || raw === '') continue;
+      const raw = runInputs[name] ?? (spec.default == null ? '' : String(spec.default));
+      if (!raw.trim()) {
+        if (spec.required) return;
+        continue;
+      }
       inputs[name] = spec.type === 'number' ? Number(raw) : spec.type === 'boolean' ? raw === 'true' : raw;
     }
-    await props.onRun(inputs);
+    const start = startNode !== '' && current.nodes[startNode] !== undefined ? startNode : undefined;
+    if (saveState !== 'saved') {
+      clearTimeout(saveTimer.current);
+      if (!(await persist())) return;
+    }
+    if (await props.onRun(inputs, start === undefined ? undefined : { startNode: start }) === false) return;
+    setShowRunForm(false);
     // Secrets do not linger in the form after use.
     setRunInputs(values => Object.fromEntries(Object.entries(values).filter(([name]) => current.inputs[name]?.type !== 'secret')));
-  }, [notify, persist, props.onRun, runInputs, saveState, showRunForm, t]);
+  }, [persist, props.onRun, props.runDisabledReason, runInputs, saveState, startNode]);
 
   if (loadError !== '') return <div className="kf-empty">{loadError}</div>;
   if (doc === undefined || catalog === undefined) return <div className="kf-empty">{t('正在加载工作流…', 'Loading workflow…')}</div>;
@@ -436,11 +494,28 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     invalid: t('有错误，未保存', 'Not saved: errors'),
     error: t('保存失败', 'Save failed'),
   };
+  // Group start-node choices by their "[n]" stage prefix so long workflows stay navigable.
+  const startGroups: Array<{ title: string; items: Array<[string, FlowNodeDoc]> }> = [];
+  for (const [id, node] of Object.entries(doc.nodes)) {
+    const match = /^\[([^\]]+)\]/.exec(node.name ?? '');
+    const title = match === null ? t('其他', 'Other') : `[${match[1]}]`;
+    let group = startGroups.find(entry => entry.title === title);
+    if (group === undefined) {
+      group = { title, items: [] };
+      startGroups.push(group);
+    }
+    group.items.push([id, node]);
+  }
+  const runValue = (name: string, spec: FlowDoc['inputs'][string]): string => runInputs[name] ?? (spec.default === undefined ? '' : String(spec.default));
+  const missingInputs = Object.entries(doc.inputs)
+    .filter(([name, spec]) => spec.required && String(runValue(name, spec)).trim() === '')
+    .map(([name]) => name);
 
   return (
     <div className={`kf-editor${props.compact ? ' kf-compact' : ''}${inspectorOpen ? '' : ' kf-no-inspector'}`}>
       <div className="kf-toolbar">
         <div className="kf-toolbar-title">
+          {props.leading === undefined ? null : props.leading}
           <span className="kf-doc-name" title={doc.id}>{doc.name}</span>
           <span className={`kf-save kf-save-${saveState}`} title={saveError || undefined}>{stateLabel[saveState]}</span>
           {errorCount > 0 ? <span className="kf-chip err">{t(`${errorCount} 个错误`, `${errorCount} error${errorCount > 1 ? 's' : ''}`)}</span> : null}
@@ -452,36 +527,50 @@ function EditorInner(props: FlowEditorProps): ReactNode {
             <button type="button" role="tab" aria-selected={view === 'canvas'} className={view === 'canvas' ? 'on' : ''} onClick={() => setView('canvas')}>{t('画布', 'Canvas')}</button>
             <button type="button" role="tab" aria-selected={view === 'yaml'} className={view === 'yaml' ? 'on' : ''} onClick={() => { setView('yaml'); setYamlDraft(undefined); }}>YAML</button>
           </div>
-          <button type="button" className="kf-btn" onClick={() => undo(false)} disabled={history.current.past.length === 0} title={t('撤销（⌘Z）', 'Undo (⌘Z)')}>↶</button>
-          <button type="button" className="kf-btn" onClick={() => undo(true)} disabled={history.current.future.length === 0} title={t('重做（⇧⌘Z）', 'Redo (⇧⌘Z)')}>↷</button>
-          {view === 'canvas' ? <button type="button" className="kf-btn" onClick={() => { void autoLayout(); }}>{t('自动排版', 'Auto layout')}</button> : null}
-          <button type="button" className="kf-btn" onClick={() => { void exportYaml(); }} title={t('导出为本地 YAML 文件', 'Export workflow as a local YAML file')}>{t('导出', 'Export')}</button>
-          <button type="button" className="kf-btn" onClick={() => props.onAskAi(doc)}>{t('AI 编辑', 'Edit with AI')}</button>
-          <button type="button" className="kf-btn kf-btn-primary" onClick={() => { void startRun(); }} disabled={props.runDisabledReason !== undefined || errorCount > 0} title={props.runDisabledReason ?? (errorCount > 0 ? t('先修正错误', 'Fix the errors first') : undefined)}>
-            ▶ {t('执行', 'Run')}
+          <button type="button" className="kf-btn kf-btn-icon" onClick={() => undo(false)} disabled={history.current.past.length === 0} title={t('撤销（⌘Z）', 'Undo (⌘Z)')} aria-label={t('撤销', 'Undo')}><Icon name="undo" /></button>
+          <button type="button" className="kf-btn kf-btn-icon" onClick={() => undo(true)} disabled={history.current.future.length === 0} title={t('重做（⇧⌘Z）', 'Redo (⇧⌘Z)')} aria-label={t('重做', 'Redo')}><Icon name="redo" /></button>
+          {view === 'canvas' ? <button type="button" className="kf-btn" onClick={() => { void autoLayout(); }} title={t('按层级自动整理节点位置', 'Arrange nodes automatically')}><Icon name="tune" />{t('自动排版', 'Auto layout')}</button> : null}
+          <button type="button" className="kf-btn" onClick={() => { void exportYaml(); }} title={t('导出为本地 YAML 文件', 'Export workflow as a local YAML file')}><Icon name="upload" />{t('导出', 'Export')}</button>
+          <button type="button" className="kf-btn" onClick={() => props.onAskAi(doc)}><Icon name="sparkles" />{t('AI 编辑', 'Edit with AI')}</button>
+          <button type="button" className="kf-btn kf-btn-primary" onClick={() => setShowRunForm(true)} disabled={props.runDisabledReason !== undefined || errorCount > 0} title={props.runDisabledReason ?? (errorCount > 0 ? t('先修正错误', 'Fix the errors first') : undefined)}>
+            <Icon name="play" />{t('执行', 'Run')}
           </button>
-          <button type="button" className="kf-btn" aria-pressed={inspectorOpen} onClick={() => setInspectorOpen(open => !open)} title={t('显示/隐藏属性面板', 'Toggle the inspector')}>⫶</button>
+          <button type="button" className="kf-btn kf-btn-icon" aria-pressed={inspectorOpen} onClick={() => setInspectorOpen(open => !open)} title={t('显示/隐藏属性面板', 'Toggle the inspector')} aria-label={t('属性面板', 'Inspector')}><Icon name="panel" /></button>
         </div>
       </div>
 
       {showRunForm ? (
         <div className="kf-run-form">
-          <div className="kf-run-form-title">{t('运行输入', 'Run inputs')}</div>
+          <div className="kf-run-form-title">{t('运行设置', 'Run settings')}</div>
           <div className="kf-run-form-grid">
+            <label className="kf-field">
+              <span className="kf-field-label">{t('起始节点', 'Start node')}</span>
+              <select className="kf-input kf-select" value={startNode} onChange={event => setStartNode(event.target.value)}>
+                <option value="">{t('默认起点', 'Default start')} · {doc.start}</option>
+                {startGroups.map(group => (
+                  <optgroup key={group.title} label={group.title}>
+                    {group.items.map(([id, node]) => (
+                      <option key={id} value={id}>{node.name || id} · {id}</option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
             {Object.entries(doc.inputs).map(([name, spec]) => (
               <label key={name} className="kf-field">
                 <span className="kf-field-label">{name}{spec.required ? ' *' : ''}{spec.description ? ` — ${spec.description}` : ''}</span>
                 {spec.type === 'boolean' ? (
-                  <select className="kf-input kf-select" value={runInputs[name] ?? String(spec.default ?? 'false')} onChange={event => setRunInputs(values => ({ ...values, [name]: event.target.value }))}>
+                  <select className="kf-input kf-select" value={runValue(name, spec)} onChange={event => setRunInputs(values => ({ ...values, [name]: event.target.value }))}>
+                    <option value="">{t('请选择', 'Choose a value')}</option>
                     <option value="true">true</option>
                     <option value="false">false</option>
                   </select>
                 ) : (
                   <input
-                    className="kf-input"
+                    className={`kf-input${spec.required && runValue(name, spec).trim() === '' ? ' kf-missing' : ''}`}
                     type={spec.type === 'secret' ? 'password' : spec.type === 'number' ? 'number' : 'text'}
                     autoComplete={spec.type === 'secret' ? 'new-password' : 'off'}
-                    value={runInputs[name] ?? (spec.default === undefined ? '' : String(spec.default))}
+                    value={runValue(name, spec)}
                     onChange={event => setRunInputs(values => ({ ...values, [name]: event.target.value }))}
                   />
                 )}
@@ -489,9 +578,9 @@ function EditorInner(props: FlowEditorProps): ReactNode {
             ))}
           </div>
           <div className="kf-run-form-actions">
-            <span className="kf-hint">{t('密码类输入只在本次执行的内存中使用，不写入日志和磁盘。', 'Secret inputs live only in this run\'s memory; they are never logged or stored.')}</span>
+            <span className="kf-hint">{missingInputs.length > 0 ? t(`请填写必填输入：${missingInputs.join('、')}`, `Fill required inputs: ${missingInputs.join(', ')}`) : t('密码类输入只在本次执行的内存中使用，不写入日志和磁盘。', 'Secret inputs live only in this run\'s memory; they are never logged or stored.')}</span>
             <button type="button" className="kf-btn" onClick={() => setShowRunForm(false)}>{t('取消', 'Cancel')}</button>
-            <button type="button" className="kf-btn kf-btn-primary" onClick={() => { void startRun(); }}>▶ {t('开始执行', 'Start run')}</button>
+            <button type="button" className="kf-btn kf-btn-primary" disabled={missingInputs.length > 0 || !!props.runDisabledReason || errorCount > 0} onClick={() => { void startRun(); }}>▶ {t('开始执行', 'Start run')}</button>
           </div>
         </div>
       ) : null}
@@ -515,11 +604,11 @@ function EditorInner(props: FlowEditorProps): ReactNode {
       ) : (
         <div className="kf-workspace">
           <aside className="kf-palette" aria-label={t('节点', 'Nodes')}>
-            <input className="kf-input kf-palette-search" placeholder={t('搜索节点…', 'Search nodes…')} value={paletteFilter} onChange={event => setPaletteFilter(event.target.value)} />
+            <div className="kf-palette-search-wrap"><Icon name="search" size={13} /><input className="kf-input kf-palette-search" placeholder={t('搜索节点…', 'Search nodes…')} value={paletteFilter} onChange={event => setPaletteFilter(event.target.value)} /></div>
             <div className="kf-palette-hint">{selected === undefined ? t('拖到画布，或点击添加', 'Drag onto the canvas or click to add') : t('点击：接在选中节点之后', 'Click: continue after the selected node')}</div>
             {palette.map(group => (
               <div key={group.category} className="kf-palette-group">
-                <div className={`kf-palette-head kf-cat-${group.category}`}>{t(CATEGORY_LABEL[group.category][0], CATEGORY_LABEL[group.category][1])}</div>
+                <div className={`kf-palette-head kf-cat-${group.category}`}><Icon name={CATEGORY_ICON[group.category]} size={13} />{t(CATEGORY_LABEL[group.category][0], CATEGORY_LABEL[group.category][1])}</div>
                 {group.items.map(spec => (
                   <button
                     key={spec.type}
@@ -555,6 +644,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
               onDisconnect={(source, port) => connect(source, port, undefined)}
               onDeleteNodes={deleteNodes}
               onMove={moves => {
+                editSeq.current++;
                 const next = { ...latest.current.positions, ...moves };
                 setPositions(next);
                 latest.current = { doc: latest.current.doc, positions: next };
@@ -564,8 +654,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
               onDropType={(type, point) => addNode(type, point)}
             />
           </div>
-          {inspectorOpen ? (
-            <aside className="kf-inspector" aria-label={t('属性', 'Inspector')}>
+          <aside className="kf-inspector" aria-label={t('属性', 'Inspector')} aria-hidden={!inspectorOpen}>
               {selectedNode !== undefined && selected !== undefined ? (
                 <NodeInspector
                   doc={doc}
@@ -587,6 +676,8 @@ function EditorInner(props: FlowEditorProps): ReactNode {
                   }}
                   onDelete={() => deleteNodes([selected])}
                   onSetStart={() => edit({ ...(latest.current.doc as FlowDoc), start: selected })}
+                  onRunFrom={() => { setStartNode(selected); setShowRunForm(true); }}
+                  {...(props.runDisabledReason === undefined ? {} : { runFromDisabledReason: props.runDisabledReason })}
                   onConnect={(port, target) => connect(selected, port, target)}
                   testing={testing}
                   {...(testResults[selected] === undefined ? {} : { testResult: testResults[selected] })}
@@ -605,8 +696,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
                   onSelectNode={id => setSelected(id)}
                 />
               )}
-            </aside>
-          ) : null}
+          </aside>
         </div>
       )}
     </div>

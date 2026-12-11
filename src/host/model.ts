@@ -25,6 +25,7 @@ export interface VisionRequest {
   condition: string;
   context?: string;
   model?: ModelChoice;
+  reasoningEffort?: string;
   signal?: AbortSignal;
 }
 
@@ -118,7 +119,7 @@ const VISION_RETRY_TOKENS = 12_288;
 
 export async function askVision(
   ctx: any,
-  request: { data: Uint8Array; prompt: string; maxTokens?: number; model?: ModelChoice; signal?: AbortSignal },
+  request: { data: Uint8Array; prompt: string; maxTokens?: number; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal },
 ): Promise<string> {
   const llm = ctx.get('llm');
   const attachments = ctx.get('attachments');
@@ -151,7 +152,12 @@ export async function askVision(
     const chunks = llm.stream({
       provider: selection.provider,
       model: selection.model,
-      ...(typeof selection.reasoningEffort === 'string' ? { reasoningEffort: selection.reasoningEffort } : {}),
+      ...((() => {
+        const effort = request.reasoningEffort !== undefined && request.reasoningEffort !== ''
+          ? request.reasoningEffort
+          : selection.reasoningEffort;
+        return typeof effort === 'string' && effort !== '' ? { reasoningEffort: effort } : {};
+      })()),
       messages: [{
         role: 'user',
         content: [
@@ -200,7 +206,7 @@ export async function verifyWithVision(ctx: any, request: VisionRequest): Promis
     `Success condition: ${request.condition}`,
     ...(request.context === undefined || request.context === '' ? [] : ['', `Step context: ${request.context}`]),
   ].join('\n');
-  const text = await askVision(ctx, { data: request.data, prompt, maxTokens: 400, ...(request.model === undefined ? {} : { model: request.model }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
+  const text = await askVision(ctx, { data: request.data, prompt, maxTokens: 400, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
   return parseVerdict(text);
 }
 
@@ -250,7 +256,7 @@ export interface ClassifyVerdict {
  */
 export async function classifyWithVision(
   ctx: any,
-  request: { data: Uint8Array; labels: Record<string, string>; prompt?: string; model?: ModelChoice; signal?: AbortSignal },
+  request: { data: Uint8Array; labels: Record<string, string>; prompt?: string; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal },
 ): Promise<ClassifyVerdict> {
   const names = Object.keys(request.labels);
   const prompt = [
@@ -263,7 +269,7 @@ export async function classifyWithVision(
     ...names.map(name => `- ${name}: ${request.labels[name]}`),
     '- unknown: none of the above',
   ].join('\n');
-  const raw = await askVision(ctx, { data: request.data, prompt, maxTokens: 300, ...(request.model === undefined ? {} : { model: request.model }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
+  const raw = await askVision(ctx, { data: request.data, prompt, maxTokens: 300, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
   const parsed = parseJsonObject(raw);
   let label = typeof parsed?.label === 'string' ? parsed.label.trim() : '';
   if (!names.includes(label)) {
@@ -283,7 +289,7 @@ export async function classifyWithVision(
  */
 export async function extractWithVision(
   ctx: any,
-  request: { data: Uint8Array; fields: string[]; prompt: string; model?: ModelChoice; signal?: AbortSignal },
+  request: { data: Uint8Array; fields: string[]; prompt: string; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal },
 ): Promise<{ values: Record<string, unknown>; raw: string }> {
   const prompt = [
     'You read information off a screenshot of a computer screen captured through an IP-KVM.',
@@ -291,7 +297,7 @@ export async function extractWithVision(
     `Reply with only a JSON object with exactly these keys: ${request.fields.map(field => JSON.stringify(field)).join(', ')}.`,
     'Use null for a value that is not visible. Copy text exactly as shown.',
   ].join('\n');
-  const raw = await askVision(ctx, { data: request.data, prompt, maxTokens: 600, ...(request.model === undefined ? {} : { model: request.model }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
+  const raw = await askVision(ctx, { data: request.data, prompt, maxTokens: 600, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
   const parsed = parseJsonObject(raw);
   if (parsed === undefined) throw new Error(`vision extract did not return JSON: ${raw.slice(0, 200)}`);
   const values: Record<string, unknown> = {};
@@ -307,7 +313,7 @@ export async function extractWithVision(
  */
 export async function locateWithVision(
   ctx: any,
-  request: { data: Uint8Array; target: string; context?: string; model?: ModelChoice; signal?: AbortSignal },
+  request: { data: Uint8Array; target: string; context?: string; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal },
 ): Promise<{ found: boolean; x?: number; y?: number; reason: string; raw: string }> {
   const prompt = [
     'You locate a UI element on a screenshot of a computer screen captured through an IP-KVM.',
@@ -316,7 +322,7 @@ export async function locateWithVision(
     'Coordinates are fractions of the image: x from 0 (left edge) to 1 (right edge), y from 0 (top edge) to 1 (bottom edge).',
     'Reply with only a JSON object: {"found": true|false, "x": <number>, "y": <number>, "reason": "<one short sentence>"} giving the centre of the element.',
   ].join('\n');
-  const raw = await askVision(ctx, { data: request.data, prompt, maxTokens: 300, ...(request.model === undefined ? {} : { model: request.model }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
+  const raw = await askVision(ctx, { data: request.data, prompt, maxTokens: 300, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
   const parsed = parseJsonObject(raw);
   const reason = typeof parsed?.reason === 'string' ? parsed.reason.slice(0, 500) : raw.slice(0, 300);
   if (parsed === undefined || parsed.found !== true) return { found: false, reason, raw };

@@ -48,6 +48,7 @@ export type Decision =
   | { action: 'abort' }
   | { action: 'finish' }
   | { action: 'route'; port: string }
+  | { action: 'jump'; nodeId: string }
   | { action: 'choose'; option: string }
   | { action: 'resume' };
 
@@ -76,7 +77,7 @@ export interface InterpreterHost {
   /** Persist the run record; awaited after every node. */
   flush(): Promise<void>;
   /** Suspend for an operator decision. */
-  decide(request: DecisionRequest): Promise<Decision>;
+  decide(request: DecisionRequest, flow?: FlowDocument): Promise<Decision>;
   sleep(ms: number): Promise<void>;
   /** Release every held key and mouse button on the target. */
   releaseAll(): Promise<void>;
@@ -117,10 +118,13 @@ const MAX_TRACE = 500;
 /** Thrown for a node-level failure that the retry policy should see. */
 class NodeFailure extends Error {
   readonly nodeId: string;
-  constructor(nodeId: string, message: string) {
+  /** Run-shot path of the screen that failed the check, when there was one. */
+  readonly frame?: string;
+  constructor(nodeId: string, message: string, frame?: string) {
     super(message);
     this.name = 'NodeFailure';
     this.nodeId = nodeId;
+    this.frame = frame;
   }
 }
 
@@ -181,10 +185,14 @@ export class Interpreter {
 
   /**
    * Run the graph from its start node.
+   * @param startNode - optional node id to begin at instead of the document start.
    * @returns the terminal result.
    */
-  async run(): Promise<RunOutcome> {
-    let current: string | undefined = this.document.start;
+  async run(startNode?: string): Promise<RunOutcome> {
+    if (startNode !== undefined && this.document.nodes[startNode] === undefined) {
+      throw new Error(`start node ${JSON.stringify(startNode)} does not exist`);
+    }
+    let current: string | undefined = startNode ?? this.document.start;
     let previous: string | undefined;
     let iterations = 0;
     // Time spent waiting for a human does not count against the budget.
@@ -192,10 +200,10 @@ export class Interpreter {
     const decide = this.host.decide.bind(this.host);
     this.host = {
       ...this.host,
-      decide: async request => {
+      decide: async (request, flow = this.document) => {
         const paused = Date.now();
         try {
-          return await decide(request);
+          return await decide(request, flow);
         } finally {
           deadline.at += Date.now() - paused;
         }
@@ -290,7 +298,7 @@ export class Interpreter {
       nodeType: node.type,
       status: port === 'error' ? 'failed' : (outcome.retried === true ? 'retried' : 'ok'),
       port,
-      ...(node.next[port] === undefined ? {} : { target: node.next[port] }),
+      ...(outcome.jump !== undefined ? { target: outcome.jump } : node.next[port] === undefined ? {} : { target: node.next[port] }),
       ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
       ...(outcome.before === undefined ? {} : { before: outcome.before }),
       ...(outcome.after === undefined ? {} : { after: outcome.after }),
@@ -328,6 +336,10 @@ export class Interpreter {
       this.state.visits[node.id] = 0;
       return { next: node.next[(decision as { port: string }).port] };
     }
+    if (decision.action === 'jump') {
+      this.state.visits[decision.nodeId] = 0;
+      return { next: decision.nodeId };
+    }
     this.state.visits[node.id] = 0;
     return { next: node.id };
   }
@@ -348,6 +360,10 @@ export class Interpreter {
       if (decision.action === 'finish') return { end: { result: 'success', reason: 'the operator finished the run at an unconnected port' } };
       if (decision.action === 'retry' || decision.action === 'resume') return { next: node.id };
       if (decision.action === 'route' && node.next[decision.port] !== undefined) return { next: node.next[decision.port] };
+      if (decision.action === 'jump') {
+        if (this.document.nodes[decision.nodeId] === undefined) throw new NodeFailure(node.id, `jump target ${JSON.stringify(decision.nodeId)} does not exist`);
+        return { next: decision.nodeId };
+      }
       if (decision.action === 'skip') {
         const port = this.forwardPort(node);
         if (port !== undefined) return { next: node.next[port] };
@@ -375,8 +391,9 @@ export class Interpreter {
         this.host.log('error', `node "${node.name}" failed: ${message}`);
         this.bumpResult(node.id, { status: 'failed' });
         const errorTarget = node.next.error;
+        const frame = error instanceof NodeFailure ? error.frame : undefined;
         if (errorTarget !== undefined) {
-          return { port: 'error', reason: message, output: { error: message }, retried: attempt > 1 };
+          return { port: 'error', reason: message, output: { error: message }, retried: attempt > 1, ...(frame === undefined ? {} : { after: frame }) };
         }
         const routes = Object.keys(node.next);
         const forward = this.forwardPort(node);
@@ -391,6 +408,13 @@ export class Interpreter {
           });
           if (decision.action === 'abort') throw aborted();
           if (decision.action === 'retry' || decision.action === 'resume') break;
+          if (decision.action === 'jump') {
+            if (this.document.nodes[decision.nodeId] === undefined) {
+              this.host.log('warn', `jump target ${JSON.stringify(decision.nodeId)} does not exist`);
+              continue;
+            }
+            return { port: 'next', jump: decision.nodeId, reason: `operator jumped to ${decision.nodeId} after: ${message}`, output: { error: message }, retried: attempt > 1, ...(frame === undefined ? {} : { after: frame }) };
+          }
           if (decision.action === 'skip' && forward !== undefined) chosen = forward;
           else if (decision.action === 'route' && node.next[decision.port] !== undefined) chosen = decision.port;
           else this.host.log('warn', `operator decision ${JSON.stringify(decision)} does not apply here`);
@@ -399,7 +423,7 @@ export class Interpreter {
           attempt = 0;
           continue;
         }
-        return { port: chosen, reason: `operator routed past the failure: ${message}`, output: { error: message }, retried: attempt > 1 };
+        return { port: chosen, reason: `operator routed past the failure: ${message}`, output: { error: message }, retried: attempt > 1, ...(frame === undefined ? {} : { after: frame }) };
       }
     }
   }
@@ -483,6 +507,9 @@ export class Interpreter {
           options,
         });
         if (decision.action === 'abort') throw aborted();
+        if (decision.action === 'jump') {
+          return { port: 'next', jump: decision.nodeId, reason: `operator jumped to ${decision.nodeId}`, output: { jump: decision.nodeId } };
+        }
         const names = options.map(option => option.name);
         const option = decision.action === 'choose' && names.includes(decision.option)
           ? decision.option
@@ -598,7 +625,7 @@ export class Interpreter {
       if (!verdict.passed) {
         const recovered = await this.recoverFromMismatch(node, previous, verdict.frame, 'precondition');
         if (recovered !== undefined) return recovered;
-        throw new NodeFailure(node.id, `precondition failed: ${verdict.reason}`);
+        throw new NodeFailure(node.id, `precondition failed: ${verdict.reason}`, verdict.frame?.rel);
       }
       before = verdict.frame ?? before;
     }
@@ -655,7 +682,7 @@ export class Interpreter {
       await send();
       verdict = await this.pollVerify(node.verify as VerifySpec, before, `node-${node.id}-after`);
     }
-    if (!verdict.passed) throw new NodeFailure(node.id, `verification failed: ${verdict.reason}`);
+    if (!verdict.passed) throw new NodeFailure(node.id, `verification failed: ${verdict.reason}`, verdict.frame?.rel);
     return {
       port: 'next',
       reason: `${describe}; ${verdict.reason}${repeats > 0 ? ` (after ${repeats} automatic repeat${repeats > 1 ? 's' : ''})` : ''}`,

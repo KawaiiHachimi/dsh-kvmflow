@@ -153,13 +153,19 @@ export interface FlowEditorProps {
   compact?: boolean;
   runDisabledReason?: string;
   notify: (message: string, tone?: string) => void;
-  onRun: (inputs: Record<string, unknown>) => Promise<void> | void;
+  onRun: (inputs: Record<string, unknown>, options?: { startNode?: string }) => Promise<boolean | void> | void;
+  /** Prefill the run form (used by "rerun" from a previous run). */
+  runPrefill?: { token: number; inputs: Record<string, unknown>; startNode?: string };
+  /** Last inputs submitted for this workflow, kept in page memory to prefill the form. */
+  lastInputs?: Record<string, unknown>;
   onAskAi: (doc: FlowDoc) => void;
   onDelete: () => void;
   onSaved: () => void;
   /** Tells the panel whether unsaved edits exist, so it can warn before leaving. */
   onDirtyChange?: (dirty: boolean) => void;
   renderThumb: (path: string | undefined, label: string) => any;
+  /** Optional control rendered left of the document title (e.g. reopen workflow list). */
+  leading?: any;
 }
 
 export interface RunGraphProps {

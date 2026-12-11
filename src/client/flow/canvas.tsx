@@ -5,6 +5,7 @@
  * only keeps transient drag positions locally and reports structural edits
  * back to its owner, so the document stays the single source of truth.
  */
+import { Icon } from './icons';
 import { memo, useCallback, useEffect, useMemo, useState, type DragEvent } from 'react';
 import {
   Background,
@@ -48,7 +49,7 @@ interface CardData extends Record<string, unknown> {
   t: Translate;
 }
 
-const CATEGORY_GLYPH: Record<string, string> = { flow: '◆', action: '▶', sense: '◉', data: '≡' };
+const CATEGORY_GLYPH: Record<string, 'workflow' | 'play' | 'target' | 'hash'> = { flow: 'workflow', action: 'play', sense: 'target', data: 'hash' };
 
 /** One node card: title, a one-line summary, and one labelled handle per output port. */
 const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<Node<CardData>>) {
@@ -71,7 +72,7 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<Node<CardD
     <div className={classes} title={issues.map(issue => issue.message).join('\n') || undefined}>
       <Handle type="target" position={Position.Left} id="in" className="kf-handle kf-handle-in" />
       <div className="kf-card-head">
-        <span className="kf-glyph" aria-hidden="true">{CATEGORY_GLYPH[category]}</span>
+        <span className="kf-glyph" aria-hidden="true"><Icon name={CATEGORY_GLYPH[category]} size={13} /></span>
         <span className="kf-card-title">{node.name || (spec ? t(spec.label[0], spec.label[1]) : node.type)}</span>
         {isStart ? <span className="kf-badge kf-badge-start">{t('起点', 'START')}</span> : null}
         {visits !== undefined && visits > 0 ? <span className="kf-badge kf-badge-visits" title={t('访问次数', 'visits')}>×{visits}</span> : null}
@@ -136,7 +137,9 @@ function rectsFromNodes(nodes: ReadonlyArray<Node<CardData>>): Rect[] {
 const SmartEdge = memo(function SmartEdge(props: EdgeProps) {
   const nodes = useNodes<Node<CardData>>();
   const rects = useMemo(() => rectsFromNodes(nodes), [nodes]);
-  const lane = typeof (props.data as any)?.lane === 'number' ? (props.data as any).lane : 0;
+  const data = props.data as { lane?: unknown; kind?: unknown } | undefined;
+  const lane = typeof data?.lane === 'number' ? data.lane : 0;
+  const kind = typeof data?.kind === 'string' ? data.kind : 'branch';
   const routed = useMemo(() => routeEdge({
     sourceId: props.source,
     targetId: props.target,
@@ -154,7 +157,7 @@ const SmartEdge = memo(function SmartEdge(props: EdgeProps) {
       {props.label ? (
         <EdgeLabelRenderer>
           <div
-            className="kf-edge-pill nodrag nopan"
+            className={`kf-edge-pill kf-edge-pill-${kind}${props.selected ? ' kf-edge-pill-selected' : ''} nodrag nopan`}
             style={{ transform: `translate(-50%, -50%) translate(${routed.labelX}px,${routed.labelY}px)` }}
           >
             {props.label}
@@ -261,7 +264,7 @@ export function FlowCanvas(props: CanvasProps): any {
           target,
           targetHandle: 'in',
           type: 'smart',
-          data: { lane },
+          data: { lane, kind: port.kind },
           className,
           animated: latest && overlay?.current !== undefined,
           deletable: !readOnly,
@@ -394,10 +397,7 @@ export function FlowCanvas(props: CanvasProps): any {
               aria-label={t('跟踪当前步骤', 'Follow the current step')}
               aria-pressed={follow}
             >
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" />
-                <circle cx="12" cy="12" r="3" />
-              </svg>
+              <Icon name="eye" size={14} />
             </ControlButton>
           ) : null}
         </Controls>
