@@ -24,6 +24,8 @@ export interface RouteInput {
   rects: readonly Rect[];
   /** Parallel-edge lane index (0, 1, 2, …) to separate edges sharing a corridor. */
   lane?: number;
+  /** Output order among ports of this node wired to the same target. */
+  siblings?: { index: number; count: number };
 }
 
 export interface RouteResult {
@@ -38,12 +40,53 @@ const NODE_WIDTH = 224;
 const STUB = 24;
 const CLEARANCE = 18;
 const LANE_STEP = 14;
+// A label pill is about 17px tall; leave a small gap on parallel detours.
+const DETOUR_ROW_STEP = 22;
 const CORNER_RADIUS = 10;
 
 /** Estimate a card's rendered size before React Flow measures it. */
 export function estimateNodeSize(portCount: number, hasSummary: boolean): { width: number; height: number } {
   const height = 74 + (hasSummary ? 34 : 0) + Math.max(0, portCount) * 20;
   return { width: NODE_WIDTH, height };
+}
+
+export interface LabelLink {
+  source: string;
+  target: string;
+  width: number;
+}
+
+/** Make a little room for long labels between neighboring cards without moving a whole column. */
+export function spaceLongLabels(rects: readonly Rect[], links: readonly LabelLink[]): Record<string, Point> {
+  const byId = new Map(rects.map(rect => [rect.id, rect]));
+  const incoming = new Map<string, LabelLink[]>();
+  for (const link of links) {
+    if (link.width <= 64) continue;
+    const group = incoming.get(link.target);
+    if (group) group.push(link);
+    else incoming.set(link.target, [link]);
+  }
+  const moves: Record<string, Point> = {};
+  // Resolve forward dependencies in their visual order, including chains of long labels.
+  for (const target of rects.filter(r => incoming.has(r.id)).sort((a, b) => a.x - b.x)) {
+    let shift = 0;
+    for (const link of incoming.get(target.id)!) {
+      const source = byId.get(link.source);
+      if (!source || source.y + source.height < target.y || target.y + target.height < source.y) continue;
+      const gap = target.x - ((moves[source.id]?.x ?? source.x) + source.width);
+      if (gap < 0 || gap > NODE_WIDTH) continue;
+      // Reserve a visible length of wire at each end of the single-line pill.
+      shift = Math.max(shift, Math.min(48, link.width + 2 * STUB - gap));
+    }
+    if (shift <= 0) continue;
+    for (const neighbor of rects) {
+      if (neighbor.x <= target.x || neighbor.y >= target.y + target.height + CLEARANCE ||
+          neighbor.y + neighbor.height + CLEARANCE <= target.y) continue;
+      shift = Math.min(shift, neighbor.x - (target.x + target.width) - STUB);
+    }
+    if (shift > 0) moves[target.id] = { x: target.x + shift, y: target.y };
+  }
+  return moves;
 }
 
 function inflate(rect: Rect, pad: number): Rect {
@@ -164,7 +207,7 @@ export function routeEdge(input: RouteInput): RouteResult {
   const { sourceId, targetId, sourceX, sourceY, targetX, targetY, rects } = input;
   const lane = input.lane ?? 0;
   const laneShift = (lane % 2 === 0 ? 1 : -1) * Math.ceil(lane / 2) * LANE_STEP;
-  const corridorShift = lane * LANE_STEP;
+  const corridorShift = lane * DETOUR_ROW_STEP;
 
   const sx = sourceX + STUB;
   const tx = targetX - STUB;
@@ -175,7 +218,14 @@ export function routeEdge(input: RouteInput): RouteResult {
     .map(rect => inflate(rect, CLEARANCE));
 
   if (!isBackEdge) {
-    const midX = Math.max(sx, Math.min(tx, (sx + tx) / 2 + laneShift));
+    const middle = (sx + tx) / 2;
+    const siblings = targetX - sourceX <= NODE_WIDTH ? input.siblings : undefined;
+    let midX = Math.max(sx, Math.min(tx, middle + laneShift));
+    if (siblings && siblings.count > 1) {
+      // Turn the inner branch first, so a vertical leg never cuts across a sibling's outgoing stem.
+      const rank = targetY <= sourceY ? siblings.index : siblings.count - 1 - siblings.index;
+      midX = middle + rank * Math.min(LANE_STEP, (tx - middle) / (siblings.count - 1));
+    }
     const direct = simplify([
       { x: sourceX, y: sourceY },
       { x: midX, y: sourceY },
@@ -183,7 +233,8 @@ export function routeEdge(input: RouteInput): RouteResult {
       { x: targetX, y: targetY },
     ]);
     if (!polylineHitsAny(direct, others)) {
-      const label = labelPoint(direct);
+      // The incoming segment is shared. Keep each short branch's label on its own stem.
+      const label = siblings ? { x: (sourceX + midX) / 2, y: sourceY } : labelPoint(direct);
       return { path: roundedPolylinePath(direct), labelX: label.x, labelY: label.y, points: direct, detoured: false };
     }
 
@@ -223,8 +274,8 @@ export function routeEdge(input: RouteInput): RouteResult {
   const spanBoxes = allInflated.filter(rect => rect.x + rect.width > spanMinX && rect.x < spanMaxX);
   const topY = (spanBoxes.length > 0 ? Math.min(...spanBoxes.map(rect => rect.y)) : Math.min(sourceY, targetY) - 60) - corridorShift;
   const bottomY = (spanBoxes.length > 0 ? Math.max(...spanBoxes.map(rect => rect.y + rect.height)) : Math.max(sourceY, targetY) + 60) + corridorShift;
-  const outX = Math.max(sx, sourceX + STUB + corridorShift);
-  const inX = Math.min(tx, targetX - STUB - corridorShift);
+  const outX = Math.max(sx, sourceX + STUB + lane * LANE_STEP);
+  const inX = Math.min(tx, targetX - STUB - lane * LANE_STEP);
 
   const above = simplify([
     { x: sourceX, y: sourceY },

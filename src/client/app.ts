@@ -1295,7 +1295,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const tabs: Array<{ id: string; zh: string; en: string; glyph: string }> = [
           { id: 'live', zh: '实时画面', en: 'Live screen', glyph: 'monitor' },
           { id: 'devices', zh: '设备', en: 'Devices', glyph: 'tune' },
-          { id: 'recorder', zh: '录制器', en: 'Recorder', glyph: 'record' },
+          { id: 'recorder', zh: '录制', en: 'Recordings', glyph: 'record' },
           { id: 'workflows', zh: '工作流', en: 'Workflows', glyph: 'workflow' },
           { id: 'runs', zh: '执行', en: 'Runs', glyph: 'play' },
           { id: 'settings', zh: '设置', en: 'Settings', glyph: 'gear' },
@@ -1317,8 +1317,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 state.activeRecording === undefined ? null : h('button', {
                   type: 'button',
                   className: 'kvmflow-pill kvmflow-pill-btn warn',
-                  onClick: () => setTab('recorder'),
-                  title: t('查看录制', 'Open the recorder'),
+                  onClick: () => setTab('live'),
+                  title: t('在实时画面中控制录制', 'Control the recording from the Live screen'),
                 }, h('span', { className: 'kvmflow-dot err kvmflow-rec-dot' }), t(`录制中 · ${state.activeRecording.eventCount} 事件`, `Recording · ${state.activeRecording.eventCount} events`)),
               ),
               h('p', { className: 'kvmflow-sub' },
@@ -1555,7 +1555,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           }
           return null;
         };
-        return h(Card, { icon: 'gear', title: t('设置', 'Settings'), subtitle: saveStatus === 'saving' ? t('正在保存…', 'Saving…') : saveStatus === 'error' ? t('保存失败', 'Save failed') : saveStatus === 'saved' ? t('已保存', 'Saved') : t('自动保存到本机', 'Saved locally automatically') },
+        return h(Card, { icon: 'gear', title: t('设置', 'Settings'), subtitle: saveStatus === 'saving' ? t('正在保存…', 'Saving…') : saveStatus === 'error' ? t('保存失败', 'Save failed') : saveStatus === 'saved' ? t('已保存', 'Saved') : undefined },
           h('fieldset', { className: 'kvmflow-settings', disabled: saveStatus === 'saving' },
             sections.map(section => h('div', { key: section.id, className: 'kvmflow-settings-group' },
               h('div', { className: 'kvmflow-settings-group-title' }, section.title),
@@ -2697,22 +2697,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       }
 
       function RecorderTab(shared: any): any {
-        const { state, deviceId, runRpc, rpc, refresh, busy, t, notify } = shared;
+        const { state, runRpc, rpc, refresh, busy, t, notify } = shared;
         const active = state.activeRecording;
         const recordings: any[] = state.recordings ?? [];
         const [selectedId, setSelectedId] = useState('');
         const [detail, setDetail] = useState(undefined);
         const [loading, setLoading] = useState(false);
-        const draft = shared.recordDraft;
-        const setDraft = shared.setRecordDraft;
-        const recordName = draft.name;
-        const recordDesc = draft.description;
-        const stepName = draft.stepName;
-        const stepDesc = draft.stepDesc;
-        const setRecordName = (value: string) => setDraft({ ...draft, name: value });
-        const setRecordDesc = (value: string) => setDraft({ ...draft, description: value });
-        const setStepName = (value: string) => setDraft({ ...draft, stepName: value });
-        const setStepDesc = (value: string) => setDraft({ ...draft, stepDesc: value });
         const [editing, setEditing] = useState(undefined);
         useEffect(() => {
           if (active !== undefined) {
@@ -2741,37 +2731,6 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           }, 2500);
           return () => clearInterval(timer);
         }, [selectedId, active?.id, load]);
-        const start = async (): Promise<void> => {
-          const value = await runRpc(t('开始录制', 'Start recording'), 'record.start', { deviceId, name: recordName || t('未命名录制', 'Untitled recording'), description: recordDesc });
-          if (value !== undefined) {
-            notify(
-              t('录制已开始，请在实时画面中操作。', 'Recording started; drive the target from the Live screen.'),
-              'ok',
-              { label: t('去实时画面', 'Go to Live screen'), onClick: () => shared.setTab('live') },
-            );
-            setDraft({ ...draft, name: '', description: '' });
-            setSelectedId(value.recording.id);
-            await refresh();
-          }
-        };
-        const mark = async (): Promise<void> => {
-          const value = await runRpc(t('标记步骤', 'Mark step'), 'record.markStep', { deviceId, name: stepName || t('步骤', 'Step'), description: stepDesc });
-          if (value !== undefined) {
-            setStepName('');
-            setStepDesc('');
-            await load(selectedId);
-            await refresh();
-          }
-        };
-        const stop = async (): Promise<void> => {
-          const value = await runRpc(t('停止录制', 'Stop recording'), 'record.stop');
-          if (value !== undefined) {
-            notify(t('录制已结束。', 'Recording stopped.'), 'ok');
-            setSelectedId(value.recording.id);
-            await load(value.recording.id);
-            await refresh();
-          }
-        };
         const saveStep = async (): Promise<void> => {
           if (editing === undefined) return;
           const value = await runRpc(t('保存步骤', 'Save step'), 'record.updateStep', {
@@ -2852,48 +2811,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         };
         return h('div', { className: 'kvmflow-rec' },
           h('div', { className: 'kvmflow-rec-side' },
-            h(Card, {
-              icon: 'record',
-              title: t('录制器', 'Recorder'),
-              subtitle: active === undefined ? t('未在录制', 'idle') : t('录制中', 'recording'),
-            },
-              active === undefined ? null : h(CardActions, null,
-                h(Btn, { kind: 'danger', icon: 'stop', onClick: () => { void stop(); }, disabled: busy !== '' }, t('停止录制', 'Stop')),
-              ),
-              active === undefined
-                ? h('div', { className: 'kvmflow-col' },
-                  h(Field, { label: t('名称', 'Name') },
-                    h('input', { className: 'kvmflow-input', value: recordName, placeholder: t('例如：BIOS 开启虚拟化', 'e.g. Enable virtualization in BIOS'), onChange: (event: any) => setRecordName(event.target.value) }),
-                  ),
-                  h(Field, { label: t('说明', 'Description') },
-                    h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: recordDesc, placeholder: t('这次录制要完成什么？', 'What should this recording accomplish?'), onChange: (event: any) => setRecordDesc({ ...draft, description: event.target.value }) }),
-                  ),
-                  h('div', { className: 'kvmflow-actions' },
-                    h(Btn, { kind: 'primary', icon: 'record', onClick: () => { void start(); }, disabled: deviceId === '' || busy !== '' }, t('开始录制', 'Start recording')),
-                  ),
-                  h('p', { className: 'kvmflow-hint' }, t('开始后，请在“实时画面”中操作目标机，并在每个有意义的阶段点击“标记步骤”。', 'After starting, drive the target from the Live screen and mark each meaningful stage as a step.')),
-                )
-                : h('div', { className: 'kvmflow-col' },
-                  h('div', { className: 'kvmflow-kv' },
-                    h('dt', null, t('名称', 'Name')), h('dd', null, active.name),
-                    h('dt', null, t('事件', 'Events')), h('dd', null, String(active.eventCount)),
-                    h('dt', null, t('步骤', 'Steps')), h('dd', null, String(active.stepCount)),
-                  ),
-                  h('div', { className: 'kvmflow-split' }),
-                  h(Field, { label: t('步骤名称', 'Step name') },
-                    h('input', { className: 'kvmflow-input', value: stepName, placeholder: t('例如：打开 Advanced', 'e.g. Open Advanced'), onChange: (event: any) => setStepName(event.target.value) }),
-                  ),
-                  h(Field, { label: t('步骤描述', 'Step description') },
-                    h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: stepDesc, placeholder: t('完成什么，画面应出现什么', 'What completes and what should appear'), onChange: (event: any) => setStepDesc(event.target.value) }),
-                  ),
-                  h('div', { className: 'kvmflow-actions' },
-                    h(Btn, { kind: 'primary', icon: 'star', onClick: () => { void mark(); }, disabled: busy !== '' }, t('标记步骤', 'Mark step')),
-                  ),
-                ),
-            ),
             h(Card, { icon: 'files', title: t('录制列表', 'Recordings'), subtitle: `${recordings.length}` },
               recordings.length === 0
-                ? h(Empty, null, t('还没有录制。从上方开始一次录制。', 'No recordings yet. Start one above.'))
+                ? h(Empty, null, t('还没有录制。在“实时画面”中开始录制。', 'No recordings yet. Start one from the Live screen.'))
                 : h('div', { className: 'kvmflow-col' }, recordings.map((recording: any) => h('div', {
                   key: recording.id,
                   role: 'button',
@@ -3215,8 +3135,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             workflows.length === 0
               ? h('div', { className: 'kvmflow-wf-empty' },
                 h('p', null, t('还没有工作流。', 'No workflows yet.')),
-                h('p', { className: 'kvmflow-hint' }, t('新建一个空白工作流在画布上搭建，或者先在“录制器”录一遍操作，让 AI 生成。', 'Create one and build it on the canvas, or record a run-through in the Recorder and let the agent generate it.')),
-                h(Btn, { small: true, icon: 'record', onClick: () => setTab('recorder') }, t('去录制', 'Go to Recorder')),
+                h('p', { className: 'kvmflow-hint' }, t('新建一个空白工作流在画布上搭建，或者先在“实时画面”录一遍操作，让 AI 生成。', 'Create one and build it on the canvas, or record a run-through from the Live screen and let the agent generate it.')),
+                h(Btn, { small: true, icon: 'record', onClick: () => setTab('live') }, t('去录制', 'Go record')),
               )
               : h('div', { className: 'kvmflow-wf-items' }, visible.map((entry: any) => h('div', {
                 key: entry.id,

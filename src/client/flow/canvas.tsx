@@ -6,7 +6,7 @@
  * back to its owner, so the document stays the single source of truth.
  */
 import { Icon } from './icons';
-import { memo, useCallback, useEffect, useMemo, useState, type DragEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -31,7 +31,7 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import { portsFor, summarize, type RunOverlay } from './model';
-import { estimateNodeSize, resolveOverlaps, routeEdge, type Rect } from './routing';
+import { estimateNodeSize, resolveOverlaps, routeEdge, spaceLongLabels, type LabelLink, type Rect } from './routing';
 import type { FlowDoc, FlowIssue, FlowNodeDoc, NodeTypeSpec, Point, PortSpec, Translate } from './types';
 
 export const DRAG_MIME = 'application/x-kvmflow-node';
@@ -133,11 +133,32 @@ function rectsFromNodes(nodes: ReadonlyArray<Node<CardData>>): Rect[] {
   });
 }
 
+/** Let CSS use the rendered pill width (including selected weight) when centering between cards. */
+function labelStyle(x: number, y: number, rects: readonly Rect[]): CSSProperties {
+  const gutter = 12; // Keep the handle and the last few pixels of line visible.
+  let left = -Infinity;
+  let right = Infinity;
+  for (const rect of rects) {
+    if (y + 9 < rect.y || y - 9 > rect.y + rect.height) continue;
+    const end = rect.x + rect.width;
+    if (end <= x) left = Math.max(left, end + gutter);
+    if (rect.x >= x) right = Math.min(right, rect.x - gutter);
+  }
+  let shift = '-50%';
+  if (Number.isFinite(left)) shift = `max(${shift}, ${left - x}px)`;
+  if (Number.isFinite(right)) shift = `min(${shift}, calc(${right - x}px - 100%))`;
+  return {
+    left: x, top: y,
+    maxWidth: Number.isFinite(right - left) ? Math.max(0, right - left) : undefined,
+    transform: `translate(${shift}, -50%)`,
+  };
+}
+
 /** Orthogonal edge that routes around intermediate cards and separates back-edges. */
 const SmartEdge = memo(function SmartEdge(props: EdgeProps) {
   const nodes = useNodes<Node<CardData>>();
   const rects = useMemo(() => rectsFromNodes(nodes), [nodes]);
-  const data = props.data as { lane?: unknown; kind?: unknown } | undefined;
+  const data = props.data as { lane?: unknown; kind?: unknown; siblings?: { index: number; count: number } } | undefined;
   const lane = typeof data?.lane === 'number' ? data.lane : 0;
   const kind = typeof data?.kind === 'string' ? data.kind : 'branch';
   const routed = useMemo(() => routeEdge({
@@ -149,7 +170,8 @@ const SmartEdge = memo(function SmartEdge(props: EdgeProps) {
     targetY: props.targetY,
     rects,
     lane,
-  }), [props.source, props.target, props.sourceX, props.sourceY, props.targetX, props.targetY, rects, lane]);
+    siblings: data?.siblings,
+  }), [props.source, props.target, props.sourceX, props.sourceY, props.targetX, props.targetY, rects, lane, data?.siblings]);
 
   return (
     <>
@@ -158,7 +180,8 @@ const SmartEdge = memo(function SmartEdge(props: EdgeProps) {
         <EdgeLabelRenderer>
           <div
             className={`kf-edge-pill kf-edge-pill-${kind}${props.selected ? ' kf-edge-pill-selected' : ''} nodrag nopan`}
-            style={{ transform: `translate(-50%, -50%) translate(${routed.labelX}px,${routed.labelY}px)` }}
+            title={typeof props.label === 'string' ? props.label : undefined}
+            style={labelStyle(routed.labelX, routed.labelY, rects)}
           >
             {props.label}
           </div>
@@ -195,6 +218,36 @@ export interface CanvasProps {
 export function FlowCanvas(props: CanvasProps): any {
   const { doc, positions, catalog, issues, overlay, selectedId, readOnly, t } = props;
   const flow = useReactFlow();
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const [labelLinks, setLabelLinks] = useState<LabelLink[]>([]);
+  useLayoutEffect(() => {
+    const host = canvasRef.current;
+    if (!host) return;
+    // Measure each distinct pill once at its selected weight, in unscaled canvas pixels.
+    const samples = new Map<string, HTMLSpanElement>();
+    const fragment = document.createDocumentFragment();
+    const links: Array<{ source: string; target: string; sample: HTMLElement }> = [];
+    for (const [source, node] of Object.entries(doc.nodes)) {
+      for (const port of portsFor(catalog.get(node.type), node.config ?? {})) {
+        const target = node.next?.[port.name];
+        if (port.kind === 'next' || !target || !Object.hasOwn(doc.nodes, target)) continue;
+        const text = portLabel(port, t);
+        let sample = samples.get(text);
+        if (!sample) {
+          sample = document.createElement('span');
+          sample.className = 'kf-edge-pill kf-edge-pill-selected';
+          sample.style.visibility = 'hidden';
+          sample.textContent = text;
+          samples.set(text, sample);
+          fragment.append(sample);
+        }
+        links.push({ source, target, sample });
+      }
+    }
+    host.append(fragment);
+    setLabelLinks(links.map(({ source, target, sample }) => ({ source, target, width: sample.offsetWidth })));
+    for (const sample of samples.values()) sample.remove();
+  }, [doc, catalog, t]);
 
   const issuesByNode = useMemo(() => {
     const map = new Map<string, FlowIssue[]>();
@@ -234,18 +287,32 @@ export function FlowCanvas(props: CanvasProps): any {
   }), [doc, positions, catalog, selectedId, readOnly, issuesByNode, overlay, t]);
 
   // Local copy so a drag moves smoothly; it is rebuilt whenever the document changes.
-  const [nodes, setNodes] = useState(derived);
-  useEffect(() => { setNodes(derived); }, [derived]);
+  const spaced = useMemo(() => {
+    const moves = spaceLongLabels(rectsFromNodes(derived), labelLinks);
+    return derived.map(node => moves[node.id] ? { ...node, position: moves[node.id] } : node);
+  }, [derived, labelLinks]);
+  const [nodes, setNodes] = useState(spaced);
+  useEffect(() => { setNodes(spaced); }, [spaced]);
 
+  const [selectedEdges, setSelectedEdges] = useState(() => new Set<string>());
   const edges = useMemo((): Edge[] => {
     const list: Edge[] = [];
     const targetCounts = new Map<string, number>();
     for (const [id, node] of Object.entries(doc.nodes)) {
       const ports = portsFor(catalog.get(node.type), node.config ?? {});
+      const byTarget = new Map<string, string[]>();
+      for (const { name } of ports) {
+        const target = node.next?.[name];
+        if (!target) continue;
+        const group = byTarget.get(target);
+        if (group) group.push(name);
+        else byTarget.set(target, [name]);
+      }
       for (const port of ports) {
         const target = node.next?.[port.name];
         if (target === undefined || !Object.hasOwn(doc.nodes, target)) continue;
         const key = `${id}:${port.name}`;
+        const siblings = byTarget.get(target)!;
         const lane = targetCounts.get(target) ?? 0;
         targetCounts.set(target, lane + 1);
         const taken = overlay?.taken.has(key) === true;
@@ -259,12 +326,13 @@ export function FlowCanvas(props: CanvasProps): any {
         ].filter(Boolean).join(' ');
         list.push({
           id: key,
+          selected: selectedEdges.has(key),
           source: id,
           sourceHandle: port.name,
           target,
           targetHandle: 'in',
           type: 'smart',
-          data: { lane, kind: port.kind },
+          data: { lane, kind: port.kind, siblings: siblings.length > 1 ? { index: siblings.indexOf(port.name), count: siblings.length } : undefined },
           className,
           animated: latest && overlay?.current !== undefined,
           deletable: !readOnly,
@@ -274,7 +342,7 @@ export function FlowCanvas(props: CanvasProps): any {
       }
     }
     return list;
-  }, [doc, catalog, overlay, readOnly, t]);
+  }, [doc, catalog, overlay, readOnly, t, selectedEdges]);
 
   const onNodesChange = useCallback((changes: NodeChange<Node<CardData>>[]) => {
     setNodes(current => {
@@ -298,6 +366,15 @@ export function FlowCanvas(props: CanvasProps): any {
   }, [props.onMove]);
 
   const onEdgesChange = useCallback((changes: EdgeChange[]) => {
+    // Controlled edges must reflect selection back to both the SVG and its portaled label.
+    setSelectedEdges(current => {
+      const next = new Set(current);
+      for (const change of changes) {
+        if (change.type === 'select' && change.selected) next.add(change.id);
+        else if (change.type === 'select' || change.type === 'remove') next.delete(change.id);
+      }
+      return next;
+    });
     if (readOnly) return;
     for (const change of changes) {
       if (change.type !== 'remove') continue;
@@ -362,7 +439,7 @@ export function FlowCanvas(props: CanvasProps): any {
   }, [flow, props.onDropType, readOnly]);
 
   return (
-    <div className="kf-canvas" onDragOver={onDragOver} onDrop={onDrop}>
+    <div ref={canvasRef} className="kf-canvas" onDragOver={onDragOver} onDrop={onDrop}>
       <ReactFlow
         nodes={nodes}
         edges={edges}

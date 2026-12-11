@@ -1,7 +1,18 @@
 // Geometry tests for obstacle-avoiding edge routing and AABB overlap resolution.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { routeEdge, resolveOverlaps, roundedPolylinePath } from '../src/client/flow/routing.ts';
+import { routeEdge, resolveOverlaps, roundedPolylinePath, spaceLongLabels } from '../src/client/flow/routing.ts';
+
+test('spaceLongLabels widens just the target gap and respects the next card', () => {
+  const source = { id: 'find', x: 0, y: 0, width: 224, height: 120 };
+  const target = { ...source, id: 'done', x: 314 };
+  const long = { source: 'find', target: 'done', width: 100 };
+  assert.deepEqual(spaceLongLabels([source, target], [long]), { done: { x: 362, y: 0 } });
+  assert.deepEqual(spaceLongLabels([source, target], [{ ...long, width: 38 }]), {});
+  const neighbor = { ...target, id: 'other', x: 570 };
+  assert.deepEqual(spaceLongLabels([source, target, neighbor], [long]), { done: { x: 322, y: 0 } });
+  assert.equal(target.x, 314, 'saved coordinates stay intact');
+});
 
 test('routeEdge: keeps a clean direct path when no intermediate card is in the way', () => {
   const rects = [
@@ -11,6 +22,24 @@ test('routeEdge: keeps a clean direct path when no intermediate card is in the w
   const res = routeEdge({ sourceId: 'a', targetId: 'b', sourceX: 224, sourceY: 60, targetX: 320, targetY: 60, rects });
   assert.equal(res.detoured, false);
   assert.match(res.path, /^M /);
+});
+
+test('routeEdge: short sibling branches keep labels on their own stems and turn in port order', () => {
+  const sourceX = 224;
+  const targetX = 320;
+  for (const targetY of [20, 160]) {
+    const turns = [60, 78, 96].map((sourceY, index) => {
+      const route = routeEdge({ sourceId: 'find', targetId: 'done', sourceX, sourceY, targetX, targetY,
+        rects: [], lane: index + 4, siblings: { index, count: 3 } });
+      const bend = route.points[1];
+      assert.equal(route.labelY, sourceY);
+      assert.ok(sourceX < route.labelX && route.labelX < bend.x);
+      assert.deepEqual(route.points.at(-1), { x: targetX, y: targetY });
+      return bend.x;
+    });
+    if (targetY < 60) assert.ok(turns[0] < turns[1] && turns[1] < turns[2]);
+    else assert.ok(turns[0] > turns[1] && turns[1] > turns[2]);
+  }
 });
 
 test('routeEdge: detours around an intermediate card blocking a cross-column edge', () => {

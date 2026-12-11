@@ -151,12 +151,14 @@ export const FLOW_CSS = `
 .kf-canvas .kf-edge-idle { opacity: 0.45; }
 .kf-canvas .kf-edge-label { font-size: 10.5px; }
 .kf-canvas .react-flow__edge.selected .react-flow__edge-path { stroke: var(--kf-flow); stroke-width: 2.4; }
+.kf-canvas .react-flow__edge.selected.kf-edge-error .react-flow__edge-path { stroke: color-mix(in srgb, var(--kf-error) 72%, #000); stroke-dasharray: 5 4; }
+.kf-edge-pill { position: absolute; pointer-events: auto; cursor: pointer; font-size: 10.5px; line-height: 1.25; padding: 1px 6px; border-radius: 999px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l1); box-sizing: border-box; width: max-content; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; }
 .kf-edge-pill-error { color: color-mix(in srgb, var(--kf-error) 80%, var(--dsw-alias-label-secondary)); border-color: color-mix(in srgb, var(--kf-error) 45%, var(--dsw-alias-border-l1)); }
-.kf-edge-pill-selected { color: var(--kf-flow); border-color: var(--kf-flow); background: color-mix(in srgb, var(--kf-flow) 12%, var(--dsw-alias-bg-layer-1)); font-weight: 600; }
+.kf-edge-pill-selected { color: var(--kf-flow); border-color: color-mix(in srgb, var(--kf-flow) 75%, #000); font-weight: 600; }
+.kf-edge-pill-error.kf-edge-pill-selected { color: color-mix(in srgb, var(--kf-error) 72%, #000); border-color: color-mix(in srgb, var(--kf-error) 55%, #000); }
 .kf-canvas .react-flow__controls-button.kf-follow svg { max-width: none; max-height: none; fill: none; }
 .kf-canvas .react-flow__controls-button.kf-follow-on { color: var(--dsw-alias-brand-primary); }
 .kf-canvas .react-flow__controls-button.kf-follow-on svg { stroke: var(--dsw-alias-brand-primary); }
-.kf-edge-pill { position: absolute; pointer-events: none; font-size: 10.5px; line-height: 1.25; padding: 1px 6px; border-radius: 999px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l1); white-space: nowrap; }
 
 .kf-inspector { padding: 10px 12px 14px; min-width: 0; transition: opacity 0.16s ease; }
 .kf-no-inspector .kf-inspector { opacity: 0; pointer-events: none; padding: 0; border-width: 0; overflow: hidden; }
