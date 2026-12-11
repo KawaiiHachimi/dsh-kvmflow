@@ -14,6 +14,7 @@ export class Recorder {
     flushTimer;
     dirty = false;
     disposed = false;
+    stopListeners = new Set();
     constructor(deps) {
         this.store = deps.store;
         this.clientFor = deps.clientFor;
@@ -39,7 +40,7 @@ export class Recorder {
      * @param description - optional purpose.
      * @returns the new recording.
      */
-    async start(device, name, description = '') {
+    async start(device, name, description = '', mode = 'manual') {
         if (this.active !== undefined) {
             throw new StoreError('RECORDING_ACTIVE', `recording ${this.active.id} is already active`);
         }
@@ -50,6 +51,7 @@ export class Recorder {
             description,
             deviceId: device.id,
             status: 'recording',
+            mode,
             createdAt: now,
             updatedAt: now,
             events: [],
@@ -88,7 +90,7 @@ export class Recorder {
      * @param event - normalized Linkr event.
      * @returns the recorded event, or undefined when no recording is active.
      */
-    async append(device, event) {
+    async append(device, event, source) {
         if (this.active === undefined || this.active.status !== 'recording')
             return undefined;
         if (this.active.deviceId !== undefined && this.active.deviceId !== device.id)
@@ -98,6 +100,7 @@ export class Recorder {
             seq: this.active.events.length + 1,
             at: Date.now(),
             event,
+            ...(source === undefined ? {} : { source }),
             ...(before !== undefined ? { before } : {}),
         };
         this.active.events.push(record);
@@ -149,7 +152,7 @@ export class Recorder {
      * @param description - optional step description.
      * @param device - target device for a boundary screenshot.
      */
-    async markStep(device, name, description = '') {
+    async markStep(device, name, description = '', source) {
         if (this.active === undefined)
             throw new StoreError('NO_RECORDING', 'no recording is active');
         this.dirty = true;
@@ -175,6 +178,7 @@ export class Recorder {
             description,
             startSeq: boundary + 1,
             endSeq: boundary,
+            ...(source === undefined ? {} : { source }),
             ...(shot !== undefined ? { before: shot } : {}),
             createdAt: Date.now(),
         };
@@ -207,6 +211,23 @@ export class Recorder {
         if (previous !== undefined)
             previous.endSeq = this.active.events.length;
         await this.store.saveRecording(this.active);
+    }
+    /** Merge smart-recording context into the active recording. */
+    async annotateActive(patch) {
+        if (this.active === undefined)
+            throw new StoreError('NO_RECORDING', 'no recording is active');
+        if (patch.mode !== undefined)
+            this.active.mode = patch.mode;
+        if (patch.ai !== undefined)
+            this.active.ai = patch.ai;
+        if (typeof patch.description === 'string')
+            this.active.description = patch.description;
+        await this.store.saveRecording(this.active);
+    }
+    /** Subscribe to recordings that finish, whether by user, tool, or smart session. */
+    onStop(listener) {
+        this.stopListeners.add(listener);
+        return () => { this.stopListeners.delete(listener); };
     }
     /**
      * Stop the active recording.
@@ -248,6 +269,14 @@ export class Recorder {
         await this.store.saveRecording(finished);
         this.active = undefined;
         this.afterDevice = undefined;
+        for (const listener of [...this.stopListeners]) {
+            try {
+                await listener(finished);
+            }
+            catch (error) {
+                console.error('[kvmflow] recording stop listener failed:', error);
+            }
+        }
         return finished;
     }
     /** Release timers when the Host plugin unloads. */

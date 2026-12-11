@@ -1,7 +1,7 @@
 /** Manual recorder: keeps HID events and screenshot evidence for workflow generation. */
 import { LinkrClient, LinkrError, type LinkrEvent } from './linkr.js';
 import { Store, StoreError } from './store.js';
-import type { DeviceRecord, RecordingEventRecord, RecordingRecord, RecordingStepRecord } from './types.js';
+import type { DeviceRecord, RecordingAiContext, RecordingEventRecord, RecordingMode, RecordingRecord, RecordingStepRecord } from './types.js';
 
 const BEFORE_MIN_GAP_MS = 900;
 const AFTER_DEBOUNCE_MS = 700;
@@ -25,6 +25,7 @@ export class Recorder {
   private flushTimer: NodeJS.Timeout | undefined;
   private dirty = false;
   private disposed = false;
+  private readonly stopListeners = new Set<(recording: RecordingRecord) => void | Promise<void>>();
 
   constructor(deps: RecorderDeps) {
     this.store = deps.store;
@@ -54,7 +55,7 @@ export class Recorder {
    * @param description - optional purpose.
    * @returns the new recording.
    */
-  async start(device: DeviceRecord, name: string, description = ''): Promise<RecordingRecord> {
+  async start(device: DeviceRecord, name: string, description = '', mode: RecordingMode = 'manual'): Promise<RecordingRecord> {
     if (this.active !== undefined) {
       throw new StoreError('RECORDING_ACTIVE', `recording ${this.active.id} is already active`);
     }
@@ -65,6 +66,7 @@ export class Recorder {
       description,
       deviceId: device.id,
       status: 'recording',
+      mode,
       createdAt: now,
       updatedAt: now,
       events: [],
@@ -101,7 +103,7 @@ export class Recorder {
    * @param event - normalized Linkr event.
    * @returns the recorded event, or undefined when no recording is active.
    */
-  async append(device: DeviceRecord, event: LinkrEvent): Promise<RecordingEventRecord | undefined> {
+  async append(device: DeviceRecord, event: LinkrEvent, source?: 'ai' | 'human'): Promise<RecordingEventRecord | undefined> {
     if (this.active === undefined || this.active.status !== 'recording') return undefined;
     if (this.active.deviceId !== undefined && this.active.deviceId !== device.id) return undefined;
     const before = await this.captureBefore(device);
@@ -109,6 +111,7 @@ export class Recorder {
       seq: this.active.events.length + 1,
       at: Date.now(),
       event,
+      ...(source === undefined ? {} : { source }),
       ...(before !== undefined ? { before } : {}),
     };
     this.active.events.push(record);
@@ -156,7 +159,7 @@ export class Recorder {
    * @param description - optional step description.
    * @param device - target device for a boundary screenshot.
    */
-  async markStep(device: DeviceRecord, name: string, description = ''): Promise<RecordingStepRecord> {
+  async markStep(device: DeviceRecord, name: string, description = '', source?: 'ai' | 'human'): Promise<RecordingStepRecord> {
     if (this.active === undefined) throw new StoreError('NO_RECORDING', 'no recording is active');
     this.dirty = true;
     await this.flush();
@@ -179,6 +182,7 @@ export class Recorder {
       description,
       startSeq: boundary + 1,
       endSeq: boundary,
+      ...(source === undefined ? {} : { source }),
       ...(shot !== undefined ? { before: shot } : {}),
       createdAt: Date.now(),
     };
@@ -206,6 +210,21 @@ export class Recorder {
     const previous = this.active.steps[this.active.steps.length - 1];
     if (previous !== undefined) previous.endSeq = this.active.events.length;
     await this.store.saveRecording(this.active);
+  }
+
+  /** Merge smart-recording context into the active recording. */
+  async annotateActive(patch: { mode?: RecordingMode; ai?: RecordingAiContext; description?: string }): Promise<void> {
+    if (this.active === undefined) throw new StoreError('NO_RECORDING', 'no recording is active');
+    if (patch.mode !== undefined) this.active.mode = patch.mode;
+    if (patch.ai !== undefined) this.active.ai = patch.ai;
+    if (typeof patch.description === 'string') this.active.description = patch.description;
+    await this.store.saveRecording(this.active);
+  }
+
+  /** Subscribe to recordings that finish, whether by user, tool, or smart session. */
+  onStop(listener: (recording: RecordingRecord) => void | Promise<void>): () => void {
+    this.stopListeners.add(listener);
+    return () => { this.stopListeners.delete(listener); };
   }
 
   /**
@@ -243,6 +262,13 @@ export class Recorder {
     await this.store.saveRecording(finished);
     this.active = undefined;
     this.afterDevice = undefined;
+    for (const listener of [...this.stopListeners]) {
+      try {
+        await listener(finished);
+      } catch (error) {
+        console.error('[kvmflow] recording stop listener failed:', error);
+      }
+    }
     return finished;
   }
 

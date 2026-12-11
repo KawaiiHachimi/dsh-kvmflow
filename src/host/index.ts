@@ -2,6 +2,7 @@
 import { LinkrClient } from './linkr.js';
 import { Store, type StoreConfig } from './store.js';
 import { Recorder } from './recorder.js';
+import { SmartRecorder } from './smart.js';
 import { Runner } from './runner.js';
 import { registerTools } from './tools.js';
 import { handleRpc } from './rpc.js';
@@ -21,6 +22,7 @@ const PROMPT_TEXT = [
   'Operating loop: take kvmflow_snapshot before deciding an action; act in small steps; take another snapshot or call kvmflow_verify after each action. Never assume a click or keypress changed the screen.',
   'UI coordinates are normalized: (0,0) top-left, (1,1) bottom-right. Keyboard keys use KeyboardEvent.code (F2, Escape, Enter, KeyA); shortcuts pass an ordered keys array.',
   'Recording: start a recording, let the human drive the target or drive it yourself, mark each human-meaningful step with a name and description, stop, then read the recording with kvmflow_record_get. kvmflow_workflow_generate turns it into a linear graph.',
+  'AI smart recording: when the user starts an AI smart recording, kvmflow_smart_checkin reports progress with step boundaries, blocks for user guidance/manual takeover ({status:"blocked", reason}), marks completion ({status:"done"}) after verifying the goal, and reports the generated workflow ({status:"workflow", workflowId}).',
   'Workflows are graphs (schema v2): nodes with typed output ports wired by `next`. Read kvmflow_flow_catalog before authoring. Branch on screens with vision_classify (one call, N ports) or if/switch; wait with wait_until; repeat with loop or a back edge plus maxVisits; read values with vision_extract; find click targets with locate and template the coordinates. Every path should reach an end node.',
   'Edit an existing workflow with kvmflow_flow_patch (small, validated operations) instead of rewriting the YAML. Check a single node against the live screen with kvmflow_node_test before relying on it.',
   'BIOS: a workflow with a bios prelude taps the hotkey before power-on, waits for the first video signal, and then starts the graph. Ask the human to press the target power button only after the run reports armed/waiting for power.',
@@ -78,9 +80,10 @@ export function apply(ctx: any, config: Config = {}): void {
   void recorder.recover().catch(error => {
     console.error('[kvmflow] recorder recovery failed:', error);
   });
+  const smart = new SmartRecorder({ store, recorder });
   const runner = new Runner({ ctx, store, clientFor });
   const flows = new FlowService(store);
-  registerTools({ ctx, store, recorder, runner, flows, clientFor });
+  registerTools({ ctx, store, recorder, smart, runner, flows, clientFor });
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -134,7 +137,7 @@ export function apply(ctx: any, config: Config = {}): void {
         res.end(JSON.stringify({ ok: false, error: { code: 'kvmflow/BAD_REQUEST', message: 'method is required', details: {} } }));
         return;
       }
-      const result = await handleRpc({ ctx, store, recorder, runner, flows, clientFor, sessionFor }, envelope.method, envelope.params);
+      const result = await handleRpc({ ctx, store, recorder, smart, runner, flows, clientFor, sessionFor }, envelope.method, envelope.params);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(result));
     },
@@ -150,6 +153,7 @@ export function apply(ctx: any, config: Config = {}): void {
   }
 
   ctx.effect(() => () => {
+    smart.dispose();
     recorder.dispose();
     runner.dispose();
   }, 'kvmflow: teardown');

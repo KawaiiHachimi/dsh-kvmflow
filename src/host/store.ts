@@ -960,6 +960,8 @@ export class Store {
           eventCount: active.recording.events.length,
           stepCount: active.recording.steps.length,
           startedAt: active.recording.createdAt,
+          ...(active.recording.mode === undefined ? {} : { mode: active.recording.mode }),
+          ...(active.recording.ai?.status === undefined ? {} : { aiStatus: active.recording.ai.status }),
         },
       } : {}),
       workflows,

@@ -163,7 +163,7 @@ function findRecordingReference(recording, firstSeq) {
  * @param deps - Host services and KVMFlow state.
  */
 export function registerTools(deps) {
-    const { ctx, store, recorder, runner, flows, clientFor } = deps;
+    const { ctx, store, recorder, smart, runner, flows, clientFor } = deps;
     const register = (definition) => {
         const execute = definition.execute;
         ctx.tools.register({
@@ -228,6 +228,7 @@ export function registerTools(deps) {
         },
         async execute(args) {
             const device = store.getDevice(args?.deviceId);
+            await smart.gate(device.id);
             const snapshot = await clientFor(device).snapshot();
             const facts = imageFacts(snapshot.data);
             const image = args?.includeImage === false ? undefined : await saveImageValue(ctx, snapshot.data, `kvmflow-${device.id}-${Date.now()}.jpg`);
@@ -266,11 +267,13 @@ export function registerTools(deps) {
                 throw new Error('events must be a non-empty array');
             const events = args.events.map((event, index) => validateEvent(event, index));
             const device = store.getDevice(args?.deviceId);
+            await smart.gate(device.id);
             await clientFor(device).control(events);
             const active = recorder.current();
             if (active !== undefined && active.deviceId === device.id) {
+                const source = smart.sourceForDevice(device.id);
                 for (const event of events)
-                    await recorder.append(device, event);
+                    await recorder.append(device, event, source);
             }
             return { deviceId: device.id, sent: events.length };
         },
@@ -292,6 +295,7 @@ export function registerTools(deps) {
         },
         async execute(args) {
             const device = store.getDevice(args?.deviceId);
+            await smart.gate(device.id);
             const events = [];
             let description = '';
             if (Array.isArray(args?.keys) && args.keys.length > 0) {
@@ -322,8 +326,9 @@ export function registerTools(deps) {
             await clientFor(device).control(events);
             const active = recorder.current();
             if (active !== undefined && active.deviceId === device.id) {
+                const source = smart.sourceForDevice(device.id);
                 for (const event of events)
-                    await recorder.append(device, event);
+                    await recorder.append(device, event, source);
             }
             return { deviceId: device.id, description, sent: events.length };
         },
@@ -351,6 +356,7 @@ export function registerTools(deps) {
             }
             const action = typeof args?.action === 'string' ? args.action : 'click';
             const device = store.getDevice(args?.deviceId);
+            await smart.gate(device.id);
             // x/y are measured on the image the model sees; the target's own screen is
             // the absolute-coordinate space, so letterboxed frames convert here.
             const target = frameToTarget(device.viewMapping, x, y);
@@ -382,8 +388,9 @@ export function registerTools(deps) {
             await clientFor(device).control(events);
             const active = recorder.current();
             if (active !== undefined && active.deviceId === device.id) {
+                const source = smart.sourceForDevice(device.id);
                 for (const event of events)
-                    await recorder.append(device, event);
+                    await recorder.append(device, event, source);
             }
             return {
                 deviceId: device.id,
@@ -412,6 +419,7 @@ export function registerTools(deps) {
             if (text === '')
                 throw new Error('text is required');
             const device = store.getDevice(args?.deviceId);
+            await smart.gate(device.id);
             const events = [];
             for (let index = 0; index < text.length; index += 120)
                 events.push(['text', text.slice(index, index + 120)]);
@@ -425,8 +433,9 @@ export function registerTools(deps) {
             await clientFor(device).control(events);
             const active = recorder.current();
             if (active !== undefined && active.deviceId === device.id) {
+                const source = smart.sourceForDevice(device.id);
                 for (const event of events)
-                    await recorder.append(device, event);
+                    await recorder.append(device, event, source);
             }
             return { deviceId: device.id, characters: text.length, submitted: args?.submit === true };
         },
@@ -445,6 +454,7 @@ export function registerTools(deps) {
         },
         async execute(args) {
             const device = store.getDevice(args?.deviceId);
+            await smart.gate(device.id);
             const snapshot = await clientFor(device).snapshot();
             const verdict = await verifyWithVision(ctx, {
                 data: snapshot.data,
@@ -469,6 +479,7 @@ export function registerTools(deps) {
         },
         async execute(args) {
             const device = store.getDevice(args?.deviceId);
+            smart.clearFinished();
             const recording = await recorder.start(device, requireString(args?.name, 'name'), optionalString(args?.description) ?? '');
             return { recording };
         },
@@ -487,7 +498,8 @@ export function registerTools(deps) {
         },
         async execute(args) {
             const device = store.getDevice(args?.deviceId);
-            const step = await recorder.markStep(device, requireString(args?.name, 'name'), optionalString(args?.description) ?? '');
+            await smart.gate(device.id);
+            const step = await recorder.markStep(device, requireString(args?.name, 'name'), optionalString(args?.description) ?? '', smart.sourceForDevice(device.id));
             return { step };
         },
     });
@@ -516,6 +528,7 @@ export function registerTools(deps) {
             const recordings = await store.listRecordings();
             return {
                 active: recorder.current() ?? null,
+                smartSession: smart.view() ?? null,
                 recordings: recordings.slice(0, 10).map(recording => ({
                     id: recording.id,
                     name: recording.name,
@@ -562,6 +575,8 @@ export function registerTools(deps) {
                 name: recording.name,
                 description: recording.description ?? '',
                 status: recording.status,
+                mode: recording.mode ?? 'manual',
+                ...(recording.ai === undefined ? {} : { ai: recording.ai }),
                 eventCount: recording.events.length,
                 // Recorded mouse events are already in the target's absolute space, so a
                 // replay must not convert them again.
@@ -571,6 +586,7 @@ export function registerTools(deps) {
                     id: step.id,
                     name: step.name,
                     description: step.description ?? '',
+                    ...(step.source === undefined ? {} : { source: step.source }),
                     startSeq: step.startSeq,
                     endSeq: step.endSeq,
                     before: step.before === undefined ? null : `recordings/${recording.id}/${step.before}`,
@@ -580,6 +596,7 @@ export function registerTools(deps) {
                     seq: event.seq,
                     at: event.at,
                     event: event.event,
+                    ...(event.source === undefined ? {} : { source: event.source }),
                     ...(event.event[0] === 'mouse_abs' && typeof event.event[2] === 'number' && typeof event.event[3] === 'number'
                         ? (() => { const point = targetToFrame(mapping, event.event[2], event.event[3]); return { frame: [round4(point.x), round4(point.y)] }; })()
                         : {}),
@@ -614,6 +631,66 @@ export function registerTools(deps) {
                 }
             }
             return { summary, images };
+        },
+    });
+    register({
+        name: 'kvmflow_smart_checkin',
+        description: 'Report progress in an AI smart recording and receive user guidance. Call with note and step {name, description} at each meaningful stage (description: unique screen title/text after the step, used as workflow verify). Call {status:"blocked", reason:"..."} whenever you are stuck, uncertain, need a decision/input, or an action failed twice; the call waits until the user supplies guidance or takes over and hands back, returning guidance and the resulting control state. Call {status:"done"} only after the goal is actually visible and verified; Host stops the recording and returns control "generate". Then generate the workflow with record_get + workflow_generate and report it with {status:"workflow", workflowId}. Call {status:"failed", reason} if the task cannot be completed.',
+        parameters: objectSchema({
+            status: { type: 'string', enum: ['progress', 'blocked', 'done', 'failed', 'workflow'], description: 'Default progress.' },
+            note: { type: 'string', description: 'What just happened or what you are about to do.' },
+            reason: { type: 'string', description: 'Why you are blocked or failed.' },
+            step: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                    name: { type: 'string' },
+                    description: { type: 'string', description: 'What this step accomplishes and the unique screen text that should appear afterwards.' },
+                },
+                description: 'Optional step boundary to mark in the recording before continuing.',
+            },
+            workflowId: { type: 'string', description: 'Generated workflow id when status is workflow.' },
+            summary: { type: 'string', description: 'Optional completion summary.' },
+        }),
+        output: {
+            schema: anyObjectSchema(),
+            render: (_args, value) => {
+                const lines = [`smart control: ${value.control ?? value.status ?? 'ok'}`];
+                if (value.status !== undefined)
+                    lines.push(`status: ${value.status}`);
+                if (value.message !== undefined)
+                    lines.push(String(value.message));
+                if (Array.isArray(value.guidance) && value.guidance.length > 0) {
+                    lines.push('User guidance:');
+                    for (const item of value.guidance)
+                        lines.push(`- ${item}`);
+                }
+                if (value.workflowId !== undefined)
+                    lines.push(`workflowId: ${value.workflowId}`);
+                return [textBlock(lines.join('\n'))];
+            },
+        },
+        async execute(args) {
+            return smart.checkin({
+                ...(typeof args?.status === 'string' ? { status: args.status } : {}),
+                ...(typeof args?.note === 'string' ? { note: args.note } : {}),
+                ...(typeof args?.reason === 'string' ? { reason: args.reason } : {}),
+                ...(isRecord(args?.step) ? { step: args.step } : {}),
+                ...(typeof args?.workflowId === 'string' ? { workflowId: args.workflowId } : {}),
+                ...(typeof args?.summary === 'string' ? { summary: args.summary } : {}),
+            });
+        },
+    });
+    register({
+        name: 'kvmflow_smart_status',
+        description: 'Read the active or latest AI smart-recording session, including its status, goal, expected outcome, blocked reason, transcript, pending guidance, and generated workflow id.',
+        parameters: objectSchema({}),
+        output: {
+            schema: anyObjectSchema(),
+            render: (_args, value) => [textBlock(JSON.stringify(value, null, 2))],
+        },
+        async execute() {
+            return { session: smart.view() ?? null };
         },
     });
     /** A run record trimmed for the model: the latest trace entries instead of the whole history. */

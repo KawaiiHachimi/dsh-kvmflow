@@ -151,6 +151,25 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-rec-list-item.selected { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-1)); }
 .kvmflow-rec-list-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .kvmflow-rec-list-name { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kvmflow-mode-tabs { display: inline-flex; gap: 3px; padding: 2px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-layer-2); margin-bottom: 9px; }
+.kvmflow-mode-tab { appearance: none; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11.5px; line-height: 1; padding: 5px 9px; border-radius: 5px; cursor: pointer; }
+.kvmflow-mode-tab:hover { color: var(--dsw-alias-label-primary); }
+.kvmflow-mode-tab.active { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-weight: 600; box-shadow: 0 1px 2px color-mix(in srgb, #000 12%, transparent); }
+.kvmflow-smart-banner { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 8px 9px; background: var(--dsw-alias-bg-layer-2); display: flex; flex-direction: column; gap: 5px; }
+.kvmflow-smart-banner.warn { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 50%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, var(--dsw-alias-bg-layer-1)); }
+.kvmflow-smart-banner.err { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 6%, var(--dsw-alias-bg-layer-1)); }
+.kvmflow-smart-banner.ok { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 6%, var(--dsw-alias-bg-layer-1)); }
+.kvmflow-smart-title { font-size: 12px; font-weight: 650; display: flex; align-items: center; gap: 6px; }
+.kvmflow-smart-log { max-height: 190px; overflow: auto; display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-layer-2); font-size: 11px; line-height: 1.4; }
+.kvmflow-smart-entry { display: flex; gap: 6px; align-items: flex-start; min-width: 0; }
+.kvmflow-smart-entry-kind { flex: none; font-size: 10px; color: var(--dsw-alias-label-secondary); min-width: 2.4em; }
+.kvmflow-smart-entry.blocked .kvmflow-smart-entry-kind { color: var(--dsw-alias-state-warn-primary); }
+.kvmflow-smart-entry.guidance .kvmflow-smart-entry-kind, .kvmflow-smart-entry.takeover .kvmflow-smart-entry-kind { color: var(--dsw-alias-brand-primary); }
+.kvmflow-smart-entry.failed .kvmflow-smart-entry-kind { color: var(--dsw-alias-state-error-primary); }
+.kvmflow-smart-entry-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.kvmflow-screen-overlay { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 18px; text-align: center; color: #fff; background: color-mix(in srgb, #000 48%, transparent); pointer-events: auto; }
+.kvmflow-screen-overlay-title { font-size: 13px; font-weight: 650; }
+.kvmflow-screen-badge { position: absolute; z-index: 4; top: 8px; right: 8px; pointer-events: none; }
 .kvmflow-events { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; max-height: 460px; overflow: auto; }
 .kvmflow-event-row { display: grid; grid-template-columns: 58px 68px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 4px 8px; border-bottom: 1px solid var(--dsw-alias-border-l1); font-size: 11.5px; }
 .kvmflow-event-row:last-child { border-bottom: 0; }
@@ -740,6 +759,18 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       return '';
     }
 
+    function smartStatusLabel(t: (zh: string, en: string) => string, status?: string): { label: string; tone: string } {
+      switch (status) {
+        case 'running': return { label: t('AI 执行中', 'AI running'), tone: 'brand' };
+        case 'blocked': return { label: t('AI 等待帮助', 'AI blocked'), tone: 'warn' };
+        case 'human': return { label: t('人工接管中', 'Manual takeover'), tone: 'warn' };
+        case 'completed': return { label: t('已完成', 'Completed'), tone: 'ok' };
+        case 'failed': return { label: t('失败', 'Failed'), tone: 'err' };
+        case 'stopped': return { label: t('已停止', 'Stopped'), tone: '' };
+        default: return { label: status ?? '', tone: '' };
+      }
+    }
+
     function Btn(props: any): any {
       // Forward ARIA state so toggles announce themselves instead of only
       // changing their label.
@@ -1008,6 +1039,41 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       return entry === undefined ? status : t(entry[0], entry[1]);
     }
 
+    /** Prompt that turns a recording (manual or AI smart) into a reproducible workflow. */
+    function recordingWorkflowPrompt(info: any): string {
+      const ai = info?.ai ?? {};
+      const goal = typeof ai.goal === 'string' ? ai.goal : '';
+      const expected = typeof ai.expected === 'string' ? ai.expected : '';
+      return [
+        `请使用 KVMFlow 工具把录制 ${info?.id} 转换成一份能无人值守跑完的图工作流。`,
+        '',
+        '步骤：',
+        '1. 调用 kvmflow_flow_catalog 了解节点类型和自愈机制；调用 kvmflow_record_get 查看事件、人工/AI 步骤边界、截图和 ai 上下文。',
+        '2. 用 kvmflow_workflow_generate 生成主干：每次画面跳转一个节点，写清 name、description，引用 eventRange。',
+        '3. 用 kvmflow_flow_patch 补充分支、输入和容错，必要时用 kvmflow_node_test 在目标机上验证关键节点。',
+        '',
+        '要求（减少人工干预）：',
+        '- 每个动作节点都要有 verify: {mode: vision, prompt: 新页面独有的标题/文字}，不要用 change；慢页面（建账户、加载、重启）把 timeoutSec 设到 60–180。运行器会据此自动判断“已到达 / 没点上 / 已超前”，自动重做或跳步，不再暂停。',
+        '- 主干保持动作节点串联，不要在两个动作之间插入 if/set，否则跳步识别会在此停下。',
+        '- 点击坐标：录制的 mouse_abs 是目标屏幕坐标；写 click 节点时用 record_get 给出的 frame 坐标，或原值加 space: target。',
+        '- 录制里输入的用户名、密码、主机名等可变值，改成 inputs（密码用 type: secret）并用 text 节点 "{{inputs.xxx}}" 输入；输入前先点击聚焦输入框，并确认输入法为英文。不要回放录制里的逐键事件。不要在工作流或回复中写明文密码。',
+        '- 可选弹窗或分叉页面（如登录、跳过确认、键盘助理）用 vision_classify 判断后分支处理；需要等待的地方用 wait_until。',
+        '- human 节点只留给确实无法自动判断的情况，且所有路径最终到达 end 节点。',
+        ...(goal === '' && expected === '' ? [] : [
+          '- 这份录制来自 AI 智能录制，record_get 返回的 summary.ai 包含目标、预期结果、阻塞原因、用户补充提示和人工接管记录：',
+          ...(goal === '' ? [] : [`  · 任务目标：${goal}`]),
+          ...(expected === '' ? [] : [`  · 预期结果：${expected}`]),
+          '- 用户补充提示和人工接管完成的操作代表正确路径，必须在 verify prompt 或分支中体现；不要照搬 AI 被阻塞前的失败尝试。最终节点应验证预期结果。',
+        ]),
+        '',
+        '完成后告诉我工作流 id、需要的输入，以及分支与容错设计。',
+        '',
+        `录制名称：${info?.name ?? ''}`,
+        info?.description ? `录制说明：${info.description}` : null,
+        '我的目标与注意事项：',
+      ].filter((line): line is string => line !== null).join('\n');
+    }
+
             /**
      * Panel/tab glyph: the black monitor mark from icon.svg with its pink cursor.
      *
@@ -1194,11 +1260,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             setNotice({ message: error?.message ?? String(error), tone: 'err', backend: true });
           }
         }, [deviceId, setDeviceId]);
+        const smartBusy = state?.smartSession !== undefined && ['running', 'blocked', 'human'].includes(state.smartSession.status);
         useEffect(() => {
           void refresh();
-          const timer = setInterval(() => { void refresh(); }, 4000);
+          const timer = setInterval(() => { void refresh(); }, smartBusy ? 1000 : 4000);
           return () => clearInterval(timer);
-        }, [refresh]);
+        }, [refresh, smartBusy]);
         const runRpc = useCallback(async (label: string, method: string, params: any = {}, meta?: { connection?: boolean }) => {
           setBusy(label);
           try {
@@ -1319,7 +1386,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   className: 'kvmflow-pill kvmflow-pill-btn warn',
                   onClick: () => setTab('live'),
                   title: t('在实时画面中控制录制', 'Control the recording from the Live screen'),
-                }, h('span', { className: 'kvmflow-dot err kvmflow-rec-dot' }), t(`录制中 · ${state.activeRecording.eventCount} 事件`, `Recording · ${state.activeRecording.eventCount} events`)),
+                }, h('span', { className: 'kvmflow-dot err kvmflow-rec-dot' }), state.activeRecording.mode === 'ai'
+                  ? t(`AI 录制中 · ${state.activeRecording.eventCount} 事件`, `AI recording · ${state.activeRecording.eventCount} events`)
+                  : t(`录制中 · ${state.activeRecording.eventCount} 事件`, `Recording · ${state.activeRecording.eventCount} events`)),
               ),
               h('p', { className: 'kvmflow-sub' },
                 t('录制、编排和执行 IP-KVM 工作流', 'Record, author and run IP-KVM workflows'),
@@ -1742,8 +1811,17 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       }
 
       function LiveTab(shared: any): any {
-        const { state, deviceId, runRpc, rpc, log, logs, t, refresh } = shared;
+        const { state, deviceId, runRpc, rpc, log, logs, t, refresh, busy } = shared;
         const device = (state.devices ?? []).find((entry: any) => entry.id === deviceId);
+        const smartSession = state?.smartSession !== undefined && state.smartSession.deviceId === deviceId ? state.smartSession : undefined;
+        const smartLocked = smartSession !== undefined && (smartSession.status === 'running' || smartSession.status === 'blocked');
+        const smartHuman = smartSession?.status === 'human';
+        const [recordMode, setRecordMode] = useState('manual');
+        const [smartName, setSmartName] = useState('');
+        const [smartGoal, setSmartGoal] = useState('');
+        const [smartExpected, setSmartExpected] = useState('');
+        const [smartInput, setSmartInput] = useState('');
+        const [smartNote, setSmartNote] = useState('');
         // Wide mode gives the screen the whole panel instead of one grid column.
         const [wide, setWide] = useState(() => {
           try { return window.localStorage.getItem('kvmflow.wide') === '1'; } catch { return false; }
@@ -2084,6 +2162,15 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             shared.notify(t('请先选择设备。', 'Select a device first.'), 'warn');
             return;
           }
+          if (smartLocked) {
+            shared.notify(
+              smartSession?.status === 'blocked'
+                ? t('AI 正在等待你的处理，请先在录制面板补充提示词或点击“人工接管”。', 'AI needs your help; guide it or take over from the recording panel first.')
+                : t('AI 正在操作目标机，请先在录制面板点击“人工接管”。', 'AI is driving the target; take over from the recording panel first.'),
+              'warn',
+            );
+            return;
+          }
           try {
             await rpc('screen.control', { deviceId, events });
             // Input outranks the preview: give a fresh HID batch a clear window
@@ -2093,7 +2180,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           } catch (error: any) {
             shared.notify(error.message ?? String(error), 'err');
           }
-        }, [deviceId, rpc, log, shared, t]);
+        }, [deviceId, rpc, log, shared, t, smartLocked, smartSession]);
         // Measure the rendered image, never the padded/bordered wrapper, and then
         // convert the image point into the target's absolute HID space.
         const point = (event: any, useMapping = true): { x: number; y: number; frameX: number; frameY: number } => {
@@ -2122,6 +2209,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         };
         releaseHeldRef.current = releaseHeld;
         const mouseDown = (event: any): void => {
+          if (smartLocked) return;
           event.preventDefault();
           screenRef.current?.focus();
           const { x, y } = point(event);
@@ -2135,6 +2223,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           void send([['mouse_abs', 0, x, y, 0, 0], ['mouse_abs', button, x, y, 0, 0]], `mouse down ${button} @ ${x.toFixed(3)},${y.toFixed(3)}`);
         };
         const mouseUp = (event: any): void => {
+          if (smartLocked) return;
           event.preventDefault();
           const { x, y } = point(event);
           heldButton.current = 0;
@@ -2172,7 +2261,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           // gesture belongs to the remote machine.
           event.preventDefault();
           event.stopPropagation();
-          if (deviceId === '' || frame === undefined) return;
+          if (deviceId === '' || frame === undefined || smartLocked) return;
           const { x, y } = point(event);
           setPointer({ x, y });
           const { steps, stepsX } = wheelDelta(event);
@@ -2181,6 +2270,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         };
         wheelHandler.current = wheel;
         const keyDown = (event: any): void => {
+          if (smartLocked) return;
           // Tab must move focus back out of the capture surface; forwarding it
           // would trap keyboard users inside the screen.
           if (event.key === 'Tab') return;
@@ -2191,6 +2281,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           void send([['keyboard', event.code, true]], `key down ${event.code}`);
         };
         const keyUp = (event: any): void => {
+          if (smartLocked) return;
           if (event.key === 'Tab') return;
           event.preventDefault();
           event.stopPropagation();
@@ -2202,12 +2293,14 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           void send([['keyboard', event.code, false]], `key up ${event.code}`);
         };
         const shortcut = (keys: string[]): void => {
+          if (smartLocked) return;
           const events: any[] = keys.map(key => ['keyboard', key, true]);
           events.push(['delay', 80]);
           for (const key of [...keys].reverse()) events.push(['keyboard', key, false]);
           void send(events, `shortcut ${keys.join('+')}`);
         };
         const sendTextValue = (raw: string): void => {
+          if (smartLocked) return;
           if (raw === '') return;
           const events: any[] = [];
           for (let index = 0; index < raw.length; index += 120) events.push(['text', raw.slice(index, index + 120)]);
@@ -2232,6 +2325,318 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const setStepName = (value: string) => setDraft({ ...draft, stepName: value });
         const setStepDesc = (value: string) => setDraft({ ...draft, stepDesc: value });
         const setRecordName = (value: string) => setDraft({ ...draft, name: value });
+        const startSmartRecording = async (): Promise<void> => {
+          if (smartGoal.trim() === '') {
+            shared.notify(t('请先填写 AI 要完成的任务目标。', 'Describe the goal for the AI first.'), 'warn');
+            return;
+          }
+          const value = await runRpc(t('启动 AI 智能录制', 'Start AI smart recording'), 'smart.start', {
+            deviceId,
+            ...(smartName.trim() === '' ? {} : { name: smartName.trim() }),
+            description: smartGoal.trim(),
+            goal: smartGoal.trim(),
+            expected: smartExpected.trim(),
+          });
+          if (value === undefined) return;
+          shared.notify(t('AI 智能录制已开始，正在打开 AI 会话…', 'AI smart recording started; opening an AI session…'), 'ok');
+          await shared.handPrompt(
+            value.prompt,
+            t('已打开 AI 会话，AI 将按目标操作实时画面。', 'Opened an AI session; it will start driving the screen.'),
+            t('未能自动打开 AI 会话，请复制页面顶部显示的提示词手动启动。', 'Could not open an AI session; copy the prompt shown at the top of the page.'),
+          );
+          setSmartName('');
+          setSmartGoal('');
+          setSmartExpected('');
+          await refresh();
+        };
+        const sendSmartGuidance = async (): Promise<void> => {
+          const text = smartInput.trim();
+          if (text === '') return;
+          const value = await runRpc(t('发送补充提示', 'Send guidance'), 'smart.guidance', { text });
+          if (value === undefined) return;
+          setSmartInput('');
+          shared.notify(t('已发送补充提示，AI 将继续执行。', 'Guidance sent; the AI will continue.'), 'ok');
+          await refresh();
+        };
+        const requestTakeover = async (): Promise<void> => {
+          const value = await runRpc(t('人工接管', 'Take over'), 'smart.takeover');
+          if (value === undefined) return;
+          shared.notify(t('已请求人工接管：AI 会在当前动作结束后暂停，画面随后可操作。', 'Takeover requested; AI pauses after its current action and the screen becomes editable.'), 'ok');
+          await refresh();
+        };
+        const handBackToAi = async (): Promise<void> => {
+          const value = await runRpc(t('交还 AI 继续', 'Hand back to AI'), 'smart.handback', smartNote.trim() === '' ? {} : { note: smartNote.trim() });
+          if (value === undefined) return;
+          setSmartNote('');
+          shared.notify(t('已交还 AI，AI 会重新确认画面后继续。', 'Handed back to AI; it will verify the screen and continue.'), 'ok');
+          await refresh();
+        };
+        const stopSmartRecording = async (): Promise<void> => {
+          const value = await runRpc(t('停止 AI 录制', 'Stop AI recording'), 'smart.stop');
+          if (value === undefined) return;
+          shared.notify(t('AI 录制已停止，事件、截图和上下文都已保存。', 'AI recording stopped; events, screenshots, and context were saved.'), 'ok');
+          await refresh();
+        };
+        const clearSmartSession = async (): Promise<void> => {
+          const value = await runRpc(t('关闭智能录制面板', 'Dismiss smart recording'), 'smart.clear');
+          if (value === undefined) return;
+          await refresh();
+        };
+        const generateSmartWorkflow = async (session: any): Promise<void> => {
+          const prompt = recordingWorkflowPrompt({
+            id: session.recordingId,
+            name: session.recordingName,
+            description: session.goal,
+            ai: { goal: session.goal, expected: session.expected },
+          });
+          await shared.handPrompt(
+            prompt,
+            t('已打开 AI 会话来生成工作流。', 'Opened an AI session to generate the workflow.'),
+            t('未能自动打开 AI 会话，请复制页面顶部显示的提示词手动启动。', 'Could not open an AI session; copy the prompt shown at the top of the page.'),
+          );
+        };
+        const smartLogLabel = (kind: string): string => {
+          switch (kind) {
+            case 'start': return t('开始', 'start');
+            case 'note': return t('进展', 'note');
+            case 'step': return t('步骤', 'step');
+            case 'blocked': return t('阻塞', 'blocked');
+            case 'guidance': return t('补充', 'guide');
+            case 'takeover': return t('接管', 'take');
+            case 'handback': return t('交还', 'back');
+            case 'done': return t('完成', 'done');
+            case 'failed': return t('失败', 'fail');
+            case 'stopped': return t('停止', 'stop');
+            case 'workflow': return t('工作流', 'flow');
+            default: return kind;
+          }
+        };
+        const renderSmartCardBody = (session: any): any => {
+          const status = smartStatusLabel(t, session.status);
+          const active = session.status === 'running' || session.status === 'blocked' || session.status === 'human';
+          const log = Array.isArray(session.log) ? session.log.slice(-40) : [];
+          return h('div', { className: 'kvmflow-col' },
+            h('div', { className: 'kvmflow-row', style: { justifyContent: 'space-between', gap: '6px' } },
+              h(StatusPill, { tone: status.tone }, status.label),
+              h('span', { className: 'kvmflow-hint kvmflow-mono' }, session.recordingId),
+            ),
+            h('div', { className: 'kvmflow-kv' },
+              h('dt', null, t('名称', 'Name')), h('dd', null, session.recordingName),
+              h('dt', null, t('目标', 'Goal')), h('dd', null, session.goal),
+              session.expected === '' ? null : h('dt', null, t('预期结果', 'Expected')),
+              session.expected === '' ? null : h('dd', null, session.expected),
+              ...(recording !== undefined && recording.id === session.recordingId ? [
+                h('dt', { key: 'events-k' }, t('事件', 'Events')), h('dd', { key: 'events-v' }, String(recording.eventCount)),
+                h('dt', { key: 'steps-k' }, t('步骤', 'Steps')), h('dd', { key: 'steps-v' }, String(recording.stepCount)),
+              ] : []),
+            ),
+            session.status === 'running'
+              ? h('div', { className: 'kvmflow-smart-banner' },
+                h('div', { className: 'kvmflow-smart-title' }, h('span', { className: 'kvmflow-dot brand' }), t('AI 正在操作目标机', 'AI is driving the target')),
+                h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('你可以随时点击“人工接管”亲自操作，或停止录制。', 'Take over at any time, or stop the recording.')),
+              )
+              : null,
+            session.status === 'blocked'
+              ? h('div', { className: 'kvmflow-smart-banner warn' },
+                h('div', { className: 'kvmflow-smart-title' }, h('span', { className: 'kvmflow-dot warn' }), t('AI 遇到阻塞，等待你的帮助', 'AI is blocked and needs you')),
+                h('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, session.blockedReason ?? t('AI 需要补充说明才能继续。', 'The AI needs more guidance to continue.')),
+                h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('在下方补充提示词并继续，或点击“人工接管”亲自完成当前步骤。', 'Add guidance below to continue, or take over and do the step yourself.')),
+              )
+              : null,
+            session.status === 'human'
+              ? h('div', { className: 'kvmflow-smart-banner warn' },
+                h('div', { className: 'kvmflow-smart-title' }, h('span', { className: 'kvmflow-dot warn' }), t('你已接管目标机', 'You have control')),
+                h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('画面现在可以直接操作，所有键鼠和文本操作都会记录到同一条录制。完成本阶段后交还 AI，或停止录制。', 'The screen is now yours; every input is recorded into the same recording. Hand back to the AI or stop when done.')),
+              )
+              : null,
+            session.status === 'completed'
+              ? h('div', { className: 'kvmflow-smart-banner ok' },
+                h('div', { className: 'kvmflow-smart-title' }, h('span', { className: 'kvmflow-dot on' }), t('AI 已完成目标，录制已停止', 'AI finished; recording stopped')),
+                session.workflowId !== undefined
+                  ? h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t(`已生成工作流：${session.workflowId}`, `Workflow generated: ${session.workflowId}`))
+                  : h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('AI 正在根据录制生成可复现工作流，稍候可在“工作流”页查看；也可以手动触发生成。', 'The AI is generating a reproducible workflow from the recording; check the Workflows tab shortly or trigger generation now.')),
+              )
+              : null,
+            session.status === 'failed'
+              ? h('div', { className: 'kvmflow-smart-banner err' },
+                h('div', { className: 'kvmflow-smart-title' }, h('span', { className: 'kvmflow-dot err' }), t('AI 未能完成任务', 'AI could not finish')),
+                h('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, session.error ?? t('未知原因', 'Unknown reason')),
+              )
+              : null,
+            session.status === 'stopped'
+              ? h('div', { className: 'kvmflow-smart-banner' },
+                h('div', { className: 'kvmflow-smart-title' }, t('AI 录制已停止', 'AI recording stopped')),
+                h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('已保存事件、步骤、截图和 AI 上下文，可以继续生成工作流。', 'Events, steps, screenshots, and AI context were saved; you can still generate a workflow.')),
+              )
+              : null,
+            session.status === 'completed' && session.workflowId !== undefined
+              ? h(Btn, { kind: 'primary', icon: 'workflow', onClick: async () => { await refresh(); shared.setTab('workflows'); } }, t('查看工作流', 'Open workflow'))
+              : null,
+            active && session.status !== 'human'
+              ? h('div', { className: 'kvmflow-col' },
+                h(Field, { label: t('补充提示词', 'Guidance') },
+                  h('textarea', {
+                    className: 'kvmflow-input kvmflow-textarea compact',
+                    value: smartInput,
+                    placeholder: t('补充你的要求或告诉 AI 怎么继续，例如：选择“以后”，不要登录 Apple ID', 'Tell the AI how to continue, e.g. choose Later and skip Apple ID'),
+                    onChange: (event: any) => setSmartInput(event.target.value),
+                  }),
+                ),
+                h('div', { className: 'kvmflow-actions' },
+                  h(Btn, { kind: 'primary', icon: 'send', disabled: busy !== '' || smartInput.trim() === '', onClick: () => { void sendSmartGuidance(); } }, t('发送并继续', 'Send & continue')),
+                  h(Btn, { icon: 'target', disabled: busy !== '', onClick: () => { void requestTakeover(); } }, t('人工接管', 'Take over')),
+                  h(Btn, { kind: 'danger', icon: 'stop', disabled: busy !== '', onClick: () => { void stopSmartRecording(); } }, t('停止录制', 'Stop')),
+                ),
+              )
+              : null,
+            smartSession?.status === 'human'
+              ? h('div', { className: 'kvmflow-col' },
+                h(Field, { label: t('交还说明（可选）', 'Hand-back note (optional)') },
+                  h('input', {
+                    className: 'kvmflow-input',
+                    value: smartNote,
+                    placeholder: t('告诉 AI 你刚才完成了什么，例如：已关闭自动更新', 'What you just did, e.g. turned off automatic updates'),
+                    onChange: (event: any) => setSmartNote(event.target.value),
+                  }),
+                ),
+                h('div', { className: 'kvmflow-actions' },
+                  h(Btn, { kind: 'primary', icon: 'play', disabled: busy !== '', onClick: () => { void handBackToAi(); } }, t('交还 AI 继续', 'Hand back to AI')),
+                  h(Btn, { kind: 'danger', icon: 'stop', disabled: busy !== '', onClick: () => { void stopSmartRecording(); } }, t('停止录制', 'Stop')),
+                ),
+              )
+              : null,
+            active ? null : h('div', { className: 'kvmflow-actions' },
+              session.workflowId === undefined
+                ? h(Btn, { icon: 'sparkles', disabled: busy !== '', onClick: () => { void generateSmartWorkflow(session); } }, t('生成可复现工作流', 'Generate workflow'))
+                : null,
+              h(Btn, { disabled: busy !== '', onClick: () => { void clearSmartSession(); } }, t('关闭', 'Dismiss')),
+            ),
+            log.length === 0 ? null : h('div', { className: 'kvmflow-smart-log' }, log.map((entry: any) => h('div', { key: entry.id ?? `${entry.at}-${entry.kind}`, className: cn('kvmflow-smart-entry', entry.kind) },
+              h('span', { className: 'kvmflow-smart-entry-kind' }, smartLogLabel(entry.kind)),
+              h('span', { className: 'kvmflow-smart-entry-text' }, entry.text),
+            ))),
+          );
+        };
+        const recordingCardBody = smartSession !== undefined
+          ? renderSmartCardBody(smartSession)
+          : recording === undefined
+            ? h('div', { className: 'kvmflow-col' },
+              h('div', { className: 'kvmflow-mode-tabs', role: 'tablist', 'aria-label': t('录制模式', 'Recording mode') },
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: cn('kvmflow-mode-tab', recordMode === 'manual' ? 'active' : ''),
+                  'aria-selected': recordMode === 'manual',
+                  onClick: () => setRecordMode('manual'),
+                }, t('人工录制', 'Manual')),
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: cn('kvmflow-mode-tab', recordMode === 'ai' ? 'active' : ''),
+                  'aria-selected': recordMode === 'ai',
+                  onClick: () => setRecordMode('ai'),
+                }, t('AI 智能录制', 'AI smart')),
+              ),
+              recordMode === 'manual'
+                ? h('div', { className: 'kvmflow-col' },
+                  h(Field, { label: t('录制名称', 'Recording name') },
+                    h('input', { className: 'kvmflow-input', value: recordName, placeholder: t('例如：进入 BIOS 开启虚拟化', 'e.g. Enter BIOS and enable virtualization'), onChange: (event: any) => setRecordName(event.target.value) }),
+                  ),
+                  h(Field, { label: t('录制说明', 'Recording description') },
+                    h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: draft.description, placeholder: t('这次录制要完成什么？', 'What should this recording accomplish?'), onChange: (event: any) => setDraft({ ...draft, description: event.target.value }) }),
+                  ),
+                  h(Btn, {
+                    kind: 'primary',
+                    disabled: deviceId === '',
+                    onClick: async () => {
+                      const value = await runRpc(t('开始录制', 'Start recording'), 'record.start', {
+                        deviceId,
+                        name: recordName || t('未命名录制', 'Untitled recording'),
+                        description: draft.description,
+                      });
+                      if (value !== undefined) {
+                        shared.notify(t('录制已开始，操作画面会自动记录。', 'Recording started; your input is captured.'), 'ok');
+                        setDraft({ ...draft, name: '', description: '' });
+                        await refresh();
+                      }
+                    },
+                  }, t('开始录制', 'Start recording')),
+                  h('p', { className: 'kvmflow-hint' }, t('录制期间所有键盘、鼠标和文本操作都会写入事件流，并在操作前后保存截图。', 'Every keyboard, mouse, and text action is stored with before/after screenshots.')),
+                )
+                : h('div', { className: 'kvmflow-col' },
+                  h(Field, { label: t('录制名称', 'Recording name') },
+                    h('input', { className: 'kvmflow-input', value: smartName, placeholder: t('例如：关闭系统自动更新', 'e.g. Turn off automatic updates'), onChange: (event: any) => setSmartName(event.target.value) }),
+                  ),
+                  h(Field, { label: t('任务目标', 'Goal') },
+                    h('textarea', {
+                      className: 'kvmflow-input kvmflow-textarea compact',
+                      value: smartGoal,
+                      placeholder: t('用一句话描述要完成的任务，例如：打开系统设置，关闭自动更新并重启', 'Describe the task, e.g. open System Settings, turn off automatic updates, and restart'),
+                      onChange: (event: any) => setSmartGoal(event.target.value),
+                    }),
+                  ),
+                  h(Field, { label: t('预期结果', 'Expected result') },
+                    h('textarea', {
+                      className: 'kvmflow-input kvmflow-textarea compact',
+                      value: smartExpected,
+                      placeholder: t('完成后画面应出现什么，用于 AI 验证目标和生成工作流校验', 'What the screen should show when done; used to verify the goal and generate checks'),
+                      onChange: (event: any) => setSmartExpected(event.target.value),
+                    }),
+                  ),
+                  h(Btn, {
+                    kind: 'primary',
+                    icon: 'sparkles',
+                    disabled: deviceId === '' || busy !== '' || smartGoal.trim() === '',
+                    onClick: () => { void startSmartRecording(); },
+                  }, t('开始 AI 智能录制', 'Start AI smart recording')),
+                  h('p', { className: 'kvmflow-hint' }, t('AI 会操作实时画面并自动标记步骤；途中阻塞可补充提示词或人工接管继续，完成后自动生成可复现工作流。', 'AI drives the screen and marks stages. If it blocks, add guidance or take over, then it generates a reproducible workflow.')),
+                ),
+            )
+            : h('div', { className: 'kvmflow-col' },
+              h('div', { className: 'kvmflow-kv' },
+                h('dt', null, t('名称', 'Name')), h('dd', null, recording.name),
+                h('dt', null, t('事件', 'Events')), h('dd', null, String(recording.eventCount)),
+                h('dt', null, t('步骤', 'Steps')), h('dd', null, String(recording.stepCount)),
+                h('dt', null, t('开始', 'Started')), h('dd', null, formatDateTime(recording.startedAt)),
+              ),
+              h('div', { className: 'kvmflow-split' }),
+              h(Field, { label: t('步骤名称', 'Step name') },
+                h('input', { className: 'kvmflow-input', value: stepName, placeholder: t('例如：打开 Advanced 菜单', 'e.g. Open the Advanced menu'), onChange: (event: any) => setStepName(event.target.value) }),
+              ),
+              h(Field, { label: t('步骤描述', 'Step description') },
+                h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: stepDesc, placeholder: t('这一步完成什么，画面应该出现什么', 'What this step does and what should appear'), onChange: (event: any) => setStepDesc(event.target.value) }),
+              ),
+              h(Btn, {
+                onClick: async () => {
+                  const value = await runRpc(t('标记步骤', 'Mark step'), 'record.markStep', { deviceId, name: stepName || t('步骤', 'Step'), description: stepDesc });
+                  if (value !== undefined) {
+                    setStepName('');
+                    setStepDesc('');
+                    shared.notify(t('已保存步骤边界。', 'Step boundary saved.'), 'ok');
+                    await refresh();
+                  }
+                },
+              }, t('标记步骤', 'Mark step')),
+              h(Btn, {
+                kind: 'primary',
+                onClick: async () => {
+                  const value = await runRpc(t('停止录制', 'Stop recording'), 'record.stop');
+                  if (value !== undefined) {
+                    shared.notify(
+                      t('录制结束，已保存步骤与截图。', 'Recording stopped; steps and screenshots saved.'),
+                      'ok',
+                      { label: t('查看录制', 'Review recording'), onClick: () => shared.setTab('recorder') },
+                    );
+                    await refresh();
+                  }
+                },
+              }, t('停止录制', 'Stop recording')),
+            );
+        const recordingCard = h(Card, {
+          icon: 'record',
+          title: smartSession === undefined ? t('录制', 'Recording') : t('AI 智能录制', 'AI smart recording'),
+          subtitle: smartSession === undefined ? (recording === undefined ? undefined : t('录制中', 'recording')) : smartStatusLabel(t, smartSession.status).label,
+        }, recordingCardBody);
         return h('div', { className: cn('kvmflow-grid', wide ? 'wide' : 'two') },
           h('div', null,
             h(Card, {
@@ -2373,6 +2778,25 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                       },
                     }),
                   ),
+                smartHuman ? h('div', { className: 'kvmflow-screen-badge' },
+                  h(StatusPill, { tone: 'warn' }, t('人工接管中 · 操作会记录', 'Manual takeover · recorded')),
+                ) : null,
+                smartLocked ? h('div', { className: 'kvmflow-screen-overlay' },
+                  h('div', { className: 'kvmflow-screen-overlay-title' },
+                    smartSession?.status === 'blocked'
+                      ? t('AI 正在等待你的处理', 'AI is waiting for you')
+                      : t('AI 正在操作目标机', 'AI is driving the target')),
+                  h('div', { className: 'kvmflow-hint', style: { color: 'rgba(255,255,255,0.82)', margin: 0, maxWidth: '34em' } },
+                    smartSession?.status === 'blocked'
+                      ? t('请在右侧录制面板补充提示词，或先接管后再手动操作。', 'Guide the AI from the recording panel, or take over to operate manually.')
+                      : t('如需亲自操作，请先点击“人工接管”；AI 会在当前动作结束后暂停。', 'Take over to control the screen yourself; AI pauses after its current action.')),
+                  h(Btn, {
+                    kind: 'primary',
+                    icon: 'target',
+                    disabled: busy !== '',
+                    onClick: () => { void requestTakeover(); },
+                  }, t('人工接管', 'Take over')),
+                ) : null,
               ),
               deviceId === '' ? null : h('div', { className: 'kvmflow-screen-status' },
                 h('span', { className: cn('kvmflow-dot', videoLive || frameError === '' ? 'on' : 'err') }),
@@ -2394,15 +2818,18 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 ...visiblePresets.map(entry => h(Btn, {
                   key: `preset-${entry.label}`,
                   onClick: () => shortcut(entry.keys),
+                  disabled: smartLocked,
                   title: t(`发送 ${entry.label}`, `Send ${entry.label}`),
                 }, entry.label)),
                 ...customShortcuts.map(entry => h(Btn, {
                   key: `custom-${entry.label}`,
                   onClick: () => shortcut(entry.keys),
+                  disabled: smartLocked,
                   title: t(`发送 ${entry.label}`, `Send ${entry.label}`),
                 }, entry.label)),
                 h(Btn, {
                   onClick: () => { setShortcutError(''); setShortcutOpen(true); },
+                  disabled: smartLocked,
                   title: t('添加快捷键', 'Add a shortcut'),
                   'aria-label': t('添加快捷键', 'Add a shortcut'),
                 }, '+'),
@@ -2423,6 +2850,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   className: 'kvmflow-input',
                   style: { flex: '1 1 auto' },
                   value: text,
+                  disabled: smartLocked,
                   placeholder: t('输入 ASCII 文本（Linkr 文本通道，↑/↓ 翻历史）', 'Type ASCII text (Linkr text channel, ↑/↓ for history)'),
                   onChange: (event: any) => { setText(event.target.value); setHistoryCursor(-1); },
                   onKeyDown: (event: any) => {
@@ -2441,7 +2869,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     }
                   },
                 }),
-                h(Btn, { kind: 'primary', icon: 'send', onClick: typeText, disabled: text === '' || deviceId === '' }, t('输入', 'Type')),
+                h(Btn, { kind: 'primary', icon: 'send', onClick: typeText, disabled: smartLocked || text === '' || deviceId === '' }, t('输入', 'Type')),
                 h(Btn, {
                   onClick: () => setHistoryOpen((open: boolean) => !open),
                   disabled: textHistory.length === 0,
@@ -2616,74 +3044,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             ),
           ),
           h('div', null,
-            h(Card, { icon: 'record', title: t('录制', 'Recording') },
-              recording === undefined
-                ? h('div', { className: 'kvmflow-col' },
-                  h(Field, { label: t('录制名称', 'Recording name') },
-                    h('input', { className: 'kvmflow-input', value: recordName, placeholder: t('例如：进入 BIOS 开启虚拟化', 'e.g. Enter BIOS and enable virtualization'), onChange: (event: any) => setRecordName(event.target.value) }),
-                  ),
-                  h(Field, { label: t('录制说明', 'Recording description') },
-                    h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: draft.description, placeholder: t('这次录制要完成什么？', 'What should this recording accomplish?'), onChange: (event: any) => setDraft({ ...draft, description: event.target.value }) }),
-                  ),
-                  h(Btn, {
-                    kind: 'primary',
-                    disabled: deviceId === '',
-                    onClick: async () => {
-                      const value = await runRpc(t('开始录制', 'Start recording'), 'record.start', {
-                        deviceId,
-                        name: recordName || t('未命名录制', 'Untitled recording'),
-                        description: draft.description,
-                      });
-                      if (value !== undefined) {
-                        shared.notify(t('录制已开始，操作画面会自动记录。', 'Recording started; your input is captured.'), 'ok');
-                        setDraft({ ...draft, name: '', description: '' });
-                        await refresh();
-                      }
-                    },
-                  }, t('开始录制', 'Start recording')),
-                  h('p', { className: 'kvmflow-hint' }, t('录制期间所有键盘、鼠标和文本操作都会写入事件流，并在操作前后保存截图。', 'Every keyboard, mouse, and text action is stored with before/after screenshots.')),
-                )
-                : h('div', { className: 'kvmflow-col' },
-                  h('div', { className: 'kvmflow-kv' },
-                    h('dt', null, t('名称', 'Name')), h('dd', null, recording.name),
-                    h('dt', null, t('事件', 'Events')), h('dd', null, String(recording.eventCount)),
-                    h('dt', null, t('步骤', 'Steps')), h('dd', null, String(recording.stepCount)),
-                    h('dt', null, t('开始', 'Started')), h('dd', null, formatDateTime(recording.startedAt)),
-                  ),
-                  h('div', { className: 'kvmflow-split' }),
-                  h(Field, { label: t('步骤名称', 'Step name') },
-                    h('input', { className: 'kvmflow-input', value: stepName, placeholder: t('例如：打开 Advanced 菜单', 'e.g. Open the Advanced menu'), onChange: (event: any) => setStepName(event.target.value) }),
-                  ),
-                  h(Field, { label: t('步骤描述', 'Step description') },
-                    h('textarea', { className: 'kvmflow-input kvmflow-textarea compact', value: stepDesc, placeholder: t('这一步完成什么，画面应该出现什么', 'What this step does and what should appear'), onChange: (event: any) => setStepDesc(event.target.value) }),
-                  ),
-                  h(Btn, {
-                    onClick: async () => {
-                      const value = await runRpc(t('标记步骤', 'Mark step'), 'record.markStep', { deviceId, name: stepName || t('步骤', 'Step'), description: stepDesc });
-                      if (value !== undefined) {
-                        setStepName('');
-                        setStepDesc('');
-                        shared.notify(t('已保存步骤边界。', 'Step boundary saved.'), 'ok');
-                        await refresh();
-                      }
-                    },
-                  }, t('标记步骤', 'Mark step')),
-                  h(Btn, {
-                    kind: 'primary',
-                    onClick: async () => {
-                      const value = await runRpc(t('停止录制', 'Stop recording'), 'record.stop');
-                      if (value !== undefined) {
-                        shared.notify(
-                          t('录制结束，已保存步骤与截图。', 'Recording stopped; steps and screenshots saved.'),
-                          'ok',
-                          { label: t('查看录制', 'Review recording'), onClick: () => shared.setTab('recorder') },
-                        );
-                        await refresh();
-                      }
-                    },
-                  }, t('停止录制', 'Stop recording')),
-                ),
-            ),
+            recordingCard,
             h(Card, { icon: 'document', title: t('设备与数据', 'Device and data') },
               h('dl', { className: 'kvmflow-kv' },
                 h('dt', null, t('设备', 'Device')), h('dd', null, device?.name ?? '—'),
@@ -2756,29 +3117,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           }
         };
         const askAi = async (recording: any): Promise<void> => {
-          const recordingId = recording.id;
-          const prompt = [
-            `请使用 KVMFlow 工具把录制 ${recordingId} 转换成一份能无人值守跑完的图工作流。`,
-            '',
-            '步骤：',
-            '1. 调用 kvmflow_flow_catalog 了解节点类型和自愈机制；调用 kvmflow_record_get 查看事件、人工步骤边界和截图。',
-            '2. 用 kvmflow_workflow_generate 生成主干：每次画面跳转一个节点，写清 name、description，引用 eventRange。',
-            '3. 用 kvmflow_flow_patch 补充分支、输入和容错，必要时用 kvmflow_node_test 在目标机上验证关键节点。',
-            '',
-            '要求（减少人工干预）：',
-            '- 每个动作节点都要有 verify: {mode: vision, prompt: 新页面独有的标题/文字}，不要用 change；慢页面（建账户、加载、重启）把 timeoutSec 设到 60–180。运行器会据此自动判断“已到达 / 没点上 / 已超前”，自动重做或跳步，不再暂停。',
-            '- 主干保持动作节点串联，不要在两个动作之间插入 if/set，否则跳步识别会在此停下。',
-            '- 点击坐标：录制的 mouse_abs 是目标屏幕坐标；写 click 节点时用 record_get 给出的 frame 坐标，或原值加 space: target。',
-            '- 录制里输入的用户名、密码、主机名等可变值，改成 inputs（密码用 type: secret）并用 text 节点 "{{inputs.xxx}}" 输入；输入前先点击聚焦输入框，并确认输入法为英文。不要回放录制里的逐键事件。',
-            '- 可选弹窗或分叉页面（如登录、跳过确认、键盘助理）用 vision_classify 判断后分支处理；需要等待的地方用 wait_until。',
-            '- human 节点只留给确实无法自动判断的情况，且所有路径最终到达 end 节点。',
-            '',
-            '完成后告诉我工作流 id、需要的输入，以及分支与容错设计。',
-            '',
-            `录制名称：${recording.name}`,
-            recording.description ? `录制说明：${recording.description}` : null,
-            '我的目标与注意事项（请让用户补充）：',
-          ].filter(line => line !== null).join('\n');
+          const prompt = recordingWorkflowPrompt(recording);
           await shared.handPrompt(
             prompt,
             t('已在新会话中启动 AI 工作流生成，请补充目标描述。', 'Started a new session for AI workflow generation; add your goal there.'),
@@ -2855,9 +3194,30 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               : h('div', { className: 'kvmflow-col' },
                 h('div', { className: 'kvmflow-kv' },
                   h('dt', null, t('ID', 'ID')), h('dd', { className: 'kvmflow-mono' }, selected.id),
+                  h('dt', null, t('模式', 'Mode')), h('dd', null, selected.mode === 'ai' ? t('AI 智能录制', 'AI smart') : t('人工录制', 'Manual')),
                   h('dt', null, t('说明', 'Description')), h('dd', null, selected.description || '—'),
                   h('dt', null, t('开始', 'Started')), h('dd', null, formatDateTime(selected.createdAt)),
                   h('dt', null, t('事件', 'Events')), h('dd', null, String(selected.events?.length ?? 0)),
+                ),
+                selected.ai === undefined ? null : h('div', { className: 'kvmflow-col' },
+                  h('div', { className: 'kvmflow-kv' },
+                    h('dt', null, t('AI 目标', 'AI goal')), h('dd', null, selected.ai.goal || '—'),
+                    ...(selected.ai.expected ? [
+                      h('dt', { key: 'exp-k' }, t('预期结果', 'Expected')), h('dd', { key: 'exp-v' }, selected.ai.expected),
+                    ] : []),
+                    ...(selected.ai.outcome ? [
+                      h('dt', { key: 'out-k' }, t('结果', 'Outcome')), h('dd', { key: 'out-v' }, selected.ai.outcome),
+                    ] : []),
+                    ...(selected.ai.workflowId ? [
+                      h('dt', { key: 'wf-k' }, t('工作流', 'Workflow')), h('dd', { key: 'wf-v', className: 'kvmflow-mono' }, selected.ai.workflowId),
+                    ] : []),
+                  ),
+                  Array.isArray(selected.ai.log) && selected.ai.log.length > 0
+                    ? h('div', { className: 'kvmflow-smart-log' }, selected.ai.log.slice(-40).map((entry: any, index: number) => h('div', { key: `${entry.at}-${index}`, className: cn('kvmflow-smart-entry', entry.kind) },
+                      h('span', { className: 'kvmflow-smart-entry-kind' }, entry.kind),
+                      h('span', { className: 'kvmflow-smart-entry-text' }, entry.text),
+                    )))
+                    : null,
                 ),
                 h('div', { className: 'kvmflow-split' }),
                 h('div', { className: 'kvmflow-section-title kvmflow-inline-icon' }, icon('star', 14), t(`人工步骤（${selected.steps?.length ?? 0}）`, `Human steps (${selected.steps?.length ?? 0})`)),
@@ -2865,7 +3225,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   ? h('div', { className: 'kvmflow-hint' }, t('尚未标记步骤。', 'No steps marked.'))
                   : h('div', { className: 'kvmflow-steps' }, (selected.steps ?? []).map((step: any) => h('div', { key: step.id, className: 'kvmflow-step' },
                     h('div', { className: 'kvmflow-step-head' },
-                      h('div', { className: 'kvmflow-step-name' }, step.name),
+                      h('div', { className: 'kvmflow-step-name' }, step.name, step.source === 'ai' ? h('span', { className: 'kvmflow-pill brand', style: { marginLeft: '6px', fontSize: '10px' } }, 'AI') : null),
                       h('div', { className: 'kvmflow-actions' },
                         h('span', { className: 'kvmflow-hint' }, `#${step.startSeq}–${step.endSeq}`),
                         h(Btn, { small: true, icon: 'tune', onClick: () => setEditing({ ...step }) }, t('编辑', 'Edit')),

@@ -52,12 +52,13 @@ const calls = [];
 const runRecords = new Map();
 let activeRun = null;
 let recentRuns = [];
+let smartSession = null;
 const hidEvents = [];
 const device = { id: 'dev-1', name: 'Linkr', driver: 'linkr', baseUrl: 'http://x', hasToken: true, hasWebCredentials: false, createdAt: 1, updatedAt: 1 };
 async function handle(method, params) {
   calls.push([method, params]);
   switch (method) {
-    case 'state': return { dataDir, settings: await store.getSettings(), devices: [device], defaultDeviceId: 'dev-1', recordings: [], workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}) };
+    case 'state': return { dataDir, settings: await store.getSettings(), devices: [device], defaultDeviceId: 'dev-1', recordings: [], workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}) };
     case 'flow.catalog': return { nodes: flows.catalog() };
     case 'flow.get': return flows.view(params.id);
     case 'flow.save': return flows.save({ id: params.id, ...(params.yaml ? { yaml: params.yaml } : {}), ...(params.document ? { document: params.document } : {}), ...(params.layout ? { layout: params.layout } : {}) });
@@ -81,6 +82,31 @@ async function handle(method, params) {
     case 'history.remove': return { items: await store.removeTextHistory(params.text) };
     case 'history.clear': return { items: await store.clearTextHistory() };
     case 'screen.control': hidEvents.push(params.events); return { ok: true };
+    case 'smart.start': {
+      smartSession = {
+        id: 'smart-ui', recordingId: 'rec-ui', recordingName: params.name ?? 'AI task', deviceId: params.deviceId,
+        goal: params.goal, expected: params.expected ?? '', status: 'running', createdAt: 1, updatedAt: 2,
+        log: [{ id: 'log-1', at: 1, kind: 'start', text: `目标：${params.goal}` }], pendingGuidance: 0,
+      };
+      return { session: smartSession, recording: { id: 'rec-ui', name: smartSession.recordingName, deviceId: params.deviceId, status: 'recording', mode: 'ai', events: [], steps: [] }, prompt: '请调用 kvmflow_smart_checkin 并按目标操作。' };
+    }
+    case 'smart.guidance': {
+      if (smartSession) smartSession = { ...smartSession, status: 'running', log: [...smartSession.log, { id: 'log-g', at: 3, kind: 'guidance', text: params.text }] };
+      return { session: smartSession };
+    }
+    case 'smart.takeover': {
+      if (smartSession) smartSession = { ...smartSession, status: 'human', log: [...smartSession.log, { id: 'log-t', at: 4, kind: 'takeover', text: '用户手动接管目标机' }] };
+      return { session: smartSession };
+    }
+    case 'smart.handback': {
+      if (smartSession) smartSession = { ...smartSession, status: 'running', log: [...smartSession.log, { id: 'log-b', at: 5, kind: 'handback', text: '人工接管结束' }] };
+      return { session: smartSession };
+    }
+    case 'smart.stop': {
+      if (smartSession) smartSession = { ...smartSession, status: 'stopped', log: [...smartSession.log, { id: 'log-s', at: 6, kind: 'stopped', text: '用户停止了 AI 智能录制' }] };
+      return { session: smartSession };
+    }
+    case 'smart.clear': smartSession = null; return { ok: true };
     case 'device.probe': return { probe: { reachable: false, authenticated: false, video: false } };
     case 'screen.snapshot': throw Object.assign(new Error('no signal'), { code: 'x' });
     default: return {};
@@ -474,6 +500,63 @@ test('rerun loads the selected historical record and asks for missing secrets', 
   assert.equal(form.querySelector('input[type=password]').value, '');
   assert.equal(byText('.kf-run-form button', '开始执行').disabled, true);
   assert.ok(!calls.some(([method]) => method === 'run.start'));
+});
+
+test('live tab AI smart recording starts, guides, takes over/hands back, and stops', async () => {
+  smartSession = null;
+  await click(byText('[role="tab"]', '实时画面'));
+  await click(byText('.kvmflow-mode-tab', 'AI 智能录制'));
+  const nameInput = [...document.querySelectorAll('.kvmflow-card input')].find(input => (input.getAttribute('placeholder') ?? '').includes('关闭系统自动更新'));
+  const goalArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(input => (input.getAttribute('placeholder') ?? '').includes('用一句话描述'));
+  const expectedArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(input => (input.getAttribute('placeholder') ?? '').includes('完成后画面'));
+  assert.ok(nameInput && goalArea && expectedArea, 'AI form rendered');
+  const setField = async (el, value) => {
+    await act(async () => {
+      const proto = el.tagName === 'TEXTAREA' ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+      el.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+  };
+  await setField(nameInput, 'UI 智能录制');
+  await setField(goalArea, '关闭自动更新');
+  await setField(expectedArea, '系统设置显示自动更新已关闭');
+  await click(byText('.kvmflow-card button', '开始 AI 智能录制'));
+  await settle(120);
+  const startCall = calls.find(([method]) => method === 'smart.start');
+  assert.ok(startCall, 'smart.start called');
+  assert.equal(startCall[1].goal, '关闭自动更新');
+  assert.equal(startCall[1].expected, '系统设置显示自动更新已关闭');
+  assert.ok(document.querySelector('.kvmflow-screen-overlay'), 'screen locked while AI drives');
+  assert.ok(byText('.kvmflow-card', 'AI 执行中'));
+
+  const guideArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(input => (input.getAttribute('placeholder') ?? '').includes('告诉 AI'));
+  await setField(guideArea, '不要登录 Apple ID');
+  await click(byText('.kvmflow-card button', '发送并继续'));
+  await settle(120);
+  assert.ok(calls.some(([method, params]) => method === 'smart.guidance' && params.text === '不要登录 Apple ID'));
+
+  await click(byText('button', '人工接管'));
+  await settle(120);
+  assert.ok(calls.some(([method]) => method === 'smart.takeover'));
+  assert.equal(document.querySelector('.kvmflow-screen-overlay'), null, 'screen unlocked in takeover');
+  assert.ok(byText('.kvmflow-card', '你已接管目标机'));
+  const liveText = document.querySelector('input[placeholder*="Linkr 文本通道"]');
+  assert.equal(liveText.disabled, false, 'live input enabled during takeover');
+
+  const noteInput = [...document.querySelectorAll('.kvmflow-card input')].find(input => (input.getAttribute('placeholder') ?? '').includes('已关闭自动更新'));
+  await setField(noteInput, '已关闭自动更新');
+  await click(byText('.kvmflow-card button', '交还 AI 继续'));
+  await settle(120);
+  assert.ok(calls.some(([method, params]) => method === 'smart.handback' && params.note === '已关闭自动更新'));
+  assert.ok(document.querySelector('.kvmflow-screen-overlay'), 'screen locked again after handback');
+
+  await click(byText('.kvmflow-card button', '停止录制'));
+  await settle(120);
+  assert.ok(calls.some(([method]) => method === 'smart.stop'));
+  assert.ok(byText('.kvmflow-card', 'AI 录制已停止'));
+  await click(byText('.kvmflow-card button', '关闭'));
+  await settle(120);
+  assert.ok(document.querySelector('.kvmflow-mode-tabs'), 'back to recording mode chooser');
 });
 
 test('no React errors were logged', async () => {

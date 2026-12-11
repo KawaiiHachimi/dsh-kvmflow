@@ -41,6 +41,8 @@ export interface RecordingEventRecord {
   seq: number;
   at: number;
   event: LinkrEvent;
+  /** Which side produced the input while a smart recording was active. */
+  source?: 'ai' | 'human';
   before?: string;
   after?: string;
 }
@@ -51,9 +53,32 @@ export interface RecordingStepRecord {
   description?: string;
   startSeq: number;
   endSeq: number;
+  /** Which side moved the target during this step. */
+  source?: 'ai' | 'human';
   before?: string;
   after?: string;
   createdAt: number;
+}
+
+export type RecordingMode = 'manual' | 'ai';
+
+export type SmartRecordingStatus = 'running' | 'blocked' | 'human' | 'completed' | 'failed' | 'stopped';
+
+export interface RecordingAiLogEntry {
+  at: number;
+  kind: 'start' | 'note' | 'step' | 'blocked' | 'guidance' | 'takeover' | 'handback' | 'done' | 'failed' | 'stopped' | 'workflow';
+  text: string;
+  workflowId?: string;
+}
+
+/** AI smart-recording context persisted alongside the recording for workflow generation. */
+export interface RecordingAiContext {
+  goal: string;
+  expected?: string;
+  status: SmartRecordingStatus;
+  log: RecordingAiLogEntry[];
+  workflowId?: string;
+  outcome?: string;
 }
 
 export interface RecordingRecord {
@@ -62,11 +87,41 @@ export interface RecordingRecord {
   description?: string;
   deviceId?: string;
   status: 'recording' | 'stopped';
+  mode?: RecordingMode;
+  ai?: RecordingAiContext;
   createdAt: number;
   updatedAt: number;
   events: RecordingEventRecord[];
   steps: RecordingStepRecord[];
   startShot?: string;
+  error?: string;
+}
+
+export interface SmartSessionLogEntry {
+  id: string;
+  at: number;
+  kind: 'start' | 'note' | 'step' | 'blocked' | 'guidance' | 'takeover' | 'handback' | 'done' | 'failed' | 'stopped' | 'workflow';
+  text: string;
+  workflowId?: string;
+}
+
+/** Snapshot of the active or latest AI smart-recording session for the panel. */
+export interface SmartSessionView {
+  id: string;
+  recordingId: string;
+  recordingName: string;
+  deviceId: string;
+  goal: string;
+  expected: string;
+  status: SmartRecordingStatus;
+  createdAt: number;
+  updatedAt: number;
+  note?: string;
+  blockedReason?: string;
+  log: SmartSessionLogEntry[];
+  workflowId?: string;
+  pendingGuidance: number;
+  humanEvents?: number;
   error?: string;
 }
 
@@ -326,7 +381,8 @@ export interface ServerState {
     stepCount: number;
     updatedAt: number;
   }>;
-  activeRecording?: { id: string; name: string; eventCount: number; stepCount: number; startedAt: number };
+  activeRecording?: { id: string; name: string; eventCount: number; stepCount: number; startedAt: number; mode?: RecordingMode; aiStatus?: SmartRecordingStatus };
+  smartSession?: SmartSessionView;
   workflows: WorkflowSummary[];
   activeRun?: RunRecord;
   recentRuns: RunSummary[];
