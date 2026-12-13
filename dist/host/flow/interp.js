@@ -1,3 +1,5 @@
+import { RECHECK_MS } from '../similarity.js';
+import { observe } from '../observation.js';
 import { sha256 } from '../image.js';
 import { actionEvents, describeAction, releaseAllEvents } from './actions.js';
 import { deepRender, evaluateExpression, evaluateTruth, parseExpression } from './expr.js';
@@ -9,6 +11,8 @@ function toCondition(value, path) {
 }
 const MAX_DEPTH = 4;
 const MAX_TRACE = 500;
+class VisionBudgetExceeded extends Error {
+}
 /** Thrown for a node-level failure that the retry policy should see. */
 class NodeFailure extends Error {
     nodeId;
@@ -279,7 +283,7 @@ export class Interpreter {
                 if (error.name === 'AbortError' || this.host.signal.aborted)
                     throw aborted();
                 const message = error instanceof Error ? error.message : String(error);
-                if (attempt <= node.retry.times) {
+                if (!(error instanceof VisionBudgetExceeded) && attempt <= node.retry.times) {
                     this.host.log('warn', `node "${node.name}" attempt ${attempt} failed: ${message}; retrying`);
                     if (node.retry.delayMs > 0)
                         await this.host.sleep(node.retry.delayMs);
@@ -541,6 +545,8 @@ export class Interpreter {
                 await this.host.sleep(Number(config.ms ?? 500));
                 return;
             }
+            if (node.verify?.mode === 'vision')
+                this.ensureVisionBudget();
             const events = actionEvents({ ...action }, this.host.device.viewMapping);
             if (events.length > 0)
                 await this.host.device.control(events);
@@ -616,7 +622,7 @@ export class Interpreter {
         return describeAction(action);
     }
     /**
-     * Wait until two consecutive frames are identical, so an action does not land
+     * Wait for two stable frames (byte-identical in legacy mode), so an action does not land
      * while the target is still animating. Bounded; a blinking caret or a clock
      * simply runs the budget out.
      * @param capMs - optional tighter bound for keyboard actions.
@@ -625,6 +631,15 @@ export class Interpreter {
         const budget = Math.min(capMs ?? Number.POSITIVE_INFINITY, this.document.limits.actionSettleMs ?? 2000);
         if (!(budget > 0))
             return;
+        if (this.document.limits.smartWait && budget >= 300) {
+            const sample = await observe({
+                snapshot: signal => this.host.device.snapshot(signal), signal: this.host.signal,
+                sleep: ms => this.host.sleep(ms), stats: this.host.observation,
+                waitFor: 'stable', lastPollHash: this.state.lastFrameHash, timeoutMs: budget, intervalMs: 250,
+            });
+            this.state.lastFrameHash = sample.hash;
+            return;
+        }
         const deadline = Date.now() + budget;
         let previous = this.state.lastFrameHash;
         while (Date.now() < deadline) {
@@ -754,10 +769,30 @@ export class Interpreter {
         const pollMs = Number(config.pollMs ?? 1000);
         const deadline = Date.now() + timeoutSec * 1000;
         let last = 'condition never evaluated';
+        let previous;
         while (Date.now() <= deadline) {
             if (this.host.signal.aborted)
                 throw aborted();
-            const result = await this.evaluateCondition(node, config.condition, {});
+            let result;
+            const condition = config.condition;
+            if (this.document.limits.smartWait && condition.kind === 'vision') {
+                if (condition.settleMs)
+                    await this.host.sleep(Math.min(condition.settleMs, Math.max(0, deadline - Date.now())));
+                if (Date.now() >= deadline)
+                    break;
+                const frame = await this.pollFrame(`node-${node.id}-check`, deadline, pollMs, previous);
+                if (!frame) {
+                    await this.host.sleep(pollMs);
+                    continue;
+                }
+                result = await this.visionCheck(frame, condition.prompt, condition.context);
+                if (!result.passed)
+                    frame.negativeAt ??= Date.now();
+                previous = frame;
+            }
+            else {
+                result = await this.evaluateCondition(node, condition, {});
+            }
             last = result.reason;
             if (result.passed)
                 return { port: 'ok', reason: result.reason, output: { waitedMs: timeoutSec * 1000 - (deadline - Date.now()) } };
@@ -847,13 +882,19 @@ export class Interpreter {
             phase: '',
             results: {},
         };
-        const interpreter = new Interpreter(child, this.host, childState, {
+        const limits = { ...child.limits, maxVisionCalls: Math.min(child.limits.maxVisionCalls, this.document.limits.maxVisionCalls) };
+        const interpreter = new Interpreter({ ...child, limits }, this.host, childState, {
             depth: this.depth + 1,
             inputs: resolved,
             secretInputs: Object.entries(child.inputs).filter(([, spec]) => spec.type === 'secret').map(([name]) => name),
         });
-        const outcome = await interpreter.run();
-        this.state.visionCalls = childState.visionCalls;
+        let outcome;
+        try {
+            outcome = await interpreter.run();
+        }
+        finally {
+            this.state.visionCalls = childState.visionCalls;
+        }
         return {
             port: outcome.result === 'success' ? 'success' : 'failure',
             reason: outcome.reason ?? `subflow ${id} ${outcome.result}`,
@@ -861,14 +902,39 @@ export class Interpreter {
         };
     }
     takeVisionBudget() {
+        this.ensureVisionBudget();
         this.state.visionCalls += 1;
-        if (this.state.visionCalls > this.document.limits.maxVisionCalls) {
-            throw new Error(`vision budget exhausted after ${this.document.limits.maxVisionCalls} calls; raise limits.maxVisionCalls to allow more`);
+    }
+    ensureVisionBudget() {
+        if (this.state.visionCalls >= this.document.limits.maxVisionCalls) {
+            throw new VisionBudgetExceeded(`vision budget exhausted after ${this.document.limits.maxVisionCalls} calls; raise limits.maxVisionCalls to allow more`);
         }
     }
-    async capture(tag) {
-        const snapshot = await this.host.device.snapshot();
-        const hash = sha256(snapshot.data);
+    /** Only the last sample gets persisted and judged. Always check moving screens periodically. */
+    async pollFrame(tag, deadline, pollMs, previous) {
+        const remaining = deadline - Date.now();
+        if (remaining < 300)
+            return this.capture(tag);
+        const sample = await observe({
+            snapshot: signal => this.host.device.snapshot(signal), signal: this.host.signal,
+            sleep: ms => this.host.sleep(ms), stats: this.host.observation,
+            waitFor: 'stable', reference: previous, lastPollHash: previous?.hash, timeoutMs: Math.min(3600, remaining),
+        });
+        if (previous?.hash === sample.hash)
+            return previous;
+        // Only defer another negative poll in the same loop. Keep the judged frame
+        // as the anchor, so successive small changes cannot drift indefinitely.
+        if (previous?.negativeAt !== undefined && !sample.changed && !sample.timedOut &&
+            Date.now() < Math.min(previous.negativeAt + RECHECK_MS, deadline - pollMs - 300)) {
+            if (this.host.observation)
+                this.host.observation.deferredChecks++;
+            return undefined;
+        }
+        return this.capture(tag, sample.frame, sample.hash);
+    }
+    async capture(tag, supplied, digest) {
+        const snapshot = supplied ?? await this.host.device.snapshot(this.host.signal);
+        const hash = digest ?? sha256(snapshot.data);
         const rel = await this.host.saveShot(tag, snapshot.data);
         if (this.state.runStartHash === undefined)
             this.state.runStartHash = hash;
@@ -878,8 +944,11 @@ export class Interpreter {
     async visionCheck(frame, condition, context) {
         const key = `${frame.hash}|${condition}|${context ?? ''}`;
         const cached = this.visionCache.get(key);
-        if (cached !== undefined)
+        if (cached !== undefined) {
+            if (this.host.observation)
+                this.host.observation.cacheHits++;
             return { passed: cached.verdict, reason: `${cached.reason} (cached)` };
+        }
         this.takeVisionBudget();
         try {
             const verdict = await this.host.vision.check({ data: frame.data, condition, ...(context === undefined ? {} : { context }) });
@@ -893,8 +962,11 @@ export class Interpreter {
     async visionClassify(frame, labels, prompt) {
         const key = `${frame.hash}|${JSON.stringify(labels)}|${prompt ?? ''}`;
         const cached = this.classifyCache.get(key);
-        if (cached !== undefined)
+        if (cached !== undefined) {
+            if (this.host.observation)
+                this.host.observation.cacheHits++;
             return cached;
+        }
         this.takeVisionBudget();
         try {
             const verdict = await this.host.vision.classify({ data: frame.data, labels, ...(prompt === undefined ? {} : { prompt }) });
@@ -928,13 +1000,23 @@ export class Interpreter {
         while (Date.now() <= deadline) {
             if (this.host.signal.aborted)
                 throw aborted();
-            const frame = await this.capture(tag);
+            const frame = mode === 'vision' && this.document.limits.smartWait
+                ? await this.pollFrame(tag, deadline, pollMs, last.frame)
+                : await this.capture(tag);
+            if (!frame) {
+                await this.host.sleep(pollMs);
+                continue;
+            }
             try {
                 last = { ...(await this.judgeSpec(spec, frame, before)), frame };
+                if (!last.passed)
+                    frame.negativeAt ??= Date.now();
             }
             catch (error) {
                 if (error.name === 'AbortError' || this.host.signal.aborted)
                     throw aborted();
+                if (error instanceof VisionBudgetExceeded)
+                    throw error;
                 // One failed model call (timeout, truncated reply) is one failed poll,
                 // not a failed node: keep polling until the check's own budget ends.
                 const message = error instanceof Error ? error.message : String(error);

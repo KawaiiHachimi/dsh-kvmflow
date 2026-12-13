@@ -155,6 +155,11 @@ export const solarIcons = {
     {tag: 'circle',cx: 12,cy: 12,r: 9},
     {tag: 'circle',cx: 12,cy: 12,r: 4},
   ],
+  layers: [
+    {tag: 'path',d: 'M16.2127 10.8085L19.0212 9.68508C21.0071 8.89073 22 8.49355 22 8C22 7.50645 21.0071 7.10927 19.0212 6.31492L16.2127 5.19153C14.2268 4.39718 13.2339 4 12 4C10.7661 4 9.77318 4.39718 7.7873 5.19153L4.97883 6.31492C2.99294 7.10927 2 7.50645 2 8C2 8.49355 2.99294 8.89073 4.97883 9.68508L7.7873 10.8085C9.77318 11.6028 10.7661 12 12 12C13.2339 12 14.2268 11.6028 16.2127 10.8085Z', strokeLinecap: 'round', strokeLinejoin: 'round'},
+    {tag: 'path',d: 'M5.76613 10L4.97883 10.3149C2.99294 11.1093 2 11.5065 2 12C2 12.4935 2.99294 12.8907 4.97883 13.6851L7.7873 14.8085C9.77318 15.6028 10.7661 16 12 16C13.2339 16 14.2268 15.6028 16.2127 14.8085L19.0212 13.6851C21.0071 12.8907 22 12.4935 22 12C22 11.5065 21.0071 11.1093 19.0212 10.3149L18.2339 10', strokeLinecap: 'round', strokeLinejoin: 'round'},
+    {tag: 'path',d: 'M5.76613 14L4.97883 14.3149C2.99294 15.1093 2 15.5065 2 16C2 16.4935 2.99294 16.8907 4.97883 17.6851L7.7873 18.8085C9.77318 19.6028 10.7661 20 12 20C13.2339 20 14.2268 19.6028 16.2127 18.8085L19.0212 17.6851C21.0071 16.8907 22 16.4935 22 16C22 15.5065 21.0071 15.1093 19.0212 14.3149L18.2339 14', strokeLinecap: 'round', strokeLinejoin: 'round'},
+  ],
   workflow: [
     {tag: 'path',d: 'M3 5h6v5H3z',strokeLinejoin: 'round'},
     {tag: 'path',d: 'M15 14h6v5h-6z',strokeLinejoin: 'round'},
@@ -195,6 +200,10 @@ export const solarIcons = {
     {tag: 'path',d: 'M12 12H12.0001',strokeLinecap: 'round',strokeLinejoin: 'round'},
     {tag: 'path',d: 'M9 12H9.0001',strokeLinecap: 'round',strokeLinejoin: 'round'},
     {tag: 'path',d: 'M6 12H6.0001',strokeLinecap: 'round',strokeLinejoin: 'round'},
+  ],
+  history: [
+    {tag: 'path',d: 'M12 8V12L14.5 14.5', strokeLinecap: 'round', strokeLinejoin: 'round'},
+    {tag: 'path',d: 'M4.33776 6.87058L5.60414 5.6042C9.10115 2.10719 14.7996 2.13582 18.3319 5.66816C21.8642 9.2005 21.8929 14.8989 18.3959 18.3959C14.8988 21.8929 9.20044 21.8643 5.6681 18.332C3.57589 16.2397 2.71285 13.3876 3.08355 10.6831M4.32497 4.32503L4.33776 6.87058L6.88331 6.88337', strokeLinecap: 'round', strokeLinejoin: 'round'},
   ],
   undo: [
     {tag: 'path',d: 'M9 14L4 9L9 4',strokeLinecap: 'round',strokeLinejoin: 'round'},

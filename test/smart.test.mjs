@@ -47,12 +47,14 @@ test('smart recording supports guidance, takeover, handback, and workflow report
     const started = await handleRpc(deps, 'smart.start', {
       deviceId: device.id,
       name: 'Smart task',
+      routeHint: 'Settings only',
       goal: 'Open settings and disable updates',
       expected: 'Settings page shows updates disabled',
     });
     assert.equal(started.ok, true);
     assert.match(started.value.prompt, /kvmflow_smart_checkin/);
     assert.match(started.value.prompt, /Open settings and disable updates/);
+    assert.match(started.value.prompt, /Settings only/);
     assert.match(started.value.prompt, /Settings page shows updates disabled/);
     assert.equal(started.value.session.status, 'running');
     assert.equal(recorder.current()?.mode, 'ai');
@@ -66,6 +68,9 @@ test('smart recording supports guidance, takeover, handback, and workflow report
     assert.equal(locked.ok, false);
     assert.equal(locked.error.code, 'kvmflow/SMART_LOCKED');
 
+    const access = smart.agent({ recordingId: started.value.recording.id });
+    access.observed();
+    await access.send([['keyboard', 'Enter', true], ['keyboard', 'Enter', false]]);
     const step = await smart.checkin({
       note: 'Open the menu',
       step: { name: 'Open menu', description: 'Menu with Settings and About is visible' },
@@ -92,51 +97,52 @@ test('smart recording supports guidance, takeover, handback, and workflow report
     assert.ok(afterGuidance.guidance.includes('选择简体中文'));
     assert.equal((await handleRpc(deps, 'smart.status', {})).value.session.status, 'running');
 
-    await recorder.append(device, ['keyboard', 'Enter', true], 'ai');
-    await recorder.append(device, ['keyboard', 'Enter', false], 'ai');
+    await assert.rejects(access.send([['keyboard', 'Enter', true]]), /Control changed/);
 
     const takeover = await handleRpc(deps, 'smart.takeover', {});
     assert.equal(takeover.ok, true);
     assert.equal(takeover.value.session.status, 'human');
     assert.ok(recorder.current().steps.some(entry => entry.name === '人工接管' && entry.source === 'human'));
 
-    const human = await handleRpc(deps, 'screen.control', { deviceId: device.id, events: [['mouse_abs', 1, 0.5, 0.5, 0, 0]] });
+    const human = await handleRpc(deps, 'screen.control', { recordingId: started.value.recording.id, controlEpoch: takeover.value.session.controlEpoch, deviceId: device.id, events: [['mouse_abs', 1, 0.5, 0.5, 0, 0]] });
     assert.equal(human.ok, true);
     const lastEvent = recorder.current().events.at(-1);
     assert.equal(lastEvent.source, 'human');
 
-    let gateDone = false;
-    const gate = smart.gate(device.id).then(() => { gateDone = true; });
+    assert.throws(() => smart.agent({ recordingId: started.value.recording.id }), /Control changed/);
     let humanCheckinDone = false;
     const humanCheckin = smart.checkin({ note: 'wait while human controls' }).then(value => {
       humanCheckinDone = true;
       return value;
     });
     await delay(20);
-    assert.equal(gateDone, false);
     assert.equal(humanCheckinDone, false);
     assert.equal((await handleRpc(deps, 'smart.status', {})).value.session.humanEvents, 1);
 
     const handback = await handleRpc(deps, 'smart.handback', { note: '已关闭弹窗' });
     assert.equal(handback.ok, true);
     assert.equal(handback.value.session.status, 'running');
-    await gate;
-    assert.equal(gateDone, true);
     const resumed = await humanCheckin;
     assert.equal(humanCheckinDone, true);
     assert.equal(resumed.control, 'continue');
     assert.ok(Array.isArray(resumed.guidance));
-    assert.ok(resumed.guidance.some(line => line.includes('人工接管') && line.includes('1 个') && line.includes('已关闭弹窗')));
+    assert.ok(resumed.guidance.some(line => line.includes('人工接管') && line.includes('2 个') && line.includes('已关闭弹窗')));
     assert.equal((await handleRpc(deps, 'smart.status', {})).value.session.pendingGuidance, 0);
-    assert.ok(recorder.current().steps.some(entry => entry.name === 'AI 继续' && entry.source === 'ai'));
+    assert.deepEqual(recorder.current().steps.map(step => [step.source, step.startSeq, step.endSeq]), [['ai', 1, 2], ['human', 3, 4]]);
+    assert.equal(recorder.current().events.at(-1).event[0], 'mouse_rel');
+    const resumedAccess = smart.agent({ recordingId: started.value.recording.id });
+    await assert.rejects(resumedAccess.send([['keyboard', 'Enter', true]]), /snapshot/);
+    await assert.rejects(smart.checkin({ status: 'done' }), /Verify/);
+    await resumedAccess.verified(resumedAccess.expected, true, 'Verified', Buffer.from('frame'), Date.now());
 
     const done = await smart.checkin({ status: 'done', note: '设置页显示已关闭自动更新' });
-    assert.equal(done.control, 'generate');
+    assert.equal(done.control, 'review');
     assert.equal(recorder.current(), undefined);
     const recording = await store.getRecording(done.recordingId);
     assert.equal(recording.status, 'stopped');
     assert.equal(recording.mode, 'ai');
     assert.equal(recording.ai.status, 'completed');
+    assert.equal(recording.ai.routeHint, 'Settings only');
     assert.equal(recording.ai.goal, 'Open settings and disable updates');
     assert.equal(recording.ai.expected, 'Settings page shows updates disabled');
     assert.ok(recording.ai.log.some(entry => entry.kind === 'guidance' && entry.text === '选择简体中文'));
@@ -147,9 +153,13 @@ test('smart recording supports guidance, takeover, handback, and workflow report
     assert.ok(recording.events.some(entry => entry.source === 'ai'));
     assert.ok(recording.steps.some(entry => entry.source === 'human'));
 
-    const reported = await smart.checkin({ status: 'workflow', workflowId: 'wf-smart-1', note: '工作流已生成' });
+    await assert.rejects(smart.checkin({ status: 'workflow', workflowId: 'wf-smart-1' }));
+    const unrelated = await flows.create({ name: 'Unrelated' });
+    await assert.rejects(smart.checkin({ status: 'workflow', workflowId: unrelated.document.id }), /this recording/);
+    const generated = await flows.create({ name: 'Generated', recordingId: recording.id });
+    const reported = await smart.checkin({ status: 'workflow', workflowId: generated.document.id, note: '工作流已生成' });
     assert.equal(reported.control, 'ok');
-    assert.equal((await store.getRecording(done.recordingId)).ai.workflowId, 'wf-smart-1');
+    assert.equal((await store.getRecording(done.recordingId)).ai.workflowId, generated.document.id);
 
     const cleared = await handleRpc(deps, 'smart.clear', {});
     assert.equal(cleared.ok, true);
@@ -162,7 +172,8 @@ test('smart recording supports guidance, takeover, handback, and workflow report
     assert.equal(second.session.status, 'running');
     await recorder.stop();
     assert.equal(smart.view()?.status, 'stopped');
-    await assert.rejects(() => smart.gate(device.id), /ended|stopped/);
+    assert.throws(() => smart.agent({ recordingId: second.recording.id }), /ended/);
+    assert.equal(smart.agent({ deviceId: device.id }).device.id, device.id);
     const persisted = await store.getRecording(second.recording.id);
     assert.equal(persisted.ai.status, 'stopped');
   } finally {

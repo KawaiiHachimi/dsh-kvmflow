@@ -380,7 +380,7 @@ export interface NodeInspectorProps {
   runFromDisabledReason?: string;
   onConnect: (port: string, target: string | undefined) => void;
   testing: boolean;
-  testResult?: { port?: string; reason?: string; output?: unknown; after?: string; before?: string; durationMs?: number; error?: string };
+  testResult?: { observation?: { snapshots: number; modelRequests: number }; port?: string; reason?: string; output?: unknown; after?: string; before?: string; durationMs?: number; error?: string };
   onTest?: () => void;
   testDisabledReason?: string;
   renderThumb: (path: string | undefined, label: string) => any;
@@ -464,6 +464,7 @@ export function NodeInspector(props: NodeInspectorProps): ReactNode {
               {props.testResult.error ? <div>{props.testResult.error}</div> : (
                 <>
                   <div><b>{t('出口', 'Port')}:</b> {props.testResult.port === undefined ? '—' : portLabel({ name: props.testResult.port }, t)}{props.testResult.durationMs === undefined ? '' : ` · ${props.testResult.durationMs} ms`}</div>
+                  {props.testResult.observation ? <div className="kf-hint">{t(`截图 ${props.testResult.observation.snapshots} · 视觉请求 ${props.testResult.observation.modelRequests}`, `${props.testResult.observation.snapshots} captures · ${props.testResult.observation.modelRequests} vision requests`)}</div> : null}
                   {props.testResult.reason ? <div className="kf-hint">{props.testResult.reason}</div> : null}
                   {props.testResult.output !== undefined ? <pre className="kf-pre">{JSON.stringify(props.testResult.output, null, 2)}</pre> : null}
                   <div className="kf-thumbs">
@@ -684,6 +685,7 @@ export function DocumentInspector(props: {
           <Row label={t('总时长（秒）', 'Timeout (s)')}><NumberInput value={doc.limits.timeoutSec} onCommit={value => props.onChange({ ...doc, limits: { ...doc.limits, timeoutSec: Number(value ?? 7200) } })} /></Row>
           <Row label={t('动作前稳定等待（毫秒）', 'Settle before action (ms)')}><NumberInput value={doc.limits.actionSettleMs ?? 2000} onCommit={value => props.onChange({ ...doc, limits: { ...doc.limits, actionSettleMs: Number(value ?? 2000) } })} /></Row>
         </div>
+        <label className="kf-check"><input type="checkbox" checked={doc.limits.smartWait === true} onChange={event => props.onChange({ ...doc, limits: { ...doc.limits, smartWait: event.target.checked } })} />{t('智能等待 · 画面稳定后再进行视觉轮询', 'Smart wait · sample locally before vision polls')}</label>
         <label className="kf-check"><input type="checkbox" checked={doc.limits.autoRecover !== false} onChange={event => props.onChange({ ...doc, limits: { ...doc.limits, autoRecover: event.target.checked } })} />{t('校验不符时自动判断并恢复', 'Diagnose and recover when a check fails')}</label>
       </Section>
     </div>

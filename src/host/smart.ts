@@ -1,13 +1,16 @@
 /**
  * AI smart-recording session controller.
  *
- * A smart recording is still a normal recording: all HID events and step
- * screenshots are stored by Recorder. This controller adds the AI conversation
+ * Recorder stores demonstration events and screenshots. Temporary fixes
+ * and private input bypass capture. This controller adds the AI conversation
  * state on top — progress check-ins, blocking questions, supplemental user
  * prompts, and manual takeover/handback — so an agent can finish a task with
  * human help in the middle and the same recording stays usable for workflow
  * generation.
  */
+import type { VisualFrame } from './similarity.js';
+import type { LinkrEvent } from './linkr.js';
+import { analyzeFlow, hasErrors } from './flow/graph.js';
 import { StoreError, type Store } from './store.js';
 import type { Recorder } from './recorder.js';
 import type {
@@ -17,6 +20,7 @@ import type {
   SmartRecordingStatus,
   SmartSessionLogEntry,
   SmartSessionView,
+  TakeoverMode,
 } from './types.js';
 
 type LogKind = SmartSessionLogEntry['kind'];
@@ -29,6 +33,7 @@ interface SmartSession {
   recordingName: string;
   deviceId: string;
   goal: string;
+  routeHint?: string;
   expected: string;
   status: SmartRecordingStatus;
   createdAt: number;
@@ -38,6 +43,18 @@ interface SmartSession {
   log: InternalLogEntry[];
   pendingGuidance: string[];
   workflowId?: string;
+  takeoverMode?: TakeoverMode;
+  epoch: number;
+  revision: number;
+  sending?: boolean;
+  transitioning?: boolean;
+  observed?: boolean;
+  /** In-memory only, cleared whenever control changes or the session ends. */
+  lastImage?: VisualFrame & { at: number; revision: number };
+  observation: RecordingRecord['observation'];
+  observationController: AbortController;
+  agentId?: string;
+  verification?: RecordingAiContext['verification'];
   humanEventsBase?: number;
   humanEvents?: number;
   error?: string;
@@ -63,6 +80,7 @@ export interface SmartStartOptions {
   name?: string;
   description?: string;
   goal: string;
+  routeHint?: string;
   expected?: string;
 }
 
@@ -79,27 +97,28 @@ function trimText(value: unknown): string {
 export function buildSmartRecordingPrompt(input: {
   recordingId: string;
   goal: string;
+  routeHint?: string;
   expected?: string;
   deviceName?: string;
+  deviceId: string;
 }): string {
   return [
     `请使用 KVMFlow 工具在目标机上完成下面的任务，这是一次「AI 智能录制」。Host 已经自动开始录制，录制 id：${input.recordingId}。`,
     '',
     '任务目标：',
     input.goal,
+    ...(input.routeHint ? ['', '限定操作路线（若不适用，立即 blocked 请求用户决定，禁止自行换路）：', input.routeHint] : []),
     ...(input.expected === undefined || input.expected.trim() === '' ? [] : ['', '预期结果（完成后画面必须满足）：', input.expected.trim()]),
     ...(input.deviceName === undefined ? [] : ['', `目标设备：${input.deviceName}`]),
     '',
+    `操作、截图、验证与 smart_checkin 均须传 recordingId="${input.recordingId}"。设备已绑定为 ${input.deviceId}，不要切换设备。`,
     '执行要求：',
-    '1. 每一步都先 kvmflow_snapshot 观察画面，再发送最少的键鼠/文本操作；动作后再次截图或 kvmflow_verify 确认，不要凭空假设。坐标使用截图归一化 0..1。',
+    '1. 每一步都先 kvmflow_snapshot 观察画面，再发送最少的键鼠/文本操作；动作后用 kvmflow_snapshot({recordingId,waitFor:"stable"}) 同时确认结果和决定下一步。等待页面跳转可用 waitFor:"change_then_stable"，不要反复调用截图工具。近似画面可能省略附图，这不证明操作已完成。需要重看用 forceImage:true，精确字节比较用 exact:true。超时、静止或变化都不能证明成功。坐标使用截图归一化 0..1。',
     '2. 每个有意义的阶段（一次页面跳转或完成一个界面操作）调用 kvmflow_smart_checkin，传 note 和 step {name, description}。description 要写清“这一步完成后画面应出现的独有标题或文字”，它会直接用于后续工作流的 vision verify。不要再用 kvmflow_record_mark_step；Host 会标记步骤和截图。',
-    '3. 如果卡住、不确定、需要用户决策/输入/密码，或同一操作连续两次无效，不要继续盲试：调用 kvmflow_smart_checkin({status:"blocked", reason:"具体问题和需要的帮助"})，然后等待返回。返回里可能有用户补充提示（guidance），也可能用户接管了目标机（返回前会等待交接）。收到结果后按 guidance 继续，并重新截图确认画面。',
-    '4. 用户可以在任意时刻接管目标机；接管期间你的操作工具会被 Host 暂停并在恢复前等待。收到恢复结果（包含用户人工操作事件数量和说明）时，先重新截图，确认用户已经完成的部分，不要重复操作。',
-    '5. 只有当预期结果真的达成，并且用 kvmflow_verify 验证通过后，才调用 kvmflow_smart_checkin({status:"done", note:"结果与验证说明"})。Host 会自动停止录制并返回 generate 指示。',
-    '6. 收到 generate 指示后，立即把这次录制转成可复现工作流：先 kvmflow_record_get 查看事件、步骤、截图和 ai 上下文（目标、预期、补充提示、人工接管记录），再用 kvmflow_workflow_generate 生成主干，每个动作节点都要有 verify: {mode:"vision", prompt:"新页面独有标题/文字", timeoutSec:20-180}，不要用 change；慢页面、分支和可选弹窗用 kvmflow_flow_patch 补充。可变输入改为工作流 inputs，密码用 secret，禁止把密码明文写入工作流或聊天。人工接管/用户补充提示必须体现在 verify prompt 或分支里。',
-    '7. 工作流生成并校验成功后，调用 kvmflow_smart_checkin({status:"workflow", workflowId:"生成的工作流 id", note:"简短说明"}) 上报。若确实无法完成任务，调用 kvmflow_smart_checkin({status:"failed", reason:"原因"})，Host 会停止录制并保留记录。',
-    '',
-    '不要把录制的原始键鼠逐键回放当最终工作流；优先按画面跳转合并步骤。',
+    '3. 如果卡住、不确定、需要用户决策/输入/密码，或操作结果不明（尤其是卸载、确认、提交等不可重复的操作），不要继续盲试：调用 kvmflow_smart_checkin({status:"blocked", reason:"具体问题和需要的帮助"})，然后等待返回。返回里可能有用户补充提示（guidance），也可能用户接管了目标机（返回前会等待交接）。收到结果后按 guidance 继续，并重新截图确认画面。',
+    '4. 用户可以在任意时刻接管目标机；接管后旧操作会被拒绝。请用 smart_checkin 报告进度并等待交还。收到恢复结果（包含用户人工操作事件数量和说明）时，先重新截图，确认用户已经完成的部分，不要重复操作。',
+    '5. 只有当预期结果真的达成，并且用 kvmflow_verify({final:true, recordingId, condition:"预期结果"}) 对原始预期验证通过后，才调用 kvmflow_smart_checkin({status:"done", note:"结果与验证说明"})。Host 会停止录制并返回 review。',
+    '6. 收到 review 后停止操作，提醒用户到录制页审阅关键步骤。等待用户通过面板发起草稿生成。若确实无法完成任务，调用 kvmflow_smart_checkin({status:"failed", reason:"原因"})。',
   ].join('\n');
 }
 
@@ -123,10 +142,14 @@ export class SmartRecorder {
     if (session === undefined) return undefined;
     return {
       id: session.id,
+      controlEpoch: session.epoch,
+      observation: session.observation,
+      takeoverMode: session.takeoverMode,
       recordingId: session.recordingId,
       recordingName: session.recordingName,
       deviceId: session.deviceId,
       goal: session.goal,
+      routeHint: session.routeHint,
       expected: session.expected,
       status: session.status,
       createdAt: session.createdAt,
@@ -157,7 +180,9 @@ export class SmartRecorder {
     }
     return buildSmartRecordingPrompt({
       recordingId: session.recordingId,
+      deviceId: session.deviceId,
       goal: session.goal,
+      routeHint: session.routeHint,
       expected: session.expected,
       ...(deviceName === undefined ? {} : { deviceName }),
     });
@@ -184,10 +209,15 @@ export class SmartRecorder {
       recordingName: recording.name,
       deviceId: options.device.id,
       goal,
+      routeHint: trimText(options.routeHint) || undefined,
       expected,
       status: 'running',
       createdAt: now,
       updatedAt: now,
+      epoch: 0,
+      observation: recording.observation,
+      observationController: new AbortController(),
+      revision: 0,
       log: [],
       pendingGuidance: [],
     };
@@ -197,48 +227,113 @@ export class SmartRecorder {
     const prompt = buildSmartRecordingPrompt({
       recordingId: recording.id,
       goal,
+      routeHint: trimText(options.routeHint) || undefined,
       expected,
       deviceName: options.device.name,
+      deviceId: options.device.id,
     });
     return { session: this.view()!, recording, prompt };
   }
 
-  /**
-   * Pause AI-owned HID/vision tools until the session is running again.
-   * Called before every AI action so a manual takeover or a blocking question
-   * stops the agent at the next safe boundary.
-   */
-  async gate(deviceId: string): Promise<void> {
-    const session = this.session;
-    if (session === undefined || session.deviceId !== deviceId) return;
-    while (true) {
-      if (this.session !== session) throw new StoreError('SMART_ENDED', 'the smart recording session ended');
-      if (isTerminal(session.status)) throw new StoreError('SMART_ENDED', `the smart recording is ${session.status}`);
-      if (session.status === 'running') return;
-      await this.waitWhile(session, () => this.session !== session || isTerminal(session.status) || session.status === 'running');
+  /** Bind every smart tool to this recording and, when available, the DSH caller. */
+  bind(recordingId: unknown, caller?: string): void {
+    const session = this.requireSession();
+    if (recordingId !== session.recordingId || (session.agentId && session.agentId !== caller)) {
+      throw new StoreError('SMART_SESSION', 'Wrong session. Use the recordingId from the original smart recording prompt.');
     }
+    if (caller) session.agentId = caller;
   }
 
-  /** Whether an agent tool action belongs to an active smart recording for this device. */
-  sourceForDevice(deviceId: string): 'ai' | undefined {
-    const session = this.session;
-    if (session === undefined || session.deviceId !== deviceId) return undefined;
-    return isTerminal(session.status) ? undefined : 'ai';
-  }
-
-  /** Human input is allowed only during a manual takeover (or with no smart session). */
-  canHumanControl(deviceId: string): { allowed: boolean; reason?: string; status?: SmartRecordingStatus } {
-    const session = this.session;
-    if (session === undefined || session.deviceId !== deviceId) return { allowed: true };
-    if (isTerminal(session.status)) return { allowed: true };
-    if (session.status === 'human') return { allowed: true };
-    return {
-      allowed: false,
-      status: session.status,
-      reason: session.status === 'blocked'
-        ? 'AI 正在等待你的处理，请先在录制面板补充提示词或点击“人工接管”。'
-        : 'AI 正在操作目标机，请先在录制面板点击“人工接管”。',
+  /** Capture the control generation at admission, then check again at dispatch. */
+  agent(args: { deviceId?: string; recordingId?: string }, caller?: string, signal?: AbortSignal) {
+    const current = this.session;
+    const session = current && !isTerminal(current.status) ? current : undefined;
+    if (!session && args.recordingId !== undefined) throw new StoreError('SMART_ENDED', 'This recording has ended.');
+    if (session && args.deviceId && args.deviceId !== session.deviceId) throw new StoreError('SMART_DEVICE', 'Wrong recording device.');
+    if (session) this.bind(args.recordingId, caller);
+    const device = this.store.getDevice(session?.deviceId ?? args.deviceId);
+    const epoch = session?.epoch;
+    const activitySignal = session?.observationController.signal;
+    const observationSignal = activitySignal && signal ? AbortSignal.any([activitySignal, signal]) : activitySignal ?? signal;
+    const check = () => {
+      signal?.throwIfAborted();
+      if (session && (session !== this.session || session.epoch !== epoch || session.status !== 'running' || session.transitioning)) {
+        throw new StoreError('SMART_LOCKED', 'Control changed. Discard this action, call kvmflow_smart_checkin and take a new snapshot.');
+      }
+      if (!session && this.recorder.current()?.mode === 'ai' && this.recorder.current()?.deviceId === device.id) {
+        throw new StoreError('SMART_LOCKED', 'AI recording owns this device.');
+      }
     };
+    let revision = session?.revision;
+    const fresh = () => {
+      check();
+      if (session && (session.sending || revision !== session.revision)) throw new StoreError('SMART_STALE', 'Screen is stale. Observe again.');
+    };
+    fresh();
+    return {
+      device, check: fresh,
+      signal: observationSignal,
+      stats: session?.observation ?? (this.recorder.current()?.deviceId === device.id ? this.recorder.current()?.observation : undefined),
+      lastImage: session?.lastImage,
+      sameInput: session?.lastImage?.revision === revision,
+      expected: session?.expected || session?.goal,
+      observed: (image?: VisualFrame) => {
+        fresh();
+        if (!session) return [];
+        session.observed = true;
+        if (image) session.lastImage = { ...image, at: Date.now(), revision: session.revision };
+        return this.drainGuidance(session);
+      },
+      send: async (events: LinkrEvent[]) => {
+        fresh();
+        if (session) {
+          if (!session.observed) throw new StoreError('SMART_OBSERVE', 'Take a new kvmflow_snapshot with image before acting.');
+          session.revision++;
+          session.sending = true;
+          this.clearVerification(session);
+        }
+        try {
+          await this.recorder.send(device, events, 'agent', check);
+        } finally {
+          if (session) session.sending = false;
+        }
+      },
+      beginVerification: (condition: string) => {
+        fresh();
+        if (session && condition === (session.expected || session.goal)) {
+          // Only the latest final verification can publish its result.
+          revision = ++session.revision;
+          this.clearVerification(session);
+        }
+      },
+      verified: async (condition: string, passed: boolean, reason: string, data: Uint8Array, at: number) => {
+        fresh();
+        if (!session || condition !== (session.expected || session.goal)) return;
+        session.verification = undefined;
+        if (!passed) return;
+        const shot = await this.store.saveRecordingShot(session.recordingId, data, 'verified');
+        fresh();
+        session.verification = { at, condition, reason, shot };
+        await this.syncActive(session);
+      },
+    };
+  }
+
+  async humanInput(device: DeviceRecord, events: LinkrEvent[], recordingId?: string, epoch?: number): Promise<void> {
+    const current = this.session;
+    const session = current && current.deviceId === device.id && !isTerminal(current.status) ? current : undefined;
+    const check = () => {
+      if (session ? (session !== this.session || session.status !== 'human' || session.transitioning ||
+          recordingId !== session.recordingId || epoch !== session.epoch) :
+          (recordingId !== undefined || (this.recorder.current()?.mode === 'ai' && this.recorder.current()?.deviceId === device.id))) {
+        throw new StoreError('SMART_LOCKED', '请重新接管目标机后操作。');
+      }
+    };
+    await this.recorder.send(device, events, 'panel', check, !session || session.takeoverMode === 'demo');
+  }
+
+  get suppressHistory(): boolean {
+    return this.session?.status === 'human' && this.session.takeoverMode !== 'demo';
   }
 
   async checkin(raw: SmartCheckinInput = {}): Promise<any> {
@@ -248,33 +343,27 @@ export class SmartRecorder {
     if (statusArg === 'workflow') return this.reportWorkflow(session, raw);
     if (isTerminal(session.status)) {
       return {
-        control: session.status === 'completed' ? 'generate' : 'stop',
+        control: session.status === 'completed' ? 'review' : 'stop',
         status: session.status,
         recordingId: session.recordingId,
         message: `smart recording is already ${session.status}`,
         session: this.view(),
       };
     }
-    // If the human currently owns the controls, the agent waits here before
-    // doing anything else (including marking a step).
-    if (session.status === 'human') {
-      await this.waitWhile(session, () => this.session !== session || isTerminal(session.status) || session.status !== 'human');
-      if (this.session !== session) return { control: 'stop', status: 'stopped', message: 'smart recording session ended' };
-      const resumedStatus = session.status as SmartRecordingStatus;
-      if (isTerminal(resumedStatus)) {
-        return {
-          control: resumedStatus === 'completed' ? 'generate' : 'stop',
-          status: resumedStatus,
-          recordingId: session.recordingId,
-          message: `smart recording is ${resumedStatus}`,
-          session: this.view(),
-        };
-      }
+    if (session.transitioning || session.status === 'human' || session.status === 'blocked') {
+      // Never apply a pre-handoff step or completion after a new owner has acted.
+      await this.waitWhile(session, () => isTerminal(session.status) || (!session.transitioning && session.status === 'running'));
+      if (session !== this.session || isTerminal(session.status)) return { control: 'stop', status: 'stopped' };
+      return { control: 'continue', status: 'running', guidance: this.drainGuidance(session), message: '先重新截图，丢弃接管前计划的操作。' };
     }
+    const epoch = session.epoch;
+    if (statusArg === 'done' && raw.step) this.requireVerification(session);
+    if (session.sending) throw new StoreError('SMART_BUSY', 'Wait for the input to finish before reporting progress.');
     if (raw.step !== undefined && raw.step !== null && typeof raw.step === 'object') {
       const stepName = trimText(raw.step.name);
       if (stepName !== '') await this.markStep(session, stepName, trimText(raw.step.description), 'ai');
     }
+    if (this.session !== session || epoch !== session.epoch || isTerminal(session.status)) throw new StoreError('SMART_STALE', 'Control changed during check-in.');
     if (statusArg === 'progress' || statusArg === '') {
       if (note !== '') {
         session.note = note;
@@ -296,6 +385,7 @@ export class SmartRecorder {
     if (statusArg === 'blocked') {
       const reason = trimText(raw.reason) || note || 'AI 需要你的帮助才能继续';
       if (note !== '') session.note = note;
+      this.invalidate(session);
       session.status = 'blocked';
       session.blockedReason = reason;
       this.appendLog(session, 'blocked', reason);
@@ -306,7 +396,7 @@ export class SmartRecorder {
       const wakeStatus = session.status as SmartRecordingStatus;
       if (isTerminal(wakeStatus)) {
         return {
-          control: wakeStatus === 'completed' ? 'generate' : 'stop',
+          control: wakeStatus === 'completed' ? 'review' : 'stop',
           status: wakeStatus,
           recordingId: session.recordingId,
           message: `smart recording is ${wakeStatus}`,
@@ -328,6 +418,7 @@ export class SmartRecorder {
       };
     }
     if (statusArg === 'done') {
+      this.requireVerification(session);
       if (note !== '') session.note = note;
       const summary = trimText(raw.summary) || note || 'AI 认为目标已完成';
       session.status = 'completed';
@@ -336,10 +427,10 @@ export class SmartRecorder {
       await this.finishRecording(session, summary);
       this.notify();
       return {
-        control: 'generate',
+        control: 'review',
         status: 'completed',
         recordingId: session.recordingId,
-        message: '录制已停止，AI 上下文已保存。现在请立即用 kvmflow_record_get 读取录制，并用 kvmflow_workflow_generate / kvmflow_flow_patch 生成可复现工作流；完成后调用 kvmflow_smart_checkin({status:"workflow", workflowId:"..."}) 上报。',
+        message: '录制已停止。请在录制页审阅关键步骤后生成草稿。',
         session: this.view(),
       };
     }
@@ -367,7 +458,9 @@ export class SmartRecorder {
   async guidance(text: string): Promise<SmartSessionView> {
     const session = this.requireActive();
     const message = trimText(text);
+    if (session.transitioning || session.takeoverMode === 'private') throw new StoreError('SMART_LOCKED', 'Guidance is unavailable during private input or handoff.');
     if (message === '') throw new StoreError('INVALID_INPUT', 'guidance text is required');
+    if (session.status === 'running') this.invalidate(session);
     this.appendLog(session, 'guidance', message);
     session.pendingGuidance.push(message);
     if (session.status === 'blocked') {
@@ -379,48 +472,75 @@ export class SmartRecorder {
     return this.view()!;
   }
 
-  /** Pause AI at its next safe point and give the human the controls. */
-  async takeover(): Promise<SmartSessionView> {
-    const session = this.requireActive();
-    if (session.status === 'human') return this.view()!;
-    const reason = session.blockedReason ?? '用户手动接管目标机';
-    try {
-      const device = this.store.getDevice(session.deviceId);
-      await this.recorder.markStep(device, '人工接管', reason, 'human');
-    } catch {
-      // The takeover still works without a boundary screenshot.
-    }
-    session.humanEventsBase = this.recorder.current()?.events.length ?? 0;
-    session.humanEvents = 0;
-    session.status = 'human';
-    this.appendLog(session, 'takeover', reason);
-    await this.syncActive(session);
-    this.notify();
-    return this.view()!;
+  private invalidate(session: SmartSession): void {
+    session.epoch++;
+    session.revision++;
+    session.observed = false;
+    session.lastImage = undefined;
+    session.observationController.abort(new StoreError('SMART_STALE', 'Control changed. Discard prior observations.'));
+    session.observationController = new AbortController();
+    this.clearVerification(session);
   }
 
-  /** End a manual takeover and let the agent continue with a fresh view of the screen. */
-  async handback(note?: string): Promise<SmartSessionView> {
-    const session = this.session;
-    if (session === undefined) throw new StoreError('NO_SMART_SESSION', 'no smart recording session');
-    if (session.status !== 'human') throw new StoreError('INVALID_STATE', `smart recording is ${session.status}, not in manual takeover`);
-    const events = Math.max(0, (this.recorder.current()?.events.length ?? 0) - (session.humanEventsBase ?? 0));
-    const description = trimText(note);
-    session.humanEvents = events;
-    try {
-      const device = this.store.getDevice(session.deviceId);
-      await this.recorder.markStep(device, 'AI 继续', description || '人工处理完成，AI 继续执行', 'ai');
-    } catch {
-      // Boundary screenshots are best effort.
+  private requireVerification(session: SmartSession): void {
+    if (!session.verification || Date.now() - session.verification.at > 60_000) {
+      throw new StoreError('SMART_VERIFY', 'Verify the original goal with kvmflow_verify(final: true) after the last input before reporting done.');
     }
-    const guidance = `用户已人工接管并执行了 ${events} 个键鼠/输入事件${description === '' ? '' : `，补充说明：${description}`}。请重新截图确认当前画面，不要重复已完成的步骤，然后按目标继续。`;
-    session.pendingGuidance.push(guidance);
-    this.appendLog(session, 'handback', description === '' ? `人工接管结束（记录 ${events} 个事件）` : `${description}（记录 ${events} 个事件）`);
-    session.status = 'running';
-    session.blockedReason = undefined;
-    await this.syncActive(session);
-    this.notify();
-    return this.view()!;
+  }
+
+  private clearVerification(session: SmartSession): void {
+    session.verification = undefined;
+    const context = this.recorder.current()?.ai;
+    if (context) delete context.verification;
+  }
+
+  async takeover(mode: TakeoverMode = 'demo'): Promise<SmartSessionView> {
+    if (!['demo', 'temporary', 'private'].includes(mode)) throw new StoreError('INVALID_INPUT', 'Invalid takeover mode');
+    const session = this.requireActive();
+    if (session.transitioning || session.status === 'human') throw new StoreError('INVALID_STATE', 'Control already transferred or transferring');
+    const reason = session.blockedReason ?? '用户手动接管目标机';
+    session.transitioning = true;
+    this.invalidate(session);
+    try {
+      await this.recorder.handoff(this.store.getDevice(session.deviceId), 'human', mode === 'demo', reason);
+      session.humanEventsBase = this.recorder.current()?.events.length ?? 0;
+      session.humanEvents = 0;
+      session.status = 'human';
+      session.takeoverMode = mode;
+      this.appendLog(session, 'takeover', mode === 'demo' ? reason : mode === 'private' ? '隐私输入，未录制' : '临时处理，未录制');
+      await this.syncActive(session);
+      return this.view()!;
+    } finally {
+      session.transitioning = false;
+      this.notify();
+    }
+  }
+
+  async handback(note?: string): Promise<SmartSessionView> {
+    const session = this.requireActive();
+    if (session.status !== 'human' || session.transitioning) throw new StoreError('INVALID_STATE', 'Not in manual takeover');
+    session.transitioning = true;
+    this.invalidate(session);
+    try {
+      const demo = session.takeoverMode === 'demo';
+      const description = session.takeoverMode === 'private' ? '' : trimText(note);
+      await this.recorder.handoff(this.store.getDevice(session.deviceId), 'ai', demo, description);
+      const events = Math.max(0, (this.recorder.current()?.events.length ?? 0) - (session.humanEventsBase ?? 0));
+      session.humanEvents = events;
+      const summary = demo ? `人工接管完成，记录了 ${events} 个事件` :
+        session.takeoverMode === 'private' ? '隐私输入完成，工作流需使用人工或 secret 输入' : '临时处理完成，勿加入回放';
+      const message = description ? `${summary}。补充说明：${description}` : summary;
+      session.pendingGuidance.push(message + '。请重新截图确认当前画面，不要重复已完成的步骤。');
+      this.appendLog(session, 'handback', message);
+      session.status = 'running';
+      session.takeoverMode = undefined;
+      session.blockedReason = undefined;
+      await this.syncActive(session);
+      return this.view()!;
+    } finally {
+      session.transitioning = false;
+      this.notify();
+    }
   }
 
   /** Stop the smart recording from the panel, keeping the captured events and AI context. */
@@ -435,7 +555,8 @@ export class SmartRecorder {
       }
       return { session: this.view()!, ...(recording === undefined ? {} : { recording }) };
     }
-    const text = trimText(note) || '用户停止了 AI 智能录制';
+    if (session.transitioning) throw new StoreError('INVALID_STATE', 'Control transfer in progress');
+    const text = (session.takeoverMode === 'private' ? '' : trimText(note)) || '用户停止了 AI 智能录制';
     session.status = 'stopped';
     session.outcome = text;
     this.appendLog(session, 'stopped', text);
@@ -463,6 +584,7 @@ export class SmartRecorder {
   }
 
   dispose(): void {
+    this.session?.observationController.abort();
     this.unsubscribeStop();
     this.session = undefined;
     this.notify();
@@ -536,8 +658,10 @@ export class SmartRecorder {
   private aiContext(session: SmartSession): RecordingAiContext {
     return {
       goal: session.goal,
+      routeHint: session.routeHint,
       ...(session.expected === '' ? {} : { expected: session.expected }),
       status: session.status,
+      ...(session.verification ? { verification: session.verification } : {}),
       ...(session.workflowId === undefined ? {} : { workflowId: session.workflowId }),
       ...(session.outcome === undefined ? {} : { outcome: session.outcome }),
       log: session.log.map(entry => ({
@@ -570,36 +694,28 @@ export class SmartRecorder {
     }
   }
 
-  private async finishRecording(session: SmartSession, outcome: string): Promise<RecordingRecord | undefined> {
+  private async finishRecording(session: SmartSession, outcome: string): Promise<RecordingRecord> {
     session.outcome = outcome;
     const active = this.recorder.current();
-    let finished: RecordingRecord | undefined;
-    if (active !== undefined && active.id === session.recordingId) {
-      this.stoppingSelf = true;
-      try {
-        finished = await this.recorder.stop();
-      } catch {
-        finished = undefined;
-      } finally {
-        this.stoppingSelf = false;
-      }
-    } else {
-      try {
-        finished = await this.store.getRecording(session.recordingId);
-      } catch {
-        finished = undefined;
-      }
+    if (active?.id !== session.recordingId) throw new StoreError('NO_RECORDING', 'Recording is no longer active');
+    session.lastImage = undefined;
+    session.observationController.abort();
+    this.stoppingSelf = true;
+    // Persist the terminal context in the same write as the final event ranges.
+    active.ai = this.aiContext(session);
+    try {
+      const finished = await this.recorder.stop();
+      session.takeoverMode = undefined;
+      return finished;
+    } catch (error) {
+      session.status = session.takeoverMode ? 'human' : 'blocked';
+      session.blockedReason = '停止录制失败，请重试或检查设备与存储。';
+      this.invalidate(session);
+      active.ai = this.aiContext(session);
+      throw error;
+    } finally {
+      this.stoppingSelf = false;
     }
-    if (finished !== undefined) {
-      finished.mode = 'ai';
-      finished.ai = this.aiContext(session);
-      try {
-        await this.store.saveRecording(finished);
-      } catch {
-        // Best effort; the recording was already saved by Recorder.
-      }
-    }
-    return finished;
   }
 
   private async onRecorderStopped(recording: RecordingRecord): Promise<void> {
@@ -608,6 +724,8 @@ export class SmartRecorder {
     if (session === undefined || session.recordingId !== recording.id) return;
     if (isTerminal(session.status)) return;
     session.status = 'stopped';
+    session.lastImage = undefined;
+    session.observationController.abort();
     session.outcome = '录制已被停止';
     this.appendLog(session, 'stopped', '录制已被停止');
     recording.mode = 'ai';
@@ -620,11 +738,26 @@ export class SmartRecorder {
     this.notify();
   }
 
+  /** Generation may run in a new DSH conversation, after the recording session was cleared. */
+  async linkDraft(recordingId: string, workflowId: string): Promise<void> {
+    const session = this.session;
+    if (session?.recordingId === recordingId && session.status === 'completed') {
+      await this.reportWorkflow(session, { workflowId });
+      return;
+    }
+    const recording = await this.store.getRecording(recordingId);
+    if (!recording.ai) return;
+    recording.ai.workflowId = workflowId;
+    await this.store.saveRecording(recording);
+  }
+
   private async reportWorkflow(session: SmartSession, raw: SmartCheckinInput): Promise<any> {
     const workflowId = trimText(raw.workflowId);
     if (workflowId === '') throw new StoreError('INVALID_INPUT', 'workflowId is required for status workflow');
-    if (!isTerminal(session.status)) {
-      throw new StoreError('INVALID_STATE', 'finish the smart recording before reporting its workflow');
+    if (session.status !== 'completed') throw new StoreError('INVALID_STATE', 'Complete the smart recording first.');
+    const flow = await this.store.loadFlow(workflowId);
+    if (session !== this.session || flow.sourceRecording !== session.recordingId || hasErrors(analyzeFlow(flow))) {
+      throw new StoreError('SMART_WORKFLOW', 'Workflow must be valid and generated from this recording.');
     }
     const note = trimText(raw.note) || trimText(raw.summary) || `已生成工作流 ${workflowId}`;
     session.workflowId = workflowId;

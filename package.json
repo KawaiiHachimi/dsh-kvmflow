@@ -24,7 +24,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-client.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/build-decoder.mjs && node scripts/build-client.mjs",
     "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json",
     "test": "npm run build && node --test test/*.test.mjs"
   },
@@ -42,6 +42,7 @@
     }
   },
   "devDependencies": {
+    "@jsquash/jpeg": "1.6.0",
     "@types/node": "^24.19.2",
     "@types/react": "18.3.12",
     "@types/react-dom": "18.3.1",

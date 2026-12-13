@@ -1,3 +1,4 @@
+import type { ObservationStats } from './observation.js';
 /** DSH-model-backed visual verification and model discovery for KVMFlow. */
 
 export interface ModelChoice {
@@ -27,6 +28,7 @@ export interface VisionRequest {
   model?: ModelChoice;
   reasoningEffort?: string;
   signal?: AbortSignal;
+  observation?: ObservationStats;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -117,9 +119,20 @@ const VISION_MIN_TOKENS = 4096;
 /** Budget for the single retry after an empty, truncated reply. */
 const VISION_RETRY_TOKENS = 12_288;
 
+// Count a provider usage report once per stream, even if cumulative chunks repeat.
+function reportedTokens(value: unknown): number | undefined {
+  if (!isRecord(value)) return undefined;
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  const total = value.totalTokens ?? value.total_tokens;
+  if (count(total)) return total;
+  const input = value.inputTokens ?? value.promptTokens ?? value.input_tokens ?? value.prompt_tokens;
+  const output = value.outputTokens ?? value.completionTokens ?? value.output_tokens ?? value.completion_tokens;
+  return count(input) && count(output) ? input + output : undefined;
+}
+
 export async function askVision(
   ctx: any,
-  request: { data: Uint8Array; prompt: string; maxTokens?: number; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal },
+  request: { data: Uint8Array; prompt: string; maxTokens?: number; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal; observation?: ObservationStats },
 ): Promise<string> {
   const llm = ctx.get('llm');
   const attachments = ctx.get('attachments');
@@ -149,38 +162,54 @@ export async function askVision(
   for (const maxTokens of budgets) {
     text = '';
     failure = undefined;
-    const chunks = llm.stream({
-      provider: selection.provider,
-      model: selection.model,
-      ...((() => {
-        const effort = request.reasoningEffort !== undefined && request.reasoningEffort !== ''
-          ? request.reasoningEffort
-          : selection.reasoningEffort;
-        return typeof effort === 'string' && effort !== '' ? { reasoningEffort: effort } : {};
-      })()),
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'text', text: request.prompt },
-          { type: 'image', attachment },
-        ],
-      }],
-      temperature: 0,
-      maxTokens,
-      ...(request.signal === undefined ? {} : { signal: request.signal }),
-    });
+    request.signal?.throwIfAborted();
     let truncated = false;
-    for await (const chunk of chunks) {
-      if (!isRecord(chunk)) continue;
-      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text;
-      if (chunk.type === 'finish' && isRecord(chunk.reason)) {
-        if (chunk.reason.kind === 'error' && isRecord(chunk.reason.failure)) {
-          failure = typeof chunk.reason.failure.message === 'string' ? chunk.reason.failure.message : 'model call failed';
+    let tokens: number | undefined;
+    const start = Date.now();
+    const stats = request.observation;
+    if (stats) stats.modelRequests++;
+    try {
+      const chunks = llm.stream({
+        provider: selection.provider,
+        model: selection.model,
+        ...((() => {
+          const effort = request.reasoningEffort !== undefined && request.reasoningEffort !== ''
+            ? request.reasoningEffort
+            : selection.reasoningEffort;
+          return typeof effort === 'string' && effort !== '' ? { reasoningEffort: effort } : {};
+        })()),
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: request.prompt },
+            { type: 'image', attachment },
+          ],
+        }],
+        temperature: 0,
+        maxTokens,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      for await (const chunk of chunks) {
+        if (!isRecord(chunk)) continue;
+        tokens = reportedTokens(chunk.usage) ?? (chunk.type === 'usage' ? reportedTokens(chunk) : undefined) ?? tokens;
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text;
+        if (chunk.type === 'finish' && isRecord(chunk.reason)) {
+          if (chunk.reason.kind === 'error' && isRecord(chunk.reason.failure)) {
+            failure = typeof chunk.reason.failure.message === 'string' ? chunk.reason.failure.message : 'model call failed';
+          }
+          if (chunk.reason.kind === 'aborted') failure = 'model call aborted';
+          if (chunk.reason.kind === 'max-tokens' && text.trim() === '') {
+            truncated = true;
+            failure = `model reply hit the token limit (${maxTokens} tokens)`;
+          }
         }
-        if (chunk.reason.kind === 'aborted') failure = 'model call aborted';
-        if (chunk.reason.kind === 'max-tokens' && text.trim() === '') {
-          truncated = true;
-          failure = `model reply hit the token limit (${maxTokens} tokens)`;
+      }
+    } finally {
+      if (stats) {
+        stats.modelMs += Date.now() - start;
+        if (tokens !== undefined) {
+          stats.usageReports++;
+          stats.tokens += tokens;
         }
       }
     }
@@ -206,7 +235,7 @@ export async function verifyWithVision(ctx: any, request: VisionRequest): Promis
     `Success condition: ${request.condition}`,
     ...(request.context === undefined || request.context === '' ? [] : ['', `Step context: ${request.context}`]),
   ].join('\n');
-  const text = await askVision(ctx, { data: request.data, prompt, maxTokens: 400, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
+  const text = await askVision(ctx, { data: request.data, observation: request.observation, prompt, maxTokens: 400, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
   return parseVerdict(text);
 }
 
@@ -256,7 +285,7 @@ export interface ClassifyVerdict {
  */
 export async function classifyWithVision(
   ctx: any,
-  request: { data: Uint8Array; labels: Record<string, string>; prompt?: string; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal },
+  request: { data: Uint8Array; labels: Record<string, string>; prompt?: string; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal; observation?: ObservationStats },
 ): Promise<ClassifyVerdict> {
   const names = Object.keys(request.labels);
   const prompt = [
@@ -269,7 +298,7 @@ export async function classifyWithVision(
     ...names.map(name => `- ${name}: ${request.labels[name]}`),
     '- unknown: none of the above',
   ].join('\n');
-  const raw = await askVision(ctx, { data: request.data, prompt, maxTokens: 300, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
+  const raw = await askVision(ctx, { data: request.data, observation: request.observation, prompt, maxTokens: 300, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
   const parsed = parseJsonObject(raw);
   let label = typeof parsed?.label === 'string' ? parsed.label.trim() : '';
   if (!names.includes(label)) {
@@ -289,7 +318,7 @@ export async function classifyWithVision(
  */
 export async function extractWithVision(
   ctx: any,
-  request: { data: Uint8Array; fields: string[]; prompt: string; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal },
+  request: { data: Uint8Array; fields: string[]; prompt: string; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal; observation?: ObservationStats },
 ): Promise<{ values: Record<string, unknown>; raw: string }> {
   const prompt = [
     'You read information off a screenshot of a computer screen captured through an IP-KVM.',
@@ -297,7 +326,7 @@ export async function extractWithVision(
     `Reply with only a JSON object with exactly these keys: ${request.fields.map(field => JSON.stringify(field)).join(', ')}.`,
     'Use null for a value that is not visible. Copy text exactly as shown.',
   ].join('\n');
-  const raw = await askVision(ctx, { data: request.data, prompt, maxTokens: 600, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
+  const raw = await askVision(ctx, { data: request.data, observation: request.observation, prompt, maxTokens: 600, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
   const parsed = parseJsonObject(raw);
   if (parsed === undefined) throw new Error(`vision extract did not return JSON: ${raw.slice(0, 200)}`);
   const values: Record<string, unknown> = {};
@@ -313,7 +342,7 @@ export async function extractWithVision(
  */
 export async function locateWithVision(
   ctx: any,
-  request: { data: Uint8Array; target: string; context?: string; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal },
+  request: { data: Uint8Array; target: string; context?: string; model?: ModelChoice; reasoningEffort?: string; signal?: AbortSignal; observation?: ObservationStats },
 ): Promise<{ found: boolean; x?: number; y?: number; reason: string; raw: string }> {
   const prompt = [
     'You locate a UI element on a screenshot of a computer screen captured through an IP-KVM.',
@@ -322,7 +351,7 @@ export async function locateWithVision(
     'Coordinates are fractions of the image: x from 0 (left edge) to 1 (right edge), y from 0 (top edge) to 1 (bottom edge).',
     'Reply with only a JSON object: {"found": true|false, "x": <number>, "y": <number>, "reason": "<one short sentence>"} giving the centre of the element.',
   ].join('\n');
-  const raw = await askVision(ctx, { data: request.data, prompt, maxTokens: 300, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
+  const raw = await askVision(ctx, { data: request.data, observation: request.observation, prompt, maxTokens: 300, ...(request.model === undefined ? {} : { model: request.model }), ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }), ...(request.signal === undefined ? {} : { signal: request.signal }) });
   const parsed = parseJsonObject(raw);
   const reason = typeof parsed?.reason === 'string' ? parsed.reason.slice(0, 500) : raw.slice(0, 300);
   if (parsed === undefined || parsed.found !== true) return { found: false, reason, raw };

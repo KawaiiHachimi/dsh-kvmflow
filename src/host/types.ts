@@ -1,3 +1,4 @@
+import type { ObservationStats } from './observation.js';
 /** Shared KVMFlow Host vocabulary. */
 import type { LinkrEvent } from './linkr.js';
 import type { ViewMapping } from './view.js';
@@ -62,6 +63,8 @@ export interface RecordingStepRecord {
 
 export type RecordingMode = 'manual' | 'ai';
 
+export type TakeoverMode = 'demo' | 'temporary' | 'private';
+
 export type SmartRecordingStatus = 'running' | 'blocked' | 'human' | 'completed' | 'failed' | 'stopped';
 
 export interface RecordingAiLogEntry {
@@ -73,15 +76,20 @@ export interface RecordingAiLogEntry {
 
 /** AI smart-recording context persisted alongside the recording for workflow generation. */
 export interface RecordingAiContext {
+  routeHint?: string;
   goal: string;
   expected?: string;
   status: SmartRecordingStatus;
+  verification?: { at: number; condition: string; reason: string; shot: string };
   log: RecordingAiLogEntry[];
   workflowId?: string;
   outcome?: string;
 }
 
 export interface RecordingRecord {
+  observation?: ObservationStats;
+  reviewRequired?: boolean;
+  review?: { ids: string[]; at: number };
   id: string;
   name: string;
   description?: string;
@@ -107,6 +115,8 @@ export interface SmartSessionLogEntry {
 
 /** Snapshot of the active or latest AI smart-recording session for the panel. */
 export interface SmartSessionView {
+  observation?: ObservationStats;
+  routeHint?: string;
   id: string;
   recordingId: string;
   recordingName: string;
@@ -122,6 +132,8 @@ export interface SmartSessionView {
   workflowId?: string;
   pendingGuidance: number;
   humanEvents?: number;
+  takeoverMode?: TakeoverMode;
+  controlEpoch?: number;
   error?: string;
 }
 
@@ -190,6 +202,7 @@ export interface WorkflowRecord {
 }
 
 export interface WorkflowSummary {
+  fixed?: boolean;
   id: string;
   name: string;
   description?: string;
@@ -303,6 +316,13 @@ export interface RunBiosState {
 }
 
 export interface RunRecord {
+  observation?: ObservationStats;
+  route?: {
+    digest: string;
+    expected: string;
+    fixed: boolean;
+    verification?: { passed: boolean; shot: string; reason: string; at: number };
+  };
   id: string;
   workflowId: string;
   workflowName: string;

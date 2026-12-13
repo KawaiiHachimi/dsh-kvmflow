@@ -6,6 +6,7 @@ import { StoreError } from '../store.js';
 import { dumpYaml } from '../yaml.js';
 import { analyzeFlow, hasErrors, toGraph } from './graph.js';
 import { catalogForClient, flowToYaml, normalizeFlow } from './normalize.js';
+import { fingerprint, isFixed, snapshotRoute, routeImage } from './route.js';
 import { applyPatch } from './patch.js';
 import { composeFlows } from './compose.js';
 /** Problems that stop normalization, reported in the same shape as analysis issues. */
@@ -46,10 +47,57 @@ export class FlowService {
     catalog() {
         return catalogForClient();
     }
+    /** Only a full, successfully verified strict run can become a published route. */
+    async publish(runId) {
+        if (!/^run-[a-zA-Z0-9_-]+$/.test(runId))
+            throw new StoreError('INVALID_INPUT', 'Invalid trial ID');
+        const run = await this.store.getRun(runId);
+        if (run.id !== runId || run.status !== 'succeeded' || run.startNode || run.route?.fixed || !run.route?.verification?.passed) {
+            throw new StoreError('UNVERIFIED_ROUTE', 'Complete a strict trial and verify the final screen first.');
+        }
+        const route = await snapshotRoute(this.store, run.workflowId, run.route.expected);
+        if (fingerprint(route) !== run.route.digest)
+            throw new StoreError('CHANGED_ROUTE', 'The workflow, a subflow or an image changed. Run a new strict trial.');
+        const id = await this.store.saveFixed(route, runId);
+        const layout = await this.store.readLayout(run.workflowId);
+        if (layout && !(await this.store.readLayout(id)))
+            await this.store.saveLayout(id, layout);
+        return this.view(id);
+    }
+    /** A repair candidate has independent IDs, child documents and image files. */
+    async fork(id) {
+        const { route } = await this.store.readFixed(id);
+        const ids = new Map(Object.keys(route.documents).map(key => [key, newWorkflowId()]));
+        for (const [key, doc] of Object.entries(route.documents).reverse()) {
+            doc.id = ids.get(key);
+            doc.name += ' · draft';
+            doc.createdAt = Date.now();
+            for (const node of Object.values(doc.nodes)) {
+                if (node.type === 'subflow')
+                    node.config.workflow = ids.get(String(node.config.workflow));
+            }
+            for (const ref of Object.keys(route.assets[key])) {
+                await this.store.copyRouteImage(doc.id, ref, routeImage(route, key, ref));
+            }
+            await this.store.saveFlow(doc);
+        }
+        const root = ids.get(route.root);
+        const layout = await this.store.readLayout(id);
+        if (layout)
+            await this.store.saveLayout(root, layout);
+        return this.view(root);
+    }
     async view(id) {
+        if (isFixed(id)) {
+            const { document, route, trialId } = await this.store.readFixed(id);
+            return { document, fixed: { expected: route.expected, trialId }, graph: toGraph(document, await this.store.readLayout(id)), yaml: flowYaml(document), issues: analyzeFlow(document) };
+        }
         const document = await this.store.loadFlow(id);
         const layout = await this.store.readLayout(id);
+        const recording = document.sourceRecording && /^rec-[a-zA-Z0-9_-]+$/.test(document.sourceRecording)
+            ? await this.store.getRecording(document.sourceRecording).catch(() => undefined) : undefined;
         return {
+            ...(recording?.review ? { trialExpected: recording.ai?.expected ?? '' } : {}),
             document,
             graph: toGraph(document, layout),
             yaml: await this.store.readWorkflowYaml(id),

@@ -6,6 +6,7 @@ import { mkdir, readFile, readdir, rm, stat, writeFile, chmod, rename } from 'no
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { parseYaml, dumpYaml, YamlError } from './yaml.js';
 import { flowToYaml, looksLikeV1, normalizeFlow, nodeCounts } from './flow/normalize.js';
+import { fingerprint, isFixed, strictDocument } from './flow/route.js';
 import { upgradeV1 } from './flow/convert.js';
 import { analyzeFlow } from './flow/graph.js';
 import { validateEvent } from './linkr.js';
@@ -552,6 +553,28 @@ export class Store {
     async readRecordingShot(id, relative) {
         return readFile(this.recordingShotPath(id, relative));
     }
+    fixedPath(id) {
+        if (!isFixed(id))
+            throw new StoreError('INVALID_INPUT', 'Invalid fixed version ID');
+        return join(this.workflowsDir, id + '.json');
+    }
+    async saveFixed(route, trialId) {
+        const id = 'fixed-' + fingerprint(route);
+        const path = this.fixedPath(id);
+        if (!existsSync(path))
+            await writeStateFile(path, JSON.stringify({ route, trialId, publishedAt: Date.now() }));
+        await this.readFixed(id);
+        return id;
+    }
+    async readFixed(id) {
+        const { route, trialId, publishedAt } = JSON.parse(await readFile(this.fixedPath(id), 'utf8'));
+        if (id !== 'fixed-' + fingerprint(route))
+            throw new StoreError('INVALID_ROUTE', 'Fixed version integrity check failed');
+        const document = strictDocument(route, route.root, id);
+        document.updatedAt = publishedAt;
+        document.name += ' · ' + id.slice(6, 14);
+        return { route, trialId, document };
+    }
     workflowPath(id) {
         const safe = id.replace(/[^a-zA-Z0-9._-]/g, '_');
         return join(this.workflowsDir, `${safe}.yaml`);
@@ -569,10 +592,13 @@ export class Store {
     async saveWorkflowAsset(id, name, data) {
         const safe = name.replace(/[^a-zA-Z0-9._-]/g, '_');
         const relative = `assets/${safe}`;
+        await this.copyRouteImage(id, relative, data);
+        return relative;
+    }
+    async copyRouteImage(id, relative, data) {
         const target = await this.workflowAssetPath(id, relative);
         await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-        await writeFile(target, data);
-        return relative;
+        await writeFile(target, data, { mode: 0o600 });
     }
     async readWorkflowAsset(id, relative) {
         return readFile(await this.workflowAssetPath(id, relative));
@@ -633,6 +659,8 @@ export class Store {
      * @returns the normalized document.
      */
     async loadFlow(id) {
+        if (isFixed(id))
+            throw new StoreError('FIXED_ROUTE', 'Fixed versions can only run from their approved start. Make a draft to edit, compose or test.');
         const text = await this.readWorkflowYaml(id);
         const { document, problems, upgraded } = this.parseFlowText(text, id);
         if (problems.length > 0) {
@@ -654,6 +682,8 @@ export class Store {
      * @returns the file path.
      */
     async saveFlow(document, options = {}) {
+        if (isFixed(document.id))
+            throw new StoreError('FIXED_ROUTE', 'Fixed version is read-only. Make a draft to edit.');
         if (options.keepTimestamp !== true)
             document.updatedAt = Date.now();
         const target = this.workflowPath(document.id);
@@ -693,7 +723,7 @@ export class Store {
     async listWorkflows() {
         let names = [];
         try {
-            names = (await readdir(this.workflowsDir)).filter(name => name.endsWith('.yaml'));
+            names = (await readdir(this.workflowsDir)).filter(name => name.endsWith('.yaml') || (name.endsWith('.json') && isFixed(name.slice(0, -5))));
         }
         catch {
             return [];
@@ -701,7 +731,8 @@ export class Store {
         const summaries = [];
         for (const name of names) {
             const id = name.slice(0, -5);
-            const path = this.workflowPath(id);
+            const fixed = isFixed(id);
+            const path = fixed ? this.fixedPath(id) : this.workflowPath(id);
             try {
                 const info = await stat(path);
                 const cached = this.workflowCache.get(id);
@@ -709,9 +740,9 @@ export class Store {
                     summaries.push(cached.summary);
                     continue;
                 }
-                const document = await this.loadFlow(id);
+                const document = fixed ? (await this.readFixed(id)).document : await this.loadFlow(id);
                 const fresh = await stat(path);
-                const summary = this.workflowCache.get(id)?.summary ?? flowSummary(document, path, false);
+                const summary = fixed ? { ...flowSummary(document, path, false), fixed } : this.workflowCache.get(id)?.summary ?? flowSummary(document, path, false);
                 this.workflowCache.set(id, { mtimeMs: fresh.mtimeMs, summary });
                 summaries.push(summary);
             }
@@ -722,7 +753,7 @@ export class Store {
                     stepCount: 0,
                     hasBios: false,
                     updatedAt: 0,
-                    path: this.workflowPath(id),
+                    path,
                     error: error instanceof Error ? error.message : String(error),
                 });
             }
@@ -732,7 +763,7 @@ export class Store {
     }
     async deleteWorkflow(id) {
         this.workflowCache.delete(id);
-        await rm(this.workflowPath(id), { force: true });
+        await rm(isFixed(id) ? this.fixedPath(id) : this.workflowPath(id), { force: true });
         await rm(this.layoutPath(id), { force: true });
         await rm(this.workflowAssetDir(id), { recursive: true, force: true });
     }
@@ -741,7 +772,7 @@ export class Store {
         const dir = join(this.runsDir, run.id);
         await mkdir(join(dir, 'shots'), { recursive: true, mode: 0o700 });
         const path = join(this.runsDir, `${run.id}.json`);
-        await writeFile(path, `${JSON.stringify(run, null, 2)}\n`, 'utf8');
+        await writeStateFile(path, `${JSON.stringify(run, null, 2)}\n`);
         await mkdir(this.tmpDir, { recursive: true, mode: 0o700 });
     }
     runDir(id) {

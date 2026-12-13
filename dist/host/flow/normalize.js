@@ -512,6 +512,7 @@ function normalizeLimits(input) {
         maxNodeVisits: clampInt(raw.maxNodeVisits, 1000, 1, 100_000),
         timeoutSec: clampInt(raw.timeoutSec, 7200, 10, 86_400),
         maxVisionCalls: clampInt(raw.maxVisionCalls, 400, 1, 5000),
+        ...(raw.smartWait === true ? { smartWait: true } : {}),
         ...(raw.autoRecover === false ? { autoRecover: false } : {}),
         ...(raw.actionSettleMs === undefined ? {} : { actionSettleMs: clampInt(raw.actionSettleMs, 2000, 0, 10_000) }),
     };

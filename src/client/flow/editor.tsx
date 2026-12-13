@@ -104,6 +104,10 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   const [paletteFilter, setPaletteFilter] = useState('');
   const [showRunForm, setShowRunForm] = useState(false);
   const [runInputs, setRunInputs] = useState<Record<string, string>>({});
+  const [fixed, setFixed] = useState<FlowView['fixed']>();
+  const [trial, setTrial] = useState(false);
+  const [expected, setExpected] = useState('');
+  const strict = !!fixed || trial;
   const [startNode, setStartNode] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResults, setTestResults] = useState<Record<string, any>>({});
@@ -138,6 +142,8 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   }, [workflowId, props.runPrefill?.token, rpc]);
   useEffect(() => {
     if (props.runPrefill === undefined) return;
+    setTrial(!!props.runPrefill.expected);
+    setExpected(props.runPrefill.expected ?? '');
     setRunInputs(asStrings(props.runPrefill.inputs));
     setStartNode(props.runPrefill.startNode ?? '');
     setShowRunForm(true);
@@ -145,6 +151,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   latest.current = { doc, positions };
 
   const applyView = useCallback((value: FlowView, keepSelection = true) => {
+    setFixed(value.fixed);
     savedDoc.current = value.document;
     setDoc(value.document);
     setPositions(value.graph.layout.nodes ?? {});
@@ -165,6 +172,10 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     void rpc('flow.get', { id: workflowId }).then((value: FlowView) => {
       if (!live) return;
       applyView(value, false);
+      if (!props.runPrefill && value.trialExpected !== undefined) {
+        setTrial(true);
+        setExpected(value.trialExpected);
+      }
       setFitToken(token => token + 1);
     }).catch((error: any) => { if (live) setLoadError(error?.message ?? String(error)); });
     return () => {
@@ -464,16 +475,18 @@ function EditorInner(props: FlowEditorProps): ReactNode {
       }
       inputs[name] = spec.type === 'number' ? Number(raw) : spec.type === 'boolean' ? raw === 'true' : raw;
     }
-    const start = startNode !== '' && current.nodes[startNode] !== undefined ? startNode : undefined;
+    const start = !strict && startNode !== '' && current.nodes[startNode] !== undefined ? startNode : undefined;
     if (saveState !== 'saved') {
       clearTimeout(saveTimer.current);
       if (!(await persist())) return;
     }
-    if (await props.onRun(inputs, start === undefined ? undefined : { startNode: start }) === false) return;
+    if (trial && !fixed && !expected.trim()) return;
+    const options = strict ? { strictReplay: true, expected: fixed?.expected ?? expected.trim() } : start ? { startNode: start } : undefined;
+    if (await props.onRun(inputs, options) === false) return;
     setShowRunForm(false);
     // Secrets do not linger in the form after use.
     setRunInputs(values => Object.fromEntries(Object.entries(values).filter(([name]) => current.inputs[name]?.type !== 'secret')));
-  }, [persist, props.onRun, props.runDisabledReason, runInputs, saveState, startNode]);
+  }, [persist, props.onRun, props.runDisabledReason, runInputs, saveState, startNode, strict, trial, fixed, expected]);
 
   if (loadError !== '') return <div className="kf-empty">{loadError}</div>;
   if (doc === undefined || catalog === undefined) return <div className="kf-empty">{t('正在加载工作流…', 'Loading workflow…')}</div>;
@@ -517,7 +530,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
         <div className="kf-toolbar-title">
           {props.leading === undefined ? null : props.leading}
           <span className="kf-doc-name" title={doc.id}>{doc.name}</span>
-          <span className={`kf-save kf-save-${saveState}`} title={saveError || undefined}>{stateLabel[saveState]}</span>
+          <span className={`kf-save kf-save-${saveState}`} title={saveError || undefined}>{fixed ? t('固定版本 · 只读', 'Fixed · read only') : stateLabel[saveState]}</span>
           {errorCount > 0 ? <span className="kf-chip err">{t(`${errorCount} 个错误`, `${errorCount} error${errorCount > 1 ? 's' : ''}`)}</span> : null}
           {warningCount > 0 ? <span className="kf-chip warn">{t(`${warningCount} 个提醒`, `${warningCount} warning${warningCount > 1 ? 's' : ''}`)}</span> : null}
           {running ? <span className="kf-chip run">{t('执行中', 'Running')} · {props.run?.phase}</span> : null}
@@ -527,25 +540,31 @@ function EditorInner(props: FlowEditorProps): ReactNode {
             <button type="button" role="tab" aria-selected={view === 'canvas'} className={view === 'canvas' ? 'on' : ''} onClick={() => setView('canvas')}>{t('画布', 'Canvas')}</button>
             <button type="button" role="tab" aria-selected={view === 'yaml'} className={view === 'yaml' ? 'on' : ''} onClick={() => { setView('yaml'); setYamlDraft(undefined); }}>YAML</button>
           </div>
+          {fixed ? <button type="button" className="kf-btn" onClick={props.onFork}>{t('复制为草稿', 'Copy to draft')}</button> : <>
           <button type="button" className="kf-btn kf-btn-icon" onClick={() => undo(false)} disabled={history.current.past.length === 0} title={t('撤销（⌘Z）', 'Undo (⌘Z)')} aria-label={t('撤销', 'Undo')}><Icon name="undo" /></button>
           <button type="button" className="kf-btn kf-btn-icon" onClick={() => undo(true)} disabled={history.current.future.length === 0} title={t('重做（⇧⌘Z）', 'Redo (⇧⌘Z)')} aria-label={t('重做', 'Redo')}><Icon name="redo" /></button>
           {view === 'canvas' ? <button type="button" className="kf-btn" onClick={() => { void autoLayout(); }} title={t('按层级自动整理节点位置', 'Arrange nodes automatically')}><Icon name="tune" />{t('自动排版', 'Auto layout')}</button> : null}
           <button type="button" className="kf-btn" onClick={() => { void exportYaml(); }} title={t('导出为本地 YAML 文件', 'Export workflow as a local YAML file')}><Icon name="upload" />{t('导出', 'Export')}</button>
           <button type="button" className="kf-btn" onClick={() => props.onAskAi(doc)}><Icon name="sparkles" />{t('AI 编辑', 'Edit with AI')}</button>
+          </>}
           <button type="button" className="kf-btn kf-btn-primary" onClick={() => setShowRunForm(true)} disabled={props.runDisabledReason !== undefined || errorCount > 0} title={props.runDisabledReason ?? (errorCount > 0 ? t('先修正错误', 'Fix the errors first') : undefined)}>
             <Icon name="play" />{t('执行', 'Run')}
           </button>
-          <button type="button" className="kf-btn kf-btn-icon" aria-pressed={inspectorOpen} onClick={() => setInspectorOpen(open => !open)} title={t('显示/隐藏属性面板', 'Toggle the inspector')} aria-label={t('属性面板', 'Inspector')}><Icon name="panel" /></button>
+          {fixed ? null : <button type="button" className="kf-btn kf-btn-icon" aria-pressed={inspectorOpen} onClick={() => setInspectorOpen(open => !open)} title={t('显示/隐藏属性面板', 'Toggle the inspector')} aria-label={t('属性面板', 'Inspector')}><Icon name="panel" /></button>}
         </div>
       </div>
 
       {showRunForm ? (
         <div className="kf-run-form">
           <div className="kf-run-form-title">{t('运行设置', 'Run settings')}</div>
+          {fixed ? <div className="kf-hint">{t('固定路线 · 最终核验', 'Fixed route · final check')} · {fixed.expected}</div> :
+            <label className="kf-hint"><input type="checkbox" checked={trial} onChange={event => { setTrial(event.target.checked); setStartNode(''); }} /> {t('严格试跑 · 从起点执行，关闭自动重试、跳步与改图', 'Strict trial · from start, no automatic retries, jumps or repairs')}</label>}
+          {trial && !fixed ? <input className="kf-input" aria-label={t('最终画面条件', 'Final screen condition')} placeholder={t('最终画面必须满足什么？可用 {{inputs.name}} 引用非敏感输入', 'Required final screen state. Use {{inputs.name}} for non-secret inputs.')} value={expected} onChange={event => setExpected(event.target.value)} /> : null}
+          {strict ? <span className="kf-hint">{t('会实际操作设备并在结束时另行截图核验。', 'Controls the device and checks a fresh screenshot at the end.')}</span> : null}
           <div className="kf-run-form-grid">
             <label className="kf-field">
               <span className="kf-field-label">{t('起始节点', 'Start node')}</span>
-              <select className="kf-input kf-select" value={startNode} onChange={event => setStartNode(event.target.value)}>
+              <select className="kf-input kf-select" disabled={strict} value={strict ? '' : startNode} onChange={event => setStartNode(event.target.value)}>
                 <option value="">{t('默认起点', 'Default start')} · {doc.start}</option>
                 {startGroups.map(group => (
                   <optgroup key={group.title} label={group.title}>
@@ -580,7 +599,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
           <div className="kf-run-form-actions">
             <span className="kf-hint">{missingInputs.length > 0 ? t(`请填写必填输入：${missingInputs.join('、')}`, `Fill required inputs: ${missingInputs.join(', ')}`) : t('密码类输入只在本次执行的内存中使用，不写入日志和磁盘。', 'Secret inputs live only in this run\'s memory; they are never logged or stored.')}</span>
             <button type="button" className="kf-btn" onClick={() => setShowRunForm(false)}>{t('取消', 'Cancel')}</button>
-            <button type="button" className="kf-btn kf-btn-primary" disabled={missingInputs.length > 0 || !!props.runDisabledReason || errorCount > 0} onClick={() => { void startRun(); }}>▶ {t('开始执行', 'Start run')}</button>
+            <button type="button" className="kf-btn kf-btn-primary" disabled={missingInputs.length > 0 || !!props.runDisabledReason || errorCount > 0 || (trial && !fixed && !expected.trim()) || yamlDraft !== undefined} onClick={() => { void startRun(); }}>▶ {t('开始执行', 'Start run')}</button>
           </div>
         </div>
       ) : null}
@@ -590,16 +609,21 @@ function EditorInner(props: FlowEditorProps): ReactNode {
           <textarea
             className="kf-input kf-textarea kf-mono kf-yaml-text"
             spellCheck={false}
+            readOnly={!!fixed}
             value={yamlDraft ?? yaml}
             onChange={event => setYamlDraft(event.target.value)}
             aria-label="YAML"
           />
-          <div className="kf-yaml-actions">
+          {fixed ? null : <div className="kf-yaml-actions">
             <span className="kf-hint">{yamlDraft === undefined ? t('画布上的修改会同步到这里。', 'Canvas edits appear here after saving.') : t('应用后会校验并刷新画布。', 'Applying validates the YAML and refreshes the canvas.')}</span>
             <button type="button" className="kf-btn" disabled={yamlDraft === undefined} onClick={() => setYamlDraft(undefined)}>{t('放弃修改', 'Discard')}</button>
             <button type="button" className="kf-btn kf-btn-primary" disabled={yamlDraft === undefined} onClick={() => { void applyYaml(); }}>{t('应用 YAML', 'Apply YAML')}</button>
-          </div>
+          </div>}
           {saveState === 'invalid' && saveError !== '' ? <div className="kf-banner err">{saveError}</div> : null}
+        </div>
+      ) : fixed ? (
+        <div className="kf-stage" style={{ height: 'var(--kf-h)' }}>
+          <FlowCanvas readOnly doc={doc} positions={positions} catalog={catalog} issues={issues} overlay={overlay} t={t} fitToken={fitToken} />
         </div>
       ) : (
         <div className="kf-workspace">
@@ -676,7 +700,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
                   }}
                   onDelete={() => deleteNodes([selected])}
                   onSetStart={() => edit({ ...(latest.current.doc as FlowDoc), start: selected })}
-                  onRunFrom={() => { setStartNode(selected); setShowRunForm(true); }}
+                  onRunFrom={() => { setTrial(false); setStartNode(selected); setShowRunForm(true); }}
                   {...(props.runDisabledReason === undefined ? {} : { runFromDisabledReason: props.runDisabledReason })}
                   onConnect={(port, target) => connect(selected, port, target)}
                   testing={testing}

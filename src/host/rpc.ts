@@ -1,4 +1,6 @@
 /** Authenticated browser RPC surface for the KVMFlow panel. */
+import { keySteps, review } from './review.js';
+import type { TakeoverMode } from './types.js';
 import { LinkrError, validateEvent } from './linkr.js';
 import { imageFacts, toBase64 } from './image.js';
 import { StoreError, type Store } from './store.js';
@@ -58,6 +60,12 @@ function describe(error: unknown): RpcResult {
 export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknown): Promise<RpcResult> {
   const args = isRecord(payload) ? payload : {};
   try {
+    if (endpoint.startsWith('smart.') && args.recordingId !== undefined) {
+      const session = deps.smart.view();
+      if (args.recordingId !== session?.recordingId || (endpoint !== 'smart.stop' && args.controlEpoch !== undefined && args.controlEpoch !== session.controlEpoch)) {
+        return fail('kvmflow/SMART_SESSION', 'The smart session changed. Refresh the panel.');
+      }
+    }
     switch (endpoint) {
       case 'state': {
         // `activeRun` is only a live run; finished runs remain in `recentRuns`
@@ -80,12 +88,14 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
       case 'device.update': {
         const id = str(args.id);
         if (id === undefined) return fail('kvmflow/INVALID_INPUT', 'id is required');
+        if (['baseUrl', 'token', 'username', 'password'].some(key => key in args)) deps.recorder.controls.assertIdle(id);
         const device = await deps.store.updateDevice(id, args);
         return { ok: true, value: { device } };
       }
       case 'device.remove': {
         const id = str(args.id);
         if (id === undefined) return fail('kvmflow/INVALID_INPUT', 'id is required');
+        deps.recorder.controls.assertIdle(id);
         await deps.store.removeDevice(id);
         return { ok: true, value: { removed: id } };
       }
@@ -116,13 +126,7 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         if (!Array.isArray(args.events) || args.events.length === 0) return fail('kvmflow/INVALID_INPUT', 'events must be a non-empty array');
         const events = (args.events as unknown[]).map((event, index) => validateEvent(event, index));
         const device = deps.store.getDevice(str(args.deviceId));
-        const human = deps.smart.canHumanControl(device.id);
-        if (!human.allowed) return fail('kvmflow/SMART_LOCKED', human.reason ?? 'AI is driving the target; take over first');
-        await deps.clientFor(device).control(events);
-        const active = deps.recorder.current();
-        if (active !== undefined && active.deviceId === device.id) {
-          for (const event of events) await deps.recorder.append(device, event, 'human');
-        }
+        await deps.smart.humanInput(device, events, str(args.recordingId), typeof args.controlEpoch === 'number' ? args.controlEpoch : undefined);
         return { ok: true, value: { deviceId: device.id, sent: events.length } };
       }
       case 'record.start': {
@@ -132,14 +136,14 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         return { ok: true, value: { recording } };
       }
       case 'record.stop': {
+        if (deps.recorder.current()?.mode === 'ai') return fail('kvmflow/SMART_ACTIVE', 'Use smart.stop.');
         const recording = await deps.recorder.stop();
         return { ok: true, value: { recording } };
       }
       case 'record.markStep': {
         const device = deps.store.getDevice(str(args.deviceId));
-        const session = deps.smart.view();
-        const source = session !== undefined && session.deviceId === device.id ? 'human' : undefined;
-        const step = await deps.recorder.markStep(device, str(args.name) ?? '步骤', str(args.description) ?? '', source);
+        if (deps.recorder.current()?.mode === 'ai') return fail('kvmflow/SMART_ACTIVE', 'Smart recording manages its own steps.');
+        const step = await deps.recorder.markStep(device, str(args.name) ?? '步骤', str(args.description) ?? '');
         return { ok: true, value: { step } };
       }
       case 'record.updateStep': {
@@ -165,6 +169,7 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         }
       }
       case 'record.removeLastStep': {
+        if (deps.recorder.current()?.mode === 'ai') return fail('kvmflow/SMART_ACTIVE', 'Smart recording manages its own steps.');
         await deps.recorder.removeLastStep();
         return { ok: true, value: { ok: true } };
       }
@@ -172,22 +177,28 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         const id = str(args.id) ?? deps.recorder.current()?.id;
         if (id === undefined) return fail('kvmflow/NO_RECORDING', 'no recording id and no active recording');
         const recording = await deps.store.getRecording(id);
+        return { ok: true, value: { recording, candidates: keySteps(recording) } };
+      }
+      case 'record.review': {
+        const recording = review(await deps.store.getRecording(str(args.id) ?? ''), args.ids);
+        await deps.store.saveRecording(recording);
         return { ok: true, value: { recording } };
       }
       case 'record.delete': {
         const id = str(args.id);
         if (id === undefined) return fail('kvmflow/INVALID_INPUT', 'id is required');
+        if (deps.recorder.current()?.id === id) return fail('kvmflow/RECORDING_ACTIVE', 'Stop the active recording before deleting it.');
         await deps.store.deleteRecording(id);
         return { ok: true, value: { removed: id } };
       }
       case 'smart.start': {
-        if (deps.runner.activeRun() !== undefined) return fail('kvmflow/RUN_ACTIVE', 'A workflow run is active; stop it before starting an AI smart recording.');
         const device = deps.store.getDevice(str(args.deviceId));
         const result = await deps.smart.start({
           device,
           ...(str(args.name) === undefined ? {} : { name: str(args.name) }),
           ...(str(args.description) === undefined ? {} : { description: str(args.description) }),
           goal: str(args.goal) ?? '',
+          routeHint: str(args.routeHint),
           ...(str(args.expected) === undefined ? {} : { expected: str(args.expected) }),
         });
         return { ok: true, value: result };
@@ -204,7 +215,7 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         return { ok: true, value: { session: await deps.smart.guidance(text) } };
       }
       case 'smart.takeover': {
-        return { ok: true, value: { session: await deps.smart.takeover() } };
+        return { ok: true, value: { session: await deps.smart.takeover(args.mode as TakeoverMode) } };
       }
       case 'smart.handback': {
         return { ok: true, value: { session: await deps.smart.handback(str(args.note)) } };
@@ -225,6 +236,10 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         if (id === undefined) return fail('kvmflow/INVALID_INPUT', 'id is required');
         return { ok: true, value: await deps.flows.view(id) };
       }
+      case 'flow.publish':
+        return { ok: true, value: await deps.flows.publish(str(args.runId) ?? '') };
+      case 'flow.fork':
+        return { ok: true, value: await deps.flows.fork(str(args.id) ?? '') };
       case 'flow.catalog':
         return { ok: true, value: { nodes: deps.flows.catalog() } };
       case 'flow.check': {
@@ -317,6 +332,7 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
           str(args.deviceId),
           {
             armBios: args.armBios !== false,
+            strictReplay: args.strictReplay === true, expected: str(args.expected),
             ...(str(args.startNode) === undefined || str(args.startNode) === '' ? {} : { startNode: str(args.startNode) }),
             ...(isRecord(args.inputs) ? { inputs: args.inputs } : {}),
             ...(vm === undefined ? {} : { visionModel: vm }),
@@ -370,6 +386,7 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         return { ok: true, value: { items: await deps.store.readTextHistory(), path: deps.store.textHistoryPath } };
       }
       case 'history.add': {
+        if (deps.smart.suppressHistory) return fail('kvmflow/HISTORY_PAUSED', 'Text history is paused during this takeover.');
         const text = typeof args.text === 'string' ? args.text : '';
         if (text === '') return fail('kvmflow/INVALID_INPUT', 'text is required');
         return { ok: true, value: { items: await deps.store.addTextHistory(text) } };

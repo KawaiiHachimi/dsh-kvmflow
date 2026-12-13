@@ -1,6 +1,7 @@
 /** KVMFlow Host plugin: IP-KVM control, recording, workflows, verified runs, and agent tools. */
 import { LinkrClient } from './linkr.js';
 import { Store, type StoreConfig } from './store.js';
+import { disposeDecoder } from './similarity.js';
 import { Recorder } from './recorder.js';
 import { SmartRecorder } from './smart.js';
 import { Runner } from './runner.js';
@@ -19,15 +20,15 @@ export interface Config extends StoreConfig {}
 
 const PROMPT_TEXT = [
   'KVMFlow controls a real computer through an IP-KVM. Its tools are kvmflow_* (device list/add, snapshot, keyboard, mouse, text, control, verify, record, workflow, flow, node test, run).',
-  'Operating loop: take kvmflow_snapshot before deciding an action; act in small steps; take another snapshot or call kvmflow_verify after each action. Never assume a click or keypress changed the screen.',
+  'Operating loop: take kvmflow_snapshot before deciding an action; act in small steps; use one kvmflow_snapshot with waitFor="stable" or "change_then_stable" instead of polling the agent. Reuse its final image for the next decision. Similar smart snapshots may omit the attachment. Use forceImage=true for detail and exact=true to disable noise tolerance. Use kvmflow_verify to check outcomes. Never assume a click or keypress changed the screen.',
   'UI coordinates are normalized: (0,0) top-left, (1,1) bottom-right. Keyboard keys use KeyboardEvent.code (F2, Escape, Enter, KeyA); shortcuts pass an ordered keys array.',
   'Recording: start a recording, let the human drive the target or drive it yourself, mark each human-meaningful step with a name and description, stop, then read the recording with kvmflow_record_get. kvmflow_workflow_generate turns it into a linear graph.',
-  'AI smart recording: when the user starts an AI smart recording, kvmflow_smart_checkin reports progress with step boundaries, blocks for user guidance/manual takeover ({status:"blocked", reason}), marks completion ({status:"done"}) after verifying the goal, and reports the generated workflow ({status:"workflow", workflowId}).',
+  'AI smart recording: include the recordingId from the launch prompt on every input, snapshot, verify and check-in. After a handoff discard old actions and take a fresh image. Use kvmflow_verify with final=true before done. kvmflow_smart_checkin reports progress with step boundaries, blocks for user guidance/manual takeover ({status:"blocked", reason}), marks completion ({status:"done"}) after verifying the goal, and returns review. Stop and let the operator choose key steps before generating a draft.',
   'Workflows are graphs (schema v2): nodes with typed output ports wired by `next`. Read kvmflow_flow_catalog before authoring. Branch on screens with vision_classify (one call, N ports) or if/switch; wait with wait_until; repeat with loop or a back edge plus maxVisits; read values with vision_extract; find click targets with locate and template the coordinates. Every path should reach an end node.',
-  'Edit an existing workflow with kvmflow_flow_patch (small, validated operations) instead of rewriting the YAML. Check a single node against the live screen with kvmflow_node_test before relying on it.',
+  'Edit an existing workflow with kvmflow_flow_patch (small, validated operations) instead of rewriting the YAML. Only operate a live device or test a node with explicit permission.',
   'BIOS: a workflow with a bios prelude taps the hotkey before power-on, waits for the first video signal, and then starts the graph. Ask the human to press the target power button only after the run reports armed/waiting for power.',
   'Runs pause for a human when a node fails without an error port, reaches an unconnected port, or is a human node. Read kvmflow_run_status (awaiting.actions, routes, options) and answer with kvmflow_run_control. Do not start a second run while one is active.',
-  'Self-healing: runs repeat an action that did not take, accept a late screen, and jump forward when the target is already ahead (limits.autoRecover). It only works when every action has a vision verify naming the page that must appear. Recorded mouse_abs values are target space: use the `frame` point kvmflow_record_get lists for click nodes, or space: target.',
+  'Strict trials and fixed versions follow reviewed branches and verify a fresh final screen. They disable automatic repairs, retries and jumps. Do not retry uncertain submissions. Recorded mouse_abs values are target space: use the `frame` point kvmflow_record_get lists for click nodes, or space: target.',
   'The KVM token is a credential: do not print it in messages, logs, or workflow files. Pass passwords as secret inputs, never as literal text in a workflow.',
 ].join('\n');
 
@@ -81,7 +82,7 @@ export function apply(ctx: any, config: Config = {}): void {
     console.error('[kvmflow] recorder recovery failed:', error);
   });
   const smart = new SmartRecorder({ store, recorder });
-  const runner = new Runner({ ctx, store, clientFor });
+  const runner = new Runner({ ctx, store, clientFor, controls: recorder.controls });
   const flows = new FlowService(store);
   registerTools({ ctx, store, recorder, smart, runner, flows, clientFor });
 
@@ -156,5 +157,6 @@ export function apply(ctx: any, config: Config = {}): void {
     smart.dispose();
     recorder.dispose();
     runner.dispose();
+    disposeDecoder();
   }, 'kvmflow: teardown');
 }

@@ -6,11 +6,13 @@
  * touches the store, the device client, DSH's model, and the human.
  */
 import { LinkrError, keyTap, } from './linkr.js';
+import { captureFrame, observationStats, waitLocally } from './observation.js';
 import { imageFacts } from './image.js';
 import { askVision, classifyWithVision, extractWithVision, locateWithVision, parseJsonObject, verifyWithVision } from './model.js';
 import { StoreError } from './store.js';
 import { analyzeFlow, hasErrors } from './flow/graph.js';
 import { isDeepStrictEqual } from 'node:util';
+import { fingerprint, isFixed, routeImage, snapshotRoute, strictDocument } from './flow/route.js';
 import { flowToYaml } from './flow/normalize.js';
 import { applyPatch, PATCH_OPS_HELP } from './flow/patch.js';
 import { Interpreter, releaseEvents } from './flow/interp.js';
@@ -60,11 +62,13 @@ export class Runner {
     onChange;
     runtimes = new Map();
     starting = false;
+    controls;
     /** Last inputs per workflow, kept in memory so a rerun can prefill without storing secrets on disk. */
     lastInputs = new Map();
     lastRunId;
     constructor(deps) {
         this.ctx = deps.ctx;
+        this.controls = deps.controls;
         this.store = deps.store;
         this.clientFor = deps.clientFor;
         this.onChange = deps.onChange;
@@ -113,7 +117,12 @@ export class Runner {
         if (active !== undefined) {
             throw new StoreError('RUN_ACTIVE', `run ${active.id} is still active; control it before starting another`);
         }
-        const document = await this.store.loadFlow(workflowId);
+        const fixed = isFixed(workflowId) ? await this.store.readFixed(workflowId) : undefined;
+        const route = fixed?.route ?? (options.strictReplay ? await snapshotRoute(this.store, workflowId, options.expected ?? '') : undefined);
+        const document = fixed?.document ?? (route ? strictDocument(route, route.root) : await this.store.loadFlow(workflowId));
+        if (route && (options.startNode || (document.bios && options.armBios === false))) {
+            throw new StoreError('STRICT_ROUTE', 'Strict replay must start at the approved entry.');
+        }
         const issues = analyzeFlow(document);
         if (hasErrors(issues)) {
             const first = issues.find(issue => issue.severity === 'error');
@@ -121,7 +130,13 @@ export class Runner {
         }
         const device = this.store.getDevice(deviceId ?? document.deviceId);
         const inputs = this.collectInputs(document, options.inputs ?? {});
-        this.lastInputs.set(document.id, { ...inputs.values });
+        const finalCondition = route?.expected.replace(/\{\{(.*?)\}\}/g, (_, expr) => {
+            const field = /^inputs\.([a-zA-Z][a-zA-Z0-9_-]*)$/.exec(expr.trim())?.[1];
+            if (!field || document.inputs[field]?.type === 'secret' || inputs.values[field] == null) {
+                throw new StoreError('STRICT_ROUTE', 'Final conditions may only reference provided non-secret inputs.');
+            }
+            return String(inputs.values[field]);
+        });
         if (options.startNode !== undefined && document.nodes[options.startNode] === undefined) {
             throw new StoreError('NODE_NOT_FOUND', `start node ${JSON.stringify(options.startNode)} does not exist in ${document.id}`);
         }
@@ -130,6 +145,7 @@ export class Runner {
         const run = {
             id: `run-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
             workflowId: document.id,
+            ...(route ? { route: { digest: fingerprint(route), expected: route.expected, fixed: !!fixed } } : {}),
             workflowName: document.name,
             deviceId: device.id,
             status: 'starting',
@@ -150,6 +166,7 @@ export class Runner {
                 }])),
             visits: 0,
             visionCalls: 0,
+            observation: observationStats(),
         };
         if (document.bios !== undefined && options.armBios !== false) {
             run.status = 'armed';
@@ -159,6 +176,7 @@ export class Runner {
         const visionModel = options.visionModel ?? (document.visionModel === undefined ? undefined : { ...document.visionModel }) ?? (settings.defaultModel === undefined ? undefined : { ...settings.defaultModel });
         const reasoningEffort = settings.reasoningEffort !== undefined && settings.reasoningEffort !== '' ? settings.reasoningEffort : undefined;
         const runtime = {
+            route, finalCondition,
             run,
             document,
             device,
@@ -168,15 +186,24 @@ export class Runner {
             pauseRequested: false,
             finished: false,
         };
+        const release = this.controls.acquire(device.id, 'run', () => runtime.run.status === 'paused' && !!runtime.waiter && (!route || runtime.run.awaiting?.kind === 'human'));
+        this.lastInputs.set(document.id, { ...inputs.values });
         this.runtimes.set(run.id, runtime);
         this.lastRunId = run.id;
         this.log(runtime, 'info', `Starting workflow "${document.name}" on ${device.name} (${Object.keys(document.nodes).length} nodes)${options.startNode === undefined ? '' : ` from node ${options.startNode}`}${visionModel === undefined ? '' : ` · vision model ${visionModel.provider}/${visionModel.model}`}${reasoningEffort === undefined ? '' : ` (${reasoningEffort})`}`);
-        await this.persist(runtime);
+        try {
+            await this.persist(runtime);
+        }
+        catch (error) {
+            this.runtimes.delete(run.id);
+            release();
+            throw error;
+        }
         // The interpreter reads `inputs.<name>` directly, so hand it the values map
         // itself, not the `{ values }` wrapper `collectInputs` returns.
         void this.worker(runtime, { armBios: options.armBios, inputs: inputs.values, ...(options.startNode === undefined ? {} : { startNode: options.startNode }) }).catch(error => {
             console.error('[kvmflow] run worker crashed:', error);
-        });
+        }).finally(release);
         return run;
     }
     /**
@@ -239,7 +266,12 @@ export class Runner {
         if (waiter === undefined) {
             throw new StoreError('RUN_NOT_WAITING', `run ${JSON.stringify(runId)} is not waiting for a decision`);
         }
-        const decision = this.toDecision(action, options, runtime.run.awaiting);
+        const awaiting = runtime.run.awaiting;
+        if (runtime.route && !(action === 'choose' && awaiting?.kind === 'human' && awaiting.options?.some(item => item.name === options.option)) &&
+            !((action === 'resume' || action === 'confirm_bios') && awaiting?.actions.includes(action))) {
+            throw new StoreError('STRICT_ROUTE', 'Strict replay allows only the approved human choices, resume after pause, or abort.');
+        }
+        const decision = this.toDecision(action, options, awaiting);
         if (action === 'jump' && !runtime.run.awaiting?.jumpTargets?.some(target => target.id === options.nodeId)) {
             throw new StoreError('NODE_NOT_FOUND', `jump target ${JSON.stringify(options.nodeId ?? '')} is unavailable at this pause`);
         }
@@ -361,9 +393,9 @@ export class Runner {
             kind,
             message: request.message,
             nodeId: request.nodeId,
-            actions: request.actions,
-            ...(flow ? { jumpTargets: Object.values(flow.nodes).map(({ id, name }) => ({ id, name })) } : {}),
-            ...(request.routes === undefined || request.routes.length === 0 ? {} : { routes: request.routes }),
+            actions: runtime.route ? request.actions.filter(action => ['resume', 'abort'].includes(action)) : request.actions,
+            ...(flow && !runtime.route ? { jumpTargets: Object.values(flow.nodes).map(({ id, name }) => ({ id, name })) } : {}),
+            ...(runtime.route || request.routes === undefined || request.routes.length === 0 ? {} : { routes: request.routes }),
             ...(request.options === undefined || request.options.length === 0 ? {} : { options: request.options }),
         };
         this.log(runtime, 'warn', request.message);
@@ -375,7 +407,7 @@ export class Runner {
                 return;
             }
             runtime.waiter = resolve;
-            if (flow && (settings.aiAutoDecide || settings.aiAutoRepair)) {
+            if (!runtime.route && flow && (settings.aiAutoDecide || settings.aiAutoRepair)) {
                 runtime.autoTimer = setTimeout(() => {
                     runtime.autoTimer = undefined;
                     void this.autoDecide(runtime, request, flow, resolve).catch(error => {
@@ -500,7 +532,7 @@ export class Runner {
         const current = document.nodes[request.nodeId];
         let snapshot;
         try {
-            snapshot = await this.clientFor(runtime.device).snapshot();
+            snapshot = await captureFrame(runtime.run.observation, () => this.clientFor(runtime.device).snapshot(runtime.controller.signal));
             await this.store.saveRunShot(runtime.run.id, snapshot.data, 'ai-decide').catch(() => undefined);
         }
         catch (error) {
@@ -609,6 +641,7 @@ export class Runner {
                     ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
                     ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
                     signal: runtime.controller.signal,
+                    observation: runtime.run.observation,
                 });
                 const parsed = parseJsonObject(raw);
                 label = typeof parsed?.label === 'string' ? parsed.label.trim() : '';
@@ -631,6 +664,7 @@ export class Runner {
                     ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
                     ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
                     signal: runtime.controller.signal,
+                    observation: runtime.run.observation,
                 });
                 label = verdict.label;
                 reason = verdict.reason;
@@ -699,6 +733,24 @@ export class Runner {
                 secretInputs: Object.entries(document.inputs).filter(([, spec]) => spec.type === 'secret').map(([name]) => name),
             });
             const outcome = await interpreter.run(options.startNode);
+            if (run.route && outcome.result === 'success') {
+                // A fresh, independent observation is required even for a graph that ends unconditionally.
+                if (state.visionCalls >= document.limits.maxVisionCalls)
+                    throw new Error('Vision budget exhausted before final verification');
+                runtime.controller.signal.throwIfAborted();
+                run.phase = 'verifying';
+                await this.persist(runtime);
+                const { data } = await host.device.snapshot();
+                const at = Date.now();
+                const shot = await host.saveShot('final', data);
+                state.visionCalls++;
+                const result = await host.vision.check({ data, condition: runtime.finalCondition });
+                runtime.controller.signal.throwIfAborted();
+                const passed = result.passed && /^\s*(?:PASS\b|通过(?:\s|$))/i.test(result.raw);
+                run.route.verification = { passed, at, shot, reason: result.reason };
+                if (!passed)
+                    throw new Error('Final result not verified: ' + result.reason);
+            }
             this.syncState(runtime, state);
             run.status = outcome.result === 'success' ? 'succeeded' : 'failed';
             run.phase = outcome.result === 'success' ? 'done' : 'failed';
@@ -734,6 +786,7 @@ export class Runner {
             catch {
                 // best effort
             }
+            runtime.route = undefined;
             runtime.finished = true;
             runtime.waiter = undefined;
             this.lastRunId = run.id;
@@ -745,14 +798,12 @@ export class Runner {
         const runId = runtime.run.id;
         return {
             signal: runtime.controller.signal,
+            observation: runtime.run.observation,
             device: {
-                snapshot: async () => {
-                    const snapshot = await client.snapshot();
-                    return { data: snapshot.data };
-                },
+                snapshot: signal => captureFrame(runtime.run.observation, () => client.snapshot(signal ?? runtime.controller.signal)),
                 control: async (events) => {
                     if (events.length > 0)
-                        await client.control(events);
+                        await client.control(events, () => runtime.controller.signal.throwIfAborted());
                 },
                 ...(device.viewMapping === undefined ? {} : { viewMapping: device.viewMapping }),
             },
@@ -764,6 +815,7 @@ export class Runner {
                     ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
                     ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
                     signal: runtime.controller.signal,
+                    observation: runtime.run.observation,
                 }),
                 classify: async (request) => classifyWithVision(this.ctx, {
                     data: request.data,
@@ -772,6 +824,7 @@ export class Runner {
                     ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
                     ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
                     signal: runtime.controller.signal,
+                    observation: runtime.run.observation,
                 }),
                 extract: async (request) => extractWithVision(this.ctx, {
                     data: request.data,
@@ -780,6 +833,7 @@ export class Runner {
                     ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
                     ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
                     signal: runtime.controller.signal,
+                    observation: runtime.run.observation,
                 }),
                 locate: async (request) => locateWithVision(this.ctx, {
                     data: request.data,
@@ -788,21 +842,24 @@ export class Runner {
                     ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
                     ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
                     signal: runtime.controller.signal,
+                    observation: runtime.run.observation,
                 }),
             },
             saveShot: async (tag, data) => {
                 const rel = await this.store.saveRunShot(runId, data, tag);
                 return `runs/${runId}/${rel}`;
             },
-            readAsset: async (workflowId, relative) => this.store.readWorkflowAsset(workflowId, relative),
-            loadSubflow: async (id) => this.store.loadFlow(id),
+            readAsset: async (workflowId, relative) => runtime.route
+                ? routeImage(runtime.route, workflowId === runtime.document.id ? runtime.route.root : workflowId, relative)
+                : this.store.readWorkflowAsset(workflowId, relative),
+            loadSubflow: async (id) => runtime.route ? strictDocument(runtime.route, id) : this.store.loadFlow(id),
             log: (level, message) => this.log(runtime, level, message),
             flush: async () => {
                 this.syncState(runtime, state);
                 await this.persist(runtime);
             },
             decide: (request, flow) => this.requestDecision(runtime, request, flow),
-            sleep: async (ms) => sleep(ms, runtime.controller.signal),
+            sleep: ms => waitLocally(runtime.run.observation, () => sleep(ms, runtime.controller.signal)),
             releaseAll: async () => {
                 try {
                     await client.control(releaseEvents());
@@ -862,6 +919,7 @@ export class Runner {
         const runtime = {
             run: {
                 id: testId,
+                observation: observationStats(),
                 workflowId: document.id,
                 workflowName: document.name,
                 deviceId: device.id,
@@ -893,6 +951,7 @@ export class Runner {
         });
         const started = Date.now();
         let outcome;
+        const release = this.controls.acquire(device.id, 'test');
         try {
             outcome = await interpreter.run();
         }
@@ -905,6 +964,9 @@ export class Runner {
             catch {
                 // best effort
             }
+            finally {
+                release();
+            }
         }
         const entry = state.trace.find(item => item.nodeId === nodeId);
         return {
@@ -916,6 +978,7 @@ export class Runner {
             ...(entry?.after === undefined ? {} : { after: entry.after }),
             durationMs: Date.now() - started,
             visionCalls: state.visionCalls,
+            observation: runtime.run.observation,
             ...(entry === undefined ? { reason: outcome.reason ?? 'the node produced no trace entry' } : {}),
         };
     }
@@ -962,7 +1025,7 @@ export class Runner {
                 }
                 if (Date.now() >= nextTap) {
                     try {
-                        await this.clientFor(device).control(keyTap(hotkey));
+                        await this.clientFor(device).control(keyTap(hotkey), () => runtime.controller.signal.throwIfAborted());
                         this.log(runtime, 'info', `Injected ${hotkey} while waiting for power`);
                     }
                     catch (error) {
@@ -973,7 +1036,7 @@ export class Runner {
                 if (Date.now() - lastPoll >= 1000) {
                     lastPoll = Date.now();
                     try {
-                        const snapshot = await this.clientFor(device).snapshot();
+                        const snapshot = await captureFrame(run.observation, () => this.clientFor(device).snapshot(runtime.controller.signal));
                         const facts = imageFacts(snapshot.data);
                         const rel = await this.store.saveRunShot(run.id, snapshot.data, 'bios');
                         run.bios.baseline = `runs/${run.id}/${rel}`;
@@ -988,7 +1051,7 @@ export class Runner {
                         }
                     }
                 }
-                await sleep(200, runtime.controller.signal);
+                await waitLocally(run.observation, () => sleep(200, runtime.controller.signal));
             }
             if (!detected) {
                 const decision = await this.requestDecision(runtime, {
@@ -1006,7 +1069,7 @@ export class Runner {
                 continue;
             }
             if (settleSec > 0)
-                await sleep(settleSec * 1000, runtime.controller.signal);
+                await waitLocally(run.observation, () => sleep(settleSec * 1000, runtime.controller.signal));
             if (requireConfirm) {
                 runtime.run.status = 'paused';
                 runtime.run.phase = 'bios: confirm';

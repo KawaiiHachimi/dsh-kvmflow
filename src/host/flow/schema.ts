@@ -31,6 +31,8 @@ export interface FlowLimits {
    * Defaults to 2000.
    */
   actionSettleMs?: number;
+  /** Sample locally before polling a visual condition. */
+  smartWait?: boolean;
 }
 
 export interface FlowInputSpec {

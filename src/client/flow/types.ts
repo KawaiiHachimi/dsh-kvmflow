@@ -87,7 +87,7 @@ export interface FlowDoc {
   start: string;
   inputs: Record<string, FlowInputSpec>;
   vars: Record<string, unknown>;
-  limits: { maxNodeVisits: number; timeoutSec: number; maxVisionCalls: number; autoRecover?: boolean; actionSettleMs?: number };
+  limits: { maxNodeVisits: number; timeoutSec: number; maxVisionCalls: number; autoRecover?: boolean; smartWait?: boolean; actionSettleMs?: number };
   bios?: { hotkey: string; intervalMs: number; timeoutSec: number; requireConfirm: boolean; settleSec: number };
   visionModel?: { provider: string; model: string };
   nodes: Record<string, FlowNodeDoc>;
@@ -107,6 +107,8 @@ export interface Point {
 }
 
 export interface FlowView {
+  trialExpected?: string;
+  fixed?: { expected: string; trialId: string };
   document: FlowDoc;
   graph: { layout: { version: number; nodes: Record<string, Point> } };
   yaml: string;
@@ -153,9 +155,10 @@ export interface FlowEditorProps {
   compact?: boolean;
   runDisabledReason?: string;
   notify: (message: string, tone?: string) => void;
-  onRun: (inputs: Record<string, unknown>, options?: { startNode?: string }) => Promise<boolean | void> | void;
+  onFork?: () => void;
+  onRun: (inputs: Record<string, unknown>, options?: { startNode?: string; strictReplay?: boolean; expected?: string }) => Promise<boolean | void> | void;
   /** Prefill the run form (used by "rerun" from a previous run). */
-  runPrefill?: { token: number; inputs: Record<string, unknown>; startNode?: string };
+  runPrefill?: { expected?: string; token: number; inputs: Record<string, unknown>; startNode?: string };
   /** Last inputs submitted for this workflow, kept in page memory to prefill the form. */
   lastInputs?: Record<string, unknown>;
   onAskAi: (doc: FlowDoc) => void;

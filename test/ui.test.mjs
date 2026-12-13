@@ -39,7 +39,10 @@ const jsx = require('react/jsx-runtime');
 const { act } = React;
 
 // A real Store + FlowService behind the fake RPC, so the client talks to the same validation.
+const { observationStats } = await import('../dist/host/observation.js');
 const { Store } = await import('../dist/host/store.js');
+const { snapshotRoute } = await import('../dist/host/flow/route.js');
+const { keySteps, review } = await import('../dist/host/review.js');
 const { FlowService } = await import('../dist/host/flow/service.js');
 const dataDir = mkdtempSync(join(tmpdir(), 'kvmflow-ui-'));
 const store = new Store({ dataDir });
@@ -58,7 +61,13 @@ const device = { id: 'dev-1', name: 'Linkr', driver: 'linkr', baseUrl: 'http://x
 async function handle(method, params) {
   calls.push([method, params]);
   switch (method) {
-    case 'state': return { dataDir, settings: await store.getSettings(), devices: [device], defaultDeviceId: 'dev-1', recordings: [], workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}) };
+    case 'state': return { dataDir, settings: await store.getSettings(), devices: [device], defaultDeviceId: 'dev-1', recordings: await store.listRecordings(), workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}) };
+    case 'flow.fork': return flows.fork(params.id);
+    case 'record.get': {
+      const recording = await store.getRecording(params.id);
+      return { recording, candidates: keySteps(recording) };
+    }
+    case 'record.review': return { recording: review(await store.getRecording(params.id), params.ids) };
     case 'flow.catalog': return { nodes: flows.catalog() };
     case 'flow.get': return flows.view(params.id);
     case 'flow.save': return flows.save({ id: params.id, ...(params.yaml ? { yaml: params.yaml } : {}), ...(params.document ? { document: params.document } : {}), ...(params.layout ? { layout: params.layout } : {}) });
@@ -95,7 +104,7 @@ async function handle(method, params) {
       return { session: smartSession };
     }
     case 'smart.takeover': {
-      if (smartSession) smartSession = { ...smartSession, status: 'human', log: [...smartSession.log, { id: 'log-t', at: 4, kind: 'takeover', text: '用户手动接管目标机' }] };
+      if (smartSession) smartSession = { ...smartSession, status: 'human', takeoverMode: params.mode, controlEpoch: 3, log: [...smartSession.log, { id: 'log-t-' + smartSession.log.length, at: 4, kind: 'takeover', text: '用户手动接管目标机' }] };
       return { session: smartSession };
     }
     case 'smart.handback': {
@@ -161,6 +170,9 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.ok(byText('.kf-save', '已保存'));
 
   // Workflow settings inspector exposes the DSH vision model selector and persists selection.
+  const smartWait = byText('.kf-inspector .kf-check', '智能等待').querySelector('input');
+  assert.equal(smartWait.checked, false);
+  await click(smartWait);
   const modelSelect = document.querySelector('select[aria-label="执行视觉模型"]');
   assert.ok(modelSelect, 'vision model selector rendered in workflow settings');
   await act(async () => {
@@ -170,6 +182,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   });
   await settle(900);
   const withModel = await store.loadFlow(workflowId);
+  assert.equal(withModel.limits.smartWait, true);
   assert.deepEqual(withModel.visionModel, { provider: 'openai', model: 'gpt-4o' }, 'visionModel persisted to YAML');
 
   // Selecting a node opens the node inspector; renaming it autosaves.
@@ -364,6 +377,7 @@ test('live tab persists ASCII commands to disk history file and shows red dot wh
 test('runs tab shows the run graph, trace and decision buttons', async () => {
   const doc = await store.loadFlow(workflowId);
   activeRun = {
+    observation: { ...observationStats(), snapshots: 12, localSamples: 11, modelRequests: 1 },
     id: 'run-1', workflowId, workflowName: doc.name, deviceId: 'dev-1', status: 'paused', phase: 'awaiting operator', schema: 2,
     createdAt: Date.now(), updatedAt: Date.now(), currentStepIndex: 0, currentNodeId: 'begin', visits: 2, visionCalls: 1,
     steps: Object.values(doc.nodes).map((node, index) => ({ index, id: node.id, name: node.name, type: node.type, status: 'pending', attempts: 0 })),
@@ -378,6 +392,8 @@ test('runs tab shows the run graph, trace and decision buttons', async () => {
   await click(byText('[role="tab"]', '执行'));
   await settle(400);
   assert.ok(document.querySelector('.kf-run-graph .react-flow'), 'run graph rendered');
+  assert.ok(byText('summary', '截图 12 · 发给会话 0 · 视觉请求 1'));
+  assert.ok(byText('.kvmflow-run-stats', '视觉模型 Token 未上报'));
   assert.ok(document.querySelector('.kf-card.kf-run-paused, .kf-card.kf-awaiting'), 'current node highlighted');
   const follow = document.querySelector('.kf-run-graph .react-flow__controls .kf-follow');
   assert.ok(follow, 'follow-current-step eye control rendered under the zoom controls');
@@ -550,6 +566,22 @@ test('live tab AI smart recording starts, guides, takes over/hands back, and sto
   assert.ok(calls.some(([method, params]) => method === 'smart.handback' && params.note === '已关闭自动更新'));
   assert.ok(document.querySelector('.kvmflow-screen-overlay'), 'screen locked again after handback');
 
+  const mode = document.querySelector('select[aria-label="接管方式"]');
+  await act(async () => {
+    mode.value = 'private';
+    mode.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  });
+  await click(byText('.kvmflow-card button', '人工接管'));
+  await settle(120);
+  const privateInput = document.querySelector('input[placeholder*="隐私输入"]');
+  assert.equal(privateInput.type, 'password');
+  assert.ok(!document.querySelector('input[placeholder*="已关闭自动更新"]'));
+  const offset = calls.length;
+  await setField(privateInput, 'fixture-private');
+  await click(byText('button', '输入'));
+  await settle(80);
+  assert.ok(calls.slice(offset).some(([method, args]) => method === 'screen.control' && args.recordingId === 'rec-ui' && args.controlEpoch === 3));
+  assert.ok(!calls.slice(offset).some(([method]) => method === 'history.add'));
   await click(byText('.kvmflow-card button', '停止录制'));
   await settle(120);
   assert.ok(calls.some(([method]) => method === 'smart.stop'));
@@ -559,10 +591,46 @@ test('live tab AI smart recording starts, guides, takes over/hands back, and sto
   assert.ok(document.querySelector('.kvmflow-mode-tabs'), 'back to recording mode chooser');
 });
 
+test('reviewing two key steps can exclude a detour without discarding recording data', async () => {
+  await store.saveRecording({ id: 'rec-test', status: 'stopped', name: 'Review fixture', createdAt: 1, steps: [],
+    events: [{ seq: 1, at: 1, event: ['text', 'detour'] }, { seq: 2, at: 3000, event: ['text', 'keep'] }] });
+  await click(byText('button', '刷新'));
+  await click(byText('[role="tab"]', '录制'));
+  await settle(120);
+  const boxes = document.querySelectorAll('.kvmflow-rec input[type=checkbox]');
+  assert.equal(boxes.length, 2);
+  await click(boxes[0]);
+  await click(byText('button', '按选择生成草稿'));
+  assert.deepEqual(calls.find(([method]) => method === 'record.review')[1].ids, ['range-2-2']);
+  assert.equal((await store.getRecording('rec-test')).events.length, 2);
+});
+
+test('strict trials require a final condition, fixed versions open read-only and can be forked', async () => {
+  const id = await store.saveFixed(await snapshotRoute(store, 'wf-rerun', 'Desktop visible'), 'run-ui');
+  await click(byText('button', '刷新'));
+  await click(byText('[role="tab"]', '工作流'));
+  await click(byText('.kvmflow-wf-item', '固定版本'));
+  await settle(120);
+  assert.ok(byText('.kf-save', '只读'));
+  assert.equal(document.querySelector('.kf-palette'), null);
+  await click(byText('.kf-toolbar-actions button', '执行'));
+  assert.equal(document.querySelector('.kf-run-form select').disabled, true);
+  assert.ok(byText('.kf-run-form', 'Desktop visible'));
+  await click(byText('.kf-toolbar-actions button', '复制为草稿'));
+  await settle(120);
+  assert.ok(calls.some(([method, params]) => method === 'flow.fork' && params.id === id));
+  assert.ok(document.querySelector('.kf-palette'));
+  await click(byText('.kf-toolbar-actions button', '执行'));
+  await click(document.querySelector('.kf-run-form input[type=checkbox]'));
+  assert.ok(document.querySelector('.kf-run-form input[aria-label="最终画面条件"]'));
+  assert.equal(document.querySelector('.kf-run-form select').disabled, true);
+  assert.equal(byText('.kf-run-form button', '开始执行').disabled, true);
+});
+
 test('no React errors were logged', async () => {
   console.error = originalError;
   const relevant = errors.filter(message => !/act\(|not wrapped in act/.test(message));
-  assert.deepEqual(relevant, []);
   await act(async () => root.unmount());
+  assert.deepEqual(relevant, []);
   rmSync(dataDir, { recursive: true, force: true });
 });

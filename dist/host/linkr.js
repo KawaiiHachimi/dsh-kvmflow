@@ -1,4 +1,4 @@
-/** Radxa Linkr public HTTP API driver: JPEG snapshots and USB HID event batches. */
+import { setTimeout as delay } from 'node:timers/promises';
 export class LinkrError extends Error {
     code;
     status;
@@ -189,20 +189,32 @@ export class LinkrClient {
         this.minIntervalMs = Math.max(0, options.minIntervalMs ?? 230);
         this.timeoutMs = Math.max(1000, options.timeoutMs ?? 15000);
     }
-    async schedule(operation) {
-        let release = () => { };
-        const previous = this.tail;
-        this.tail = new Promise(resolve => { release = resolve; });
-        await previous;
-        try {
+    async schedule(operation, signal) {
+        signal?.throwIfAborted();
+        const pending = this.tail.then(async () => {
+            signal?.throwIfAborted();
             const wait = Math.max(0, this.lastRequestAt + this.minIntervalMs - Date.now());
             if (wait > 0)
-                await new Promise(resolve => setTimeout(resolve, wait));
+                await delay(wait, undefined, { signal });
+            signal?.throwIfAborted();
             this.lastRequestAt = Date.now();
-            return await operation();
+            return operation();
+        });
+        // A cancelled caller need not wait for a busy device. Its queue slot still
+        // follows the previous request, so later HID can never overtake that request.
+        this.tail = pending.then(() => { }, () => { });
+        if (!signal)
+            return pending;
+        let onAbort;
+        const cancelled = new Promise((_, reject) => {
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener('abort', onAbort, { once: true });
+        });
+        try {
+            return await Promise.race([pending, cancelled]);
         }
         finally {
-            release();
+            signal.removeEventListener('abort', onAbort);
         }
     }
     headers(extra = {}) {
@@ -215,17 +227,19 @@ export class LinkrClient {
      * Capture one JPEG frame.
      * @returns the JPEG bytes and capture time.
      */
-    async snapshot() {
+    async snapshot(signal) {
         return this.schedule(async () => {
+            signal?.throwIfAborted();
             let response;
             try {
                 response = await fetch(`${this.baseUrl}/api/public/snapshot`, {
                     method: 'GET',
                     headers: this.headers({ Accept: 'image/jpeg' }),
-                    signal: AbortSignal.timeout(this.timeoutMs),
+                    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs),
                 });
             }
             catch (error) {
+                signal?.throwIfAborted();
                 throw new LinkrError('SNAPSHOT_NETWORK', `cannot reach Linkr at ${this.baseUrl}: ${error instanceof Error ? error.message : String(error)}`);
             }
             const buffer = new Uint8Array(await response.arrayBuffer());
@@ -251,18 +265,19 @@ export class LinkrClient {
                 throw new LinkrError('SNAPSHOT_RATE_LIMITED', 'Linkr rate limit reached; retry shortly', response.status, detail);
             }
             throw new LinkrError('SNAPSHOT_UNAVAILABLE', `Linkr returned no usable JPEG${message ? `: ${message}` : ` (HTTP ${response.status})`}`, response.status, detail);
-        });
+        }, signal);
     }
     /**
      * Send one ordered Linkr event batch.
      * @param events - validated event arrays.
      */
-    async control(events) {
+    async control(events, beforeSend) {
         if (!Array.isArray(events) || events.length === 0) {
             throw new LinkrError('INVALID_EVENT', 'events must be a non-empty array');
         }
         const normalized = events.map((event, index) => validateEvent(event, index));
         await this.schedule(async () => {
+            beforeSend?.();
             let response;
             try {
                 response = await fetch(`${this.baseUrl}/api/public/control`, {
