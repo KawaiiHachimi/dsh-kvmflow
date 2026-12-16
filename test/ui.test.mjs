@@ -534,6 +534,149 @@ test('runs tab shows the run graph, trace and decision buttons', async () => {
   assert.equal(recentRuns.length, 0, 'finished run deleted');
 });
 
+test('repair preview requires confirmation, creates a draft and never controls the paused run',async()=>{
+  assert.ok(!byText('button','AI 辅助修复'),'ordinary human questions are not failures');
+  const previous=activeRun;
+  activeRun={...previous,id:'run-layout',route:{expected:'Ready',fixed:false,digest:'abcd1234'},
+    awaiting:{kind:'failure',nodeId:'begin',message:'Navigation collapsed',actions:['abort']}};
+  const offset=calls.length;
+  await click(byText('.kvmflow-head-right button','刷新'));
+  await settle(180);
+  await click(byText('button','AI 辅助修复'));
+  const box=document.querySelector('textarea[aria-label="补充修复说明"]');
+  await act(async()=>{
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype,'value').set.call(box,'Maximize when needed');
+    box.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  await click(byText('button','分析并预览'));
+  await settle(90);
+  assert.ok(byText('.kvmflow-step','Window visible'));
+  assert.ok(byText('.kvmflow-step','最大化'));
+  assert.ok(byText('.kvmflow-step','原路径 · 展开侧栏 → Apps'));
+  assert.ok(byText('.kvmflow-step','新路径 · 最大化 → Apps'));
+  assert.ok(byText('.kvmflow-step','窗口未最大化'));
+  assert.equal(calls.find(([m])=>m==='run.repair.preview')[1].hint,'Maximize when needed');
+  assert.ok(!calls.some(([m])=>m==='run.repair.save'));
+  await click(byText('button','确认并另存修复草稿'));
+  await settle(90);
+  assert.ok(byText('button','打开修复草稿'));
+  assert.deepEqual(calls.find(([m])=>m==='run.repair.save')[1],{id:'run-layout',ticket:'reviewed'});
+  assert.ok(!calls.slice(offset).some(([m])=>['run.start','run.control','screen.control'].includes(m)));
+  activeRun=previous;
+});
+
+test('hot recheck shows the exact step, opens the editor and requires a separate panel approval',async()=>{
+  const previous=activeRun;
+  activeRun={...previous,id:'run-hot',route:{expected:'Ready',fixed:false,digest:'abcd1234'},
+    awaiting:{kind:'failure',nodeId:'begin',message:'Not yet',actions:['abort'],
+      hot:{id:'checkpoint',mode:'verify',candidates:[{id:'second-draft',name:'Test draft'}]}}};
+  const offset=calls.length;
+  await click(byText('.kvmflow-head-right button','刷新'));
+  await settle(180);
+  await click(byText('[role="tab"]','工作流'));
+  await settle(180);
+  await click(byText('button','保存并返回暂停点'));
+  await settle(180);
+  assert.equal(document.querySelector('select[aria-label="热重试版本"]').value,workflowId);
+  await click(byText('button','预览重新核验'));
+  await settle(50);
+  assert.ok(byText('[role="dialog"]','New result'));
+  assert.ok(byText('[role="dialog"] .kf-card .kf-badge-change','有改动'));
+  assert.ok(!document.querySelector('[role="dialog"] .kf-awaiting'),'only the active graph carries the paused marker');
+  assert.ok(byText('[role="dialog"]','未通过则保持暂停'));
+  assert.ok(!calls.slice(offset).some(([m])=>['run.start','run.control','run.hot.apply','screen.control'].includes(m)));
+  await click(byText('[role="dialog"] button','核验通过后继续'));
+  await settle(50);
+  assert.deepEqual(calls.find(([m])=>m==='run.hot.apply')[1],{id:'run-hot',pause:'checkpoint',ticket:'once'});
+  activeRun=previous;
+});
+
+test('paused run can delegate a single AI correction and cancel it without pressing resume',async()=>{
+  const previous=activeRun;
+  activeRun={...previous,id:'run-ai-1',awaiting:{kind:'failure',nodeId:'begin',message:'Not yet',actions:['abort'],
+    hot:{id:'one',ai:'available',mode:'verify',candidates:[]}}};
+  await click(byText('.kvmflow-head-right button','刷新'));
+  await settle(150);
+  await click(byText('button','补充说明或仅预览'));
+  const box=document.querySelector('textarea[aria-label="补充修复说明"]');
+  await act(async()=>{
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype,'value').set.call(box,'Check navigation');
+    box.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  const start=calls.length;
+  await click(byText('button','AI 热修复并继续'));
+  await settle(100);
+  assert.deepEqual(calls.find(([m])=>m==='run.hot.ai')[1],{id:'run-ai-1',pause:'one',hint:'Check navigation'});
+  await click(byText('button','取消热修复，保持暂停'));
+  await settle(100);
+  assert.deepEqual(calls.find(([m])=>m==='run.hot.stop')[1],{id:'run-ai-1',pause:'one'});
+  assert.ok(!calls.slice(start).some(([method])=>['run.start','run.hot.apply','run.control','screen.control'].includes(method)));
+  activeRun=previous;
+});
+
+test('assisted repair offers direct continuation for a preview or the selected saved proposal',async()=>{
+  const previous=activeRun;
+  const offset=calls.length;
+  activeRun={...previous,id:'run-assisted',autoHot:false,awaiting:{kind:'human',operatorOnly:true,nodeId:'begin',
+    message:'Clipped',actions:['abort'],options:[{name:'relocate'}],hot:{id:'pause-current',mode:'before',ai:'available',candidates:[]}}};
+  await click(byText('.kvmflow-head-right button','刷新'));
+  await settle(180);
+  await click(byText('button','补充说明或仅预览'));
+  await click(byText('button','分析并预览'));
+  await settle(70);
+  assert.ok(byText('button','仅另存草稿'));
+  assert.ok(byText('.kvmflow-step','新路径 · 最大化 → Apps'));
+  await click(byText('button','应用并继续'));
+  assert.deepEqual(calls.slice(offset).find(([m])=>m==='run.repair.apply')[1],{id:'run-assisted',pause:'pause-current',ticket:'reviewed'});
+  const next=calls.length;
+  activeRun={...activeRun,id:'run-saved',awaiting:{...activeRun.awaiting,hot:{id:'pause-saved',mode:'before',
+    candidates:[{id:'draft-current',name:'Focused repair',repairDigest:'bound'}]}},
+    repairs:[{at:Date.now(),summary:'Window',candidateId:'draft-current',changes:[{node:'Open',kind:'check',before:'Old',after:'New'}]}]};
+  await click(byText('.kvmflow-head-right button','刷新'));
+  await settle(180);
+  assert.ok(byText('[role="status"]','草稿待确认'));
+  await click(byText('[role="status"] button','应用并继续'));
+  assert.deepEqual(calls.slice(next).find(([m])=>m==='run.repair.apply')[1],{id:'run-saved',pause:'pause-saved',workflowId:'draft-current'});
+  assert.ok(!calls.slice(offset).some(([m])=>['run.hot.preview','run.control','run.repair.save','run.start'].includes(m)));
+  activeRun=previous;
+});
+
+test('the live graph shows the latest AI edit and distinguishes rechecking, blocked and automatic progress',async()=>{
+  const previous=activeRun;
+  const offset=calls.length;
+  const at=Date.now();
+  const change={at,from:'original',to:workflowId,entry:'begin',nodeId:'begin',changedNodes:['begin'],automatic:true,mode:'verify'};
+  const repair={at,candidateId:workflowId,summary:'Verify only the window',changes:[
+    {node:'Open',kind:'check',before:'Window and sidebar visible',after:'Window visible'}]};
+  activeRun={...previous,id:'run-preview',status:'running',phase:'Open',trace:[],awaiting:undefined,
+    hotChanges:[change],repairs:[repair]};
+  await click(byText('.kvmflow-head-right button','刷新'));
+  await settle(250);
+  assert.ok(byText('[role="status"]','正在用新画面核验'));
+  assert.ok(byText('[role="status"]','Window and sidebar visible'));
+  assert.ok(byText('[role="status"]','→ Window visible'));
+  assert.ok(byText('.kf-run-graph .kf-card .kf-badge-change','有改动'));
+  assert.ok(calls.slice(offset).some(([m,p])=>m==='flow.get'&&p.runId==='run-preview'&&p.id===workflowId));
+  activeRun={...activeRun,status:'paused',awaiting:{kind:'failure',nodeId:'begin',message:'Another window',actions:['abort'],
+    hot:{id:'recheck',mode:'verify',candidates:[]}}};
+  await settle(1150);
+  assert.ok(byText('[role="status"]','新条件未通过，已暂停'));
+  activeRun={...activeRun,status:'running',awaiting:undefined,currentNodeId:'wait',
+    trace:[{...previous.trace[0],at:at+1,status:'retried',workflowId}]};
+  await settle(1150);
+  assert.ok(byText('[role="status"]','核验通过，已自动继续'));
+  assert.equal(calls.slice(offset).filter(([m,p])=>m==='flow.get'&&p.runId==='run-preview').length,1);
+  const follow=document.querySelector('.kf-run-graph .kf-follow');
+  await click(follow);
+  assert.equal(follow.getAttribute('aria-pressed'),'false');
+  activeRun={...activeRun,hotChanges:[change,{...change,changedNodes:['wait']}]};
+  await settle(1150);
+  assert.equal(document.querySelector('.kf-run-graph .kf-follow'),follow,'a new revision must preserve the viewport');
+  assert.equal(follow.getAttribute('aria-pressed'),'false');
+  assert.ok(!calls.slice(offset).some(([m])=>['run.start','run.control','run.hot.apply','screen.control'].includes(m)));
+  activeRun=previous;
+});
+
 test('input log follows the latest row at either end even after the 80-row window fills', async () => {
   await click(byText('[role="tab"]', '实时画面'));
   const card = byText('.kvmflow-card', '键鼠操作日志');
