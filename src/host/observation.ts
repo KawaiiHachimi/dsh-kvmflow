@@ -6,11 +6,12 @@ export function observationStats() {
   return {
     snapshots: 0, captureMs: 0, waitMs: 0, localSamples: 0,
     pixelChecks: 0, pixelMs: 0, pixelFallbacks: 0, noiseMatches: 0, deferredChecks: 0,
-    agentImages: 0, duplicates: 0, cacheHits: 0,
-    modelRequests: 0, modelMs: 0, usageReports: 0, tokens: 0,
+    agentImages: 0, duplicates: 0, cacheHits: 0, ocrChecks: 0, ocrDeferred: 0,
+    nativeRequests: 0, plannerFallbacks: 0, modelRequests: 0, modelMs: 0, usageReports: 0, tokens: 0,
+    cacheReadTokens: 0, cacheWriteTokens: 0, estimatedImageTokens: 0, pricedImages: 0,
   };
 }
-export type ObservationStats = ReturnType<typeof observationStats>;
+export type ObservationStats = ReturnType<typeof observationStats> & { pendingSince?: number };
 
 export async function captureFrame<T>(stats: ObservationStats | undefined, capture: () => Promise<T>): Promise<T> {
   const start = Date.now();

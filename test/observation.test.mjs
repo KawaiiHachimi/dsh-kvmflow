@@ -163,3 +163,53 @@ test('an exhausted visual budget does not count a phantom call or send an unveri
   assert.equal(state.visionCalls, 1);
   assert.equal(fake.sent.length, 0);
 });
+
+test('DSH disjoint cache buckets are counted once, even with cumulative reports and reasoning', async () => {
+  const { recordUsage } = await import('../dist/host/model.js');
+  const stats = observationStats();
+  const usage = {inputTokens:100,outputTokens:20,cacheReadTokens:50,cacheWriteTokens:10,reasoningTokens:4};
+  recordUsage(stats,usage);
+  assert.equal(stats.tokens,180);
+  recordUsage(stats,{...usage,totalTokens:180});
+  assert.equal(stats.tokens,360);
+  recordUsage(stats,{prompt_tokens:160,completion_tokens:20,cacheReadTokens:50});
+  assert.equal(stats.tokens,540);
+  assert.equal(stats.cacheReadTokens,150);
+  assert.equal(stats.cacheWriteTokens,20);
+  assert.equal(stats.usageReports,3);
+});
+
+test('model capabilities preserve unknowns, preflight text-only routes and use the chosen effort only where supported',async()=>{
+  const { describeModel,listAvailableModels }=await import('../dist/host/model.js');
+  const observation=observationStats(), requests=[];
+  let saved=0;
+  const services={
+    agentDefaultModel:{currentSelection:()=>({provider:'mock',model:'photo',reasoningEffort:'low'})},
+    llm:{
+      listProviders:()=>[{id:'mock'}],
+      listModels:()=>[{id:'unknown'},{id:'text',inputModalities:['text']}],
+      resolveModelInfo:async (_provider,model)=>({
+        inputModalities:model==='text'?['text']:['text','image'],
+        reasoning:{efforts:[{id:'low',name:'Fast'}]},context:{contextWindow:4096}
+      }),
+      imageRequestPricing:()=>({priceImages:()=>[{visualTokens:28}]}),
+      async *stream(args){requests.push(args);yield {type:'text-delta',text:'ok'};yield {type:'usage',usage:{totalTokens:56}};},
+    },
+    attachments:{saveImage:async()=>{saved++;return {attachmentId:'demo'};}},
+  };
+  const ctx={get:k=>services[k]};
+  const list=await listAvailableModels(ctx);
+  assert.deepEqual(list.models.map(m=>m.supportsImage),[undefined,false]);
+  const info=await describeModel(ctx);
+  assert.deepEqual(info.efforts,[{id:'low',name:'Fast'}]);
+  assert.equal(info.contextWindow,4096);
+  const request={data:new Uint8Array([1]),prompt:'test',observation};
+  await assert.rejects(askVision(ctx,{...request,model:{provider:'mock',model:'text'}}),/仅支持文本/);
+  assert.equal(saved,0);
+  await askVision(ctx,request);
+  await askVision(ctx,{...request,reasoningEffort:'unknown'});
+  assert.deepEqual(requests.map(r=>r.reasoningEffort),['low',undefined]);
+  assert.equal(observation.estimatedImageTokens,56);
+  assert.equal(observation.tokens,112);
+  assert.equal(observation.pricedImages,2);
+});

@@ -1,6 +1,7 @@
 /** Near matches may reduce polling, but must never select a branch or prove success. */
 import { Worker } from 'node:worker_threads';
-import { jpegSize } from './image.js';
+import { jpegSize, MAX_FRAME_PIXELS } from './image.js';
+import { inspectionBand } from './point-geometry.js';
 
 export interface VisualFrame {
   hash: string;
@@ -8,7 +9,6 @@ export interface VisualFrame {
 }
 
 const MAX_JPEG_BYTES = 10 * 1024 * 1024;
-const MAX_PIXELS = 4096 * 2160;
 export const RECHECK_MS = 4000;
 // Distances are on 8-bit channel means. These are conservative scheduling
 // thresholds, not an OCR confidence score or an exact-match substitute.
@@ -93,8 +93,36 @@ function withinNoise(a: Uint8Array, b: Uint8Array, width: number): boolean {
   return total <= MAX_AVERAGE * (a.length / 3);
 }
 
+/** Only during grounded navigation: tolerate at most one thin caret and
+ * one tiny corner indicator, never inside the full-width inspection band.
+ * A changed button or wider cluster elsewhere invalidates the candidate.
+ * These exceptions do not apply to caching, success checks or approvals. */
+function distantIndicators(a: Uint8Array, b: Uint8Array, width: number, height: number, row: number): boolean {
+  const cols = Math.ceil(width / 4);
+  const band = inspectionBand(height, Math.round(row * (height - 1)));
+  const caret = { left: width, top: height, right: 0, bottom: 0 };
+  const corner = { ...caret };
+  let total = 0;
+  for (let i = 0; i < a.length; i += 3) {
+    const d = Math.max(Math.abs(a[i]-b[i]), Math.abs(a[i+1]-b[i+1]), Math.abs(a[i+2]-b[i+2]));
+    total += d;
+    if (d < CLUSTER_CHANGE) continue;
+    const x = (i/3 % cols) * 4, y = Math.floor(i/3 / cols) * 4;
+    if (y + 4 > band.top && y < band.top + band.rows) return false;
+    const edge = (y < height * .06 || y >= height * .94) && (x < width * .15 || x >= width * .85);
+    const box = edge ? corner : caret;
+    box.left = Math.min(box.left, x);
+    box.top = Math.min(box.top, y);
+    box.right = Math.max(box.right, x + 4);
+    box.bottom = Math.max(box.bottom, y + 4);
+    if (box.right - box.left > (edge ? 40 : 8) || box.bottom - box.top > (edge ? 24 : 48)) return false;
+  }
+  const cw = caret.right - caret.left;
+  return (cw <= 0 || caret.bottom - caret.top >= 2 * cw) && total <= MAX_AVERAGE * (a.length / 3);
+}
+
 /** Return undefined when comparison is unavailable. The caller keeps the exact hash result. */
-export async function visuallySimilar(a: VisualFrame, b: VisualFrame, signal?: AbortSignal): Promise<boolean | undefined> {
+export async function visuallySimilar(a: VisualFrame, b: VisualFrame, signal?: AbortSignal, navigationRow?: number): Promise<boolean | undefined> {
   if (a.hash === b.hash) return true;
   try {
     for (const { data } of [a, b]) {
@@ -103,12 +131,14 @@ export async function visuallySimilar(a: VisualFrame, b: VisualFrame, signal?: A
     const { width, height } = jpegSize(a.data);
     const other = jpegSize(b.data);
     if (width !== other.width || height !== other.height) return false;
-    if (!width || !height || width * height > MAX_PIXELS) return;
+    if (!width || !height || width * height > MAX_FRAME_PIXELS) return;
     const first = await signature(a, width, height, signal);
     if (!first || signal?.aborted) return;
     const second = await signature(b, width, height, signal);
     if (!second || signal?.aborted) return;
-    return withinNoise(first, second, width);
+    return withinNoise(first, second, width) ||
+      (navigationRow !== undefined && navigationRow > 0 && navigationRow < 1 &&
+        distantIndicators(first, second, width, height, navigationRow));
   } catch {
     return undefined;
   }

@@ -1,6 +1,9 @@
 /** Image facts KVMFlow derives without decoding pixels. */
 import { createHash } from 'node:crypto';
 
+// Largest supported NanoKVM Pro EDID (4K 16:10), also covers DCI 4K.
+export const MAX_FRAME_PIXELS = 3840 * 2400;
+
 export interface ImageFacts {
   width: number;
   height: number;
