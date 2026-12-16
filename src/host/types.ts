@@ -9,15 +9,16 @@ export type { ViewMapping };
 export interface DeviceRecord {
   id: string;
   name: string;
-  driver: 'linkr';
+  driver: import('../shared/hardware.js').HardwareDriver;
+  /** Optional SHA-256 pin for a trusted device certificate. */
+  fingerprint?: string;
   baseUrl: string;
   token: string;
   /**
-   * Linkr web-console account. Needed only for real-time video, which lives on
-   * the logged-in `/api/*` surface; snapshots and HID work with the token alone.
+   * Web account for GLKVM or NanoKVM Pro, or for Linkr live video.
    */
   username?: string;
-  /** Web-console password, used to mint a Bearer session for `/api/rtc/whep`. */
+  /** Web-console password. Never exposed to the panel or model. */
   password?: string;
   /** Preferred preview: `video` needs web credentials, `snapshot` polls JPEG. */
   preview?: 'video' | 'snapshot';
@@ -389,19 +390,23 @@ export interface FlowSettings {
 
 export const DEFAULT_SETTINGS: FlowSettings = { aiAutoDecide: false, aiAutoRepair: true, aiDecideAfterSec: 10 };
 
+export interface RecordingSummary {
+  id: string;
+  name: string;
+  status: string;
+  eventCount: number;
+  stepCount: number;
+  updatedAt: number;
+  mode?: RecordingMode;
+  aiStatus?: SmartRecordingStatus;
+}
+
 export interface ServerState {
   dataDir: string;
   devices: PublicDevice[];
   defaultDeviceId?: string;
-  recordings: Array<{
-    id: string;
-    name: string;
-    status: string;
-    eventCount: number;
-    stepCount: number;
-    updatedAt: number;
-  }>;
-  activeRecording?: { id: string; name: string; eventCount: number; stepCount: number; startedAt: number; mode?: RecordingMode; aiStatus?: SmartRecordingStatus };
+  recordings: RecordingSummary[];
+  activeRecording?: { id: string; deviceId?: string; name: string; eventCount: number; stepCount: number; startedAt: number; mode?: RecordingMode; aiStatus?: SmartRecordingStatus };
   smartSession?: SmartSessionView;
   workflows: WorkflowSummary[];
   activeRun?: RunRecord;

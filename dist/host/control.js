@@ -2,12 +2,12 @@ import { StoreError } from './store.js';
 /** Claim synchronously, before the first asynchronous device operation. */
 export class DeviceControl {
     owners = new Map();
-    acquire(id, kind, paused) {
+    acquire(id, kind, paused, onManual) {
         const owner = this.owners.get(id);
         if (owner && !(owner.kind === kind && (kind === 'panel' || kind === 'agent'))) {
             throw new StoreError('DEVICE_BUSY', `Device is in use by ${owner.kind}. Finish it before starting ${kind}.`);
         }
-        const claim = owner ?? { kind, count: 0, paused };
+        const claim = owner ?? { kind, count: 0, paused, onManual };
         claim.count++;
         this.owners.set(id, claim);
         return () => {
@@ -20,6 +20,7 @@ export class DeviceControl {
         const owner = this.owners.get(id);
         if (!owner?.paused?.())
             return undefined;
+        owner.onManual?.();
         return () => this.owners.get(id) === owner && owner.paused();
     }
     assertIdle(id) {

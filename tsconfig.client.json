@@ -10,7 +10,7 @@
       "DOM.Iterable"
     ],
     "types": [],
-    "rootDir": "src/client",
+    "rootDir": "src",
     "noEmit": true
   },
   "include": [

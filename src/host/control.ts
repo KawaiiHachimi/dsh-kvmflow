@@ -1,17 +1,17 @@
 import { StoreError } from './store.js';
 
-type Owner = 'recording' | 'run' | 'test' | 'panel' | 'agent';
+type Owner = 'recording' | 'run' | 'test' | 'panel' | 'agent' | 'native' | 'display';
 
 /** Claim synchronously, before the first asynchronous device operation. */
 export class DeviceControl {
-  private readonly owners = new Map<string, { kind: Owner; count: number; paused?: () => boolean }>();
+  private readonly owners = new Map<string, { kind: Owner; count: number; paused?: () => boolean; onManual?: () => void }>();
 
-  acquire(id: string, kind: Owner, paused?: () => boolean): () => void {
+  acquire(id: string, kind: Owner, paused?: () => boolean, onManual?: () => void): () => void {
     const owner = this.owners.get(id);
     if (owner && !(owner.kind === kind && (kind === 'panel' || kind === 'agent'))) {
       throw new StoreError('DEVICE_BUSY', `Device is in use by ${owner.kind}. Finish it before starting ${kind}.`);
     }
-    const claim = owner ?? { kind, count: 0, paused };
+    const claim = owner ?? { kind, count: 0, paused, onManual };
     claim.count++;
     this.owners.set(id, claim);
     return () => {
@@ -23,6 +23,7 @@ export class DeviceControl {
   manualPause(id: string): (() => boolean) | undefined {
     const owner = this.owners.get(id);
     if (!owner?.paused?.()) return undefined;
+    owner.onManual?.();
     return () => this.owners.get(id) === owner && owner.paused();
   }
 

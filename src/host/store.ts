@@ -10,6 +10,7 @@ import { fingerprint, isFixed, strictDocument, type Route } from './flow/route.j
 import { upgradeV1 } from './flow/convert.js';
 import { analyzeFlow } from './flow/graph.js';
 import type { FlowDocument, FlowLayout } from './flow/schema.js';
+import { secureOrigin, normalizeFingerprint } from './device.js';
 import { validateEvent, type LinkrEvent } from './linkr.js';
 import { normalizeViewMapping } from './view.js';
 import type {
@@ -18,6 +19,7 @@ import type {
   FlowSettings,
   PublicDevice,
   RecordingRecord,
+  RecordingSummary,
   RecordingStepRecord,
   RunRecord,
   RunSummary,
@@ -29,6 +31,35 @@ import type {
   WorkflowSummary,
 } from './types.js';
 import { DEFAULT_SETTINGS } from './types.js';
+
+function recordingSummaryOf(recording: RecordingRecord): RecordingSummary {
+  return {
+    id: recording.id,
+    name: recording.name,
+    status: recording.status,
+    eventCount: recording.events.length,
+    stepCount: recording.steps.length,
+    updatedAt: recording.updatedAt,
+    ...(recording.mode === undefined ? {} : { mode: recording.mode }),
+    ...(recording.ai?.status === undefined ? {} : { aiStatus: recording.ai.status }),
+  };
+}
+
+function runSummaryOf(run: RunRecord): RunSummary {
+  return {
+    id: run.id,
+    workflowId: run.workflowId,
+    workflowName: run.workflowName,
+    deviceId: run.deviceId,
+    status: run.status,
+    phase: run.phase,
+    ...(run.reason !== undefined ? { reason: run.reason } : {}),
+    createdAt: run.createdAt,
+    updatedAt: run.updatedAt,
+    currentStepIndex: run.currentStepIndex,
+    totalSteps: run.steps.length,
+  };
+}
 
 async function writeStateFile(path: string, text: string): Promise<void> {
   const temporary = path + '.' + randomUUID() + '.tmp';
@@ -97,6 +128,26 @@ export function normalizeBaseUrl(raw: unknown): string {
     // Let an unusable value reach the store unchanged so the error names it.
     return text;
   }
+}
+
+function storedDevice(entry: Record<string, unknown>): DeviceRecord {
+  const driver = entry.driver === 'glkvm' || entry.driver === 'nanokvm' ? entry.driver : 'linkr';
+  const secure = driver !== 'linkr';
+  return {
+    id: asString(entry.id, '') || newId('dev'),
+    name: asString(entry.name, 'IP-KVM'),
+    driver,
+    baseUrl: secure ? secureOrigin(entry.baseUrl) : normalizeBaseUrl(entry.baseUrl),
+    token: secure ? '' : asString(entry.token, ''),
+    ...(secure ? { fingerprint: normalizeFingerprint(entry.fingerprint), username: asString(entry.username, '') || 'admin' }
+      : typeof entry.username === 'string' ? { username: entry.username } : {}),
+    ...(typeof entry.password === 'string' ? { password: entry.password } : {}),
+    ...(entry.preview === 'video' || entry.preview === 'snapshot' ? { preview: entry.preview } : {}),
+    ...(typeof entry.notes === 'string' ? { notes: entry.notes } : {}),
+    viewMapping: normalizeViewMapping(entry.viewMapping),
+    createdAt: asNumber(entry.createdAt, Date.now()),
+    updatedAt: asNumber(entry.updatedAt, Date.now()),
+  };
 }
 
 function publicDevice(device: DeviceRecord): PublicDevice {
@@ -319,7 +370,9 @@ export class Store {
   readonly runsDir: string;
   readonly tmpDir: string;
   private devices: DeviceRecord[] = [];
-  private readonly recordingCache = new Map<string, { mtimeMs: number; record: RecordingRecord }>();
+  private readonly recordingCache = new Map<string, { mtimeMs: number; size: number; record: RecordingRecord }>();
+  private readonly recordingSummaryCache = new Map<string, { mtimeMs: number; size: number; summary: RecordingSummary }>();
+  private readonly runSummaryCache = new Map<string, { mtimeMs: number; size: number; summary: RunSummary }>();
   private readonly workflowCache = new Map<string, { mtimeMs: number; summary: WorkflowSummary }>();
 
   constructor(config: StoreConfig) {
@@ -340,22 +393,7 @@ export class Store {
       try {
         const parsed: unknown = JSON.parse(readFileSync(this.devicesPath, 'utf8'));
         if (Array.isArray(parsed)) {
-          this.devices = parsed.filter(isRecord).map(entry => ({
-            id: asString(entry.id, '') || newId('dev'),
-            name: asString(entry.name, 'IP-KVM'),
-            driver: 'linkr',
-            baseUrl: normalizeBaseUrl(entry.baseUrl),
-            token: asString(entry.token, ''),
-            ...(typeof entry.username === 'string' ? { username: entry.username } : {}),
-        ...(typeof entry.password === 'string' ? { password: entry.password } : {}),
-        ...(entry.preview === 'video' || entry.preview === 'snapshot' ? { preview: entry.preview } : {}),
-            ...(typeof entry.password === 'string' ? { password: entry.password } : {}),
-            ...(entry.preview === 'video' || entry.preview === 'snapshot' ? { preview: entry.preview } : {}),
-            ...(typeof entry.notes === 'string' ? { notes: entry.notes } : {}),
-            ...(normalizeViewMapping(entry.viewMapping) === undefined ? {} : { viewMapping: normalizeViewMapping(entry.viewMapping) }),
-            createdAt: asNumber(entry.createdAt, Date.now()),
-            updatedAt: asNumber(entry.updatedAt, Date.now()),
-          }));
+          this.devices = parsed.filter(isRecord).map(storedDevice);
         }
       } catch (error) {
         throw new StoreError('DEVICES_READ_FAILED', `cannot read ${this.devicesPath}: ${error instanceof Error ? error.message : String(error)}`);
@@ -409,21 +447,7 @@ export class Store {
       const text = await readFile(this.devicesPath, 'utf8');
       const parsed: unknown = JSON.parse(text);
       if (!Array.isArray(parsed)) throw new Error('devices.json must contain an array');
-      this.devices = parsed.filter(isRecord).map(entry => ({
-        id: asString(entry.id, '') || newId('dev'),
-        name: asString(entry.name, 'IP-KVM'),
-        driver: 'linkr',
-        baseUrl: normalizeBaseUrl(entry.baseUrl),
-        token: asString(entry.token, ''),
-        ...(typeof entry.username === 'string' ? { username: entry.username } : {}),
-        ...(typeof entry.password === 'string' ? { password: entry.password } : {}),
-        ...(entry.preview === 'video' || entry.preview === 'snapshot' ? { preview: entry.preview } : {}),
-        ...(typeof entry.password === 'string' ? { password: entry.password } : {}),
-        ...(typeof entry.notes === 'string' ? { notes: entry.notes } : {}),
-        ...(normalizeViewMapping(entry.viewMapping) === undefined ? {} : { viewMapping: normalizeViewMapping(entry.viewMapping) }),
-        createdAt: asNumber(entry.createdAt, Date.now()),
-        updatedAt: asNumber(entry.updatedAt, Date.now()),
-      }));
+      this.devices = parsed.filter(isRecord).map(storedDevice);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         this.devices = [];
@@ -434,7 +458,7 @@ export class Store {
   }
 
   private async saveDevices(): Promise<void> {
-    await writeFile(this.devicesPath, `${JSON.stringify(this.devices, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    await writeStateFile(this.devicesPath, `${JSON.stringify(this.devices, null, 2)}\n`);
     await chmod(this.devicesPath, 0o600).catch(() => {});
   }
 
@@ -460,37 +484,40 @@ export class Store {
   }
 
   async addDevice(input: Record<string, unknown>): Promise<PublicDevice> {
-    const baseUrl = normalizeBaseUrl(input.baseUrl);
-    const token = asString(input.token, '').trim();
-    if (baseUrl === '') throw new StoreError('INVALID_DEVICE', 'baseUrl is required');
-    if (token === '') throw new StoreError('INVALID_DEVICE', 'access token is required');
-    const now = Date.now();
-    const device: DeviceRecord = {
-      id: newId('dev'),
-      name: asString(input.name, '').trim() || baseUrl,
-      driver: 'linkr',
-      baseUrl,
-      token,
-      ...(asString(input.username, '') !== '' ? { username: asString(input.username, '') } : {}),
-      ...(asString(input.password, '') !== '' ? { password: asString(input.password, '') } : {}),
-      ...(input.preview === 'video' || input.preview === 'snapshot' ? { preview: input.preview } : {}),
-      ...(asString(input.notes, '') !== '' ? { notes: asString(input.notes, '') } : {}),
-      createdAt: now,
-      updatedAt: now,
-    };
+    if (input.driver !== undefined && !['linkr', 'glkvm', 'nanokvm'].includes(String(input.driver))) throw new StoreError('INVALID_DEVICE', 'Unsupported driver');
+    const device = storedDevice({ ...input, id: newId('dev'), createdAt: Date.now(), updatedAt: Date.now() });
+    if (device.baseUrl === '') throw new StoreError('INVALID_DEVICE', 'baseUrl is required');
+    device.name = asString(input.name, '').trim() || device.baseUrl;
+    device.token = device.token.trim();
+    if (device.driver === 'linkr' && !device.token) throw new StoreError('INVALID_DEVICE', 'access token is required');
+    if (device.driver !== 'linkr') {
+      if (!device.password) throw new StoreError('INVALID_DEVICE', 'Device password is required');
+      if (this.devices.some(other => other.baseUrl === device.baseUrl)) throw new StoreError('INVALID_DEVICE', 'Device already configured');
+    }
     this.devices.push(device);
     await this.saveDevices();
     return publicDevice(device);
   }
 
   async updateDevice(id: string, patch: Record<string, unknown>): Promise<PublicDevice> {
-    const device = this.devices.find(entry => entry.id === id);
-    if (device === undefined) throw new StoreError('DEVICE_NOT_FOUND', `device ${JSON.stringify(id)} not found`);
+    const existing = this.devices.find(entry => entry.id === id);
+    if (!existing) throw new StoreError('DEVICE_NOT_FOUND', `device ${JSON.stringify(id)} not found`);
+    const device = { ...existing };
+    if (patch.driver !== undefined && patch.driver !== device.driver) throw new StoreError('INVALID_DEVICE', 'Create a new device to change driver');
     if (typeof patch.name === 'string' && patch.name.trim() !== '') device.name = patch.name.trim();
-    if (typeof patch.baseUrl === 'string' && patch.baseUrl.trim() !== '') device.baseUrl = normalizeBaseUrl(patch.baseUrl);
+    if (typeof patch.baseUrl === 'string' && patch.baseUrl.trim() !== '') device.baseUrl = device.driver !== 'linkr' ? secureOrigin(patch.baseUrl) : normalizeBaseUrl(patch.baseUrl);
     if (typeof patch.token === 'string' && patch.token.trim() !== '') device.token = patch.token.trim();
     if (typeof patch.username === 'string') device.username = patch.username;
     if (typeof patch.password === 'string') device.password = patch.password;
+    if (device.driver !== 'linkr') {
+      device.token = '';
+      device.username ||= 'admin';
+      if ('fingerprint' in patch) device.fingerprint = normalizeFingerprint(patch.fingerprint);
+      if ((device.baseUrl !== existing.baseUrl || device.fingerprint !== existing.fingerprint) && !patch.password) {
+        throw new StoreError('INVALID_DEVICE', 'Re-enter the device password to change the address or certificate.');
+      }
+      if (!device.password || this.devices.some(other => other.id !== id && other.baseUrl === device.baseUrl)) throw new StoreError('INVALID_DEVICE', 'Invalid device credentials or duplicate address');
+    }
     if (patch.preview === 'video' || patch.preview === 'snapshot') device.preview = patch.preview;
     if (typeof patch.notes === 'string') device.notes = patch.notes;
     if ('viewMapping' in patch) {
@@ -499,6 +526,7 @@ export class Store {
       else device.viewMapping = mapping;
     }
     device.updatedAt = Date.now();
+    this.devices[this.devices.indexOf(existing)] = device;
     await this.saveDevices();
     return publicDevice(device);
   }
@@ -527,11 +555,12 @@ export class Store {
     try {
       const info = await stat(path);
       const cached = this.recordingCache.get(id);
-      if (cached !== undefined && cached.mtimeMs === info.mtimeMs) return cached.record;
+      if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.record;
       const parsed: unknown = JSON.parse(await readFile(path, 'utf8'));
       if (!isRecord(parsed)) throw new Error('recording must be an object');
       const record = parsed as unknown as RecordingRecord;
-      this.recordingCache.set(id, { mtimeMs: info.mtimeMs, record });
+      this.recordingCache.set(id, { mtimeMs: info.mtimeMs, size: info.size, record });
+      this.recordingSummaryCache.set(id, { mtimeMs: info.mtimeMs, size: info.size, summary: recordingSummaryOf(record) });
       return record;
     } catch (error) {
       throw new StoreError('RECORDING_NOT_FOUND', `recording ${JSON.stringify(id)} not found: ${error instanceof Error ? error.message : String(error)}`);
@@ -550,7 +579,10 @@ export class Store {
       }
     }
     for (const id of [...this.recordingCache.keys()]) {
-      if (!files.includes(id)) this.recordingCache.delete(id);
+      if (!files.includes(id)) {
+        this.recordingCache.delete(id);
+        this.recordingSummaryCache.delete(id);
+      }
     }
     records.sort((a, b) => b.updatedAt - a.updatedAt);
     return records;
@@ -563,13 +595,47 @@ export class Store {
     const path = join(this.recordingsDir, `${recording.id}.json`);
     await writeFile(path, `${JSON.stringify(recording, null, 2)}\n`, 'utf8');
     const info = await stat(path);
-    this.recordingCache.set(recording.id, { mtimeMs: info.mtimeMs, record: recording });
+    this.recordingCache.set(recording.id, { mtimeMs: info.mtimeMs, size: info.size, record: recording });
+    this.recordingSummaryCache.set(recording.id, { mtimeMs: info.mtimeMs, size: info.size, summary: recordingSummaryOf(recording) });
   }
 
   async deleteRecording(id: string): Promise<void> {
     this.recordingCache.delete(id);
+    this.recordingSummaryCache.delete(id);
     await rm(join(this.recordingsDir, `${id}.json`), { force: true });
     await rm(this.recordingDir(id), { recursive: true, force: true });
+  }
+
+  /**
+   * Lightweight list for state polling: summaries are cached per file
+   * modification and parsed recordings are read again only when a file changes.
+   * @param excludeId - skip the active recording, whose live state is already in memory.
+   * @returns summaries ordered by most recent update.
+   */
+  async listRecordingSummaries(excludeId?: string): Promise<RecordingSummary[]> {
+    const allFiles = await this.listRecordingFiles();
+    const files = allFiles.filter(id => id !== excludeId);
+    const summaries: RecordingSummary[] = [];
+    for (const id of files) {
+      try {
+        const info = await stat(join(this.recordingsDir, `${id}.json`));
+        const cached = this.recordingSummaryCache.get(id);
+        if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+          summaries.push(cached.summary);
+          continue;
+        }
+        const record = await this.getRecording(id);
+        summaries.push(recordingSummaryOf(record));
+      } catch {
+        // A partially written or removed recording is skipped.
+      }
+    }
+    const present = new Set(allFiles);
+    for (const id of [...this.recordingSummaryCache.keys()]) {
+      if (!present.has(id)) this.recordingSummaryCache.delete(id);
+    }
+    summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+    return summaries;
   }
 
   recordingShotPath(id: string, relative: string): string {
@@ -816,11 +882,27 @@ export class Store {
     await mkdir(join(dir, 'shots'), { recursive: true, mode: 0o700 });
     const path = join(this.runsDir, `${run.id}.json`);
     await writeStateFile(path, `${JSON.stringify(run, null, 2)}\n`);
+    const info = await stat(path);
+    this.runSummaryCache.set(run.id, { mtimeMs: info.mtimeMs, size: info.size, summary: runSummaryOf(run) });
     await mkdir(this.tmpDir, { recursive: true, mode: 0o700 });
   }
 
   runDir(id: string): string {
     return join(this.runsDir, id);
+  }
+
+  /** Legacy pauses can precede the first trace entry. Never substitute another
+   * node's screenshot for a missing failure frame. */
+  async failureShot(run: RunRecord): Promise<string | undefined> {
+    const id = run.awaiting?.nodeId;
+    if (run.awaiting?.kind !== 'failure' || !id || !/^[A-Za-z][A-Za-z0-9_-]{0,27}$/.test(id) ||
+        !/^run-[a-zA-Z0-9_-]+$/.test(run.id) || run.awaiting.actions.includes('resume')) return;
+    const names = await readdir(join(this.runDir(run.id), 'shots')).catch(() => [] as string[]);
+    const prefix = 'node-' + id + '-';
+    const found = names.filter(name => /^[a-z0-9]+-/.test(name) &&
+      ['after','precondition'].some(tag => name.slice(name.indexOf('-') + 1) === prefix + tag + '.jpg') &&
+      parseInt(name,36) <= run.updatedAt).sort().at(-1);
+    return found ? 'runs/' + run.id + '/shots/' + found : undefined;
   }
 
   async saveRunShot(id: string, data: Uint8Array, tag: string): Promise<string> {
@@ -856,6 +938,7 @@ export class Store {
     }
     await rm(jsonPath, { force: true });
     await rm(dirPath, { recursive: true, force: true });
+    this.runSummaryCache.delete(safe);
   }
 
   /** Remove every stored run except an optional active run id. */
@@ -876,29 +959,42 @@ export class Store {
   }
 
   async listRuns(limit = 30): Promise<RunSummary[]> {
+    return this.listRunSummaries(limit);
+  }
+
+  /**
+   * Cached run list for state polling. A run file is re-read only after its
+   * modification time or size changes; unchanged history costs one stat per file.
+   * @param limit - maximum recent runs.
+   * @param excludeId - skip the active run, which the caller supplies from memory.
+   */
+  async listRunSummaries(limit = 30, excludeId?: string): Promise<RunSummary[]> {
     let names: string[] = [];
     try {
       names = (await readdir(this.runsDir)).filter(name => name.endsWith('.json'));
     } catch {
       return [];
     }
+    const present = new Set(names.map(name => name.slice(0, -5)));
+    for (const id of [...this.runSummaryCache.keys()]) {
+      if (!present.has(id)) this.runSummaryCache.delete(id);
+    }
     const runs: RunSummary[] = [];
     for (const name of names.slice(-limit * 2)) {
+      const id = name.slice(0, -5);
+      if (id === excludeId) continue;
       try {
-        const run = await this.getRun(name.slice(0, -5));
-        runs.push({
-          id: run.id,
-          workflowId: run.workflowId,
-          workflowName: run.workflowName,
-          deviceId: run.deviceId,
-          status: run.status,
-          phase: run.phase,
-          ...(run.reason !== undefined ? { reason: run.reason } : {}),
-          createdAt: run.createdAt,
-          updatedAt: run.updatedAt,
-          currentStepIndex: run.currentStepIndex,
-          totalSteps: run.steps.length,
-        });
+        const path = join(this.runsDir, name);
+        const info = await stat(path);
+        const cached = this.runSummaryCache.get(id);
+        if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+          runs.push(cached.summary);
+          continue;
+        }
+        const run = await this.getRun(id);
+        const summary = runSummaryOf(run);
+        this.runSummaryCache.set(id, { mtimeMs: info.mtimeMs, size: info.size, summary });
+        runs.push(summary);
       } catch {
         // Skip an unreadable run file.
       }
@@ -968,24 +1064,24 @@ export class Store {
     recording?: RecordingRecord;
     run?: RunRecord;
   } = {}): Promise<ServerState> {
-    const recordings = await this.listRecordings();
+    // The active objects are authoritative and already in memory; do not
+    // re-parse their files on every poll.
+    const recordings = await this.listRecordingSummaries(active.recording?.id);
+    if (active.recording !== undefined) recordings.push(recordingSummaryOf(active.recording));
+    recordings.sort((a, b) => b.updatedAt - a.updatedAt);
     const workflows = await this.listWorkflows();
-    const runs = await this.listRuns();
+    const runs = await this.listRunSummaries(30, active.run?.id);
+    if (active.run !== undefined) runs.push(runSummaryOf(active.run));
+    runs.sort((a, b) => b.updatedAt - a.updatedAt);
     return {
       dataDir: this.dataDir,
       devices: this.listDevices(),
       ...(this.defaultDeviceId() !== undefined ? { defaultDeviceId: this.defaultDeviceId() } : {}),
-      recordings: recordings.map(recording => ({
-        id: recording.id,
-        name: recording.name,
-        status: recording.status,
-        eventCount: recording.events.length,
-        stepCount: recording.steps.length,
-        updatedAt: recording.updatedAt,
-      })),
+      recordings,
       ...(active.recording !== undefined ? {
         activeRecording: {
           id: active.recording.id,
+          deviceId: active.recording.deviceId,
           name: active.recording.name,
           eventCount: active.recording.events.length,
           stepCount: active.recording.steps.length,
