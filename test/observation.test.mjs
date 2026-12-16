@@ -213,3 +213,30 @@ test('model capabilities preserve unknowns, preflight text-only routes and use t
   assert.equal(observation.tokens,112);
   assert.equal(observation.pricedImages,2);
 });
+
+test('pending Linkr preview yields to input without canceling evidence or reordering controls', async t => {
+  const { LinkrClient } = await import('../dist/host/linkr.js');
+  const entered = Promise.withResolvers(), release=Promise.withResolvers();
+  const original=globalThis.fetch, calls=[];
+  t.after(()=>{globalThis.fetch=original;});
+  globalThis.fetch=async(url,opts)=>{
+    if(url.endsWith('/control')){
+      calls.push(JSON.parse(opts.body).events[0][2]);
+      return new Response('{"code":0}');
+    }
+    calls.push('snapshot');
+    if(calls.length===1){entered.resolve();await release.promise;}
+    return new Response(Buffer.from([255,216,255,217]));
+  };
+  const client=new LinkrClient('http://fixture.invalid','fake',{minIntervalMs:0});
+  const first=client.snapshot();
+  await entered.promise;
+  const poll=client.pollPreview();
+  const down=client.control([['keyboard','ShiftLeft',true]]);
+  const up=client.control([['keyboard','ShiftLeft',false]]);
+  const evidence=client.snapshot();
+  assert.equal(await poll,undefined);
+  release.resolve();
+  await Promise.all([first,down,up,evidence]);
+  assert.deepEqual(calls,['snapshot',true,false,'snapshot']);
+});

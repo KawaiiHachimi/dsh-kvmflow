@@ -9,7 +9,7 @@ export type LinkrEvent =
   | ['delay', number];
 
 export interface LinkrClientOptions {
-  /** Minimum spacing between two HTTP requests. Linkr advertises 5 requests/second. */
+  /** Minimum spacing between two HTTP requests. Keep a margin for HID and firmware throttling. */
   minIntervalMs?: number;
   /** Per-request timeout. */
   timeoutMs?: number;
@@ -200,6 +200,7 @@ export class LinkrClient {
   private readonly timeoutMs: number;
   private tail: Promise<void> = Promise.resolve();
   private lastRequestAt = 0;
+  private queuedPoll?: AbortController;
 
   constructor(baseUrl: string, token: string, options: LinkrClientOptions = {}) {
     const trimmed = String(baseUrl ?? '').trim().replace(/\/+$/, '');
@@ -247,9 +248,22 @@ export class LinkrClient {
    * Capture one JPEG frame.
    * @returns the JPEG bytes and capture time.
    */
+  async pollPreview(): Promise<LinkrSnapshot | undefined> {
+    if (this.queuedPoll) return;
+    const poll = this.queuedPoll = new AbortController();
+    try {
+      return await this.snapshot(poll.signal);
+    } catch (error) {
+      if (!poll.signal.aborted) throw error;
+    } finally {
+      if (this.queuedPoll === poll) this.queuedPoll = undefined;
+    }
+  }
+
   async snapshot(signal?: AbortSignal): Promise<LinkrSnapshot> {
     return this.schedule(async () => {
       signal?.throwIfAborted();
+      if (this.queuedPoll?.signal === signal) this.queuedPoll = undefined;
       let response: Response;
       try {
         response = await fetch(`${this.baseUrl}/api/public/snapshot`, {
@@ -294,6 +308,9 @@ export class LinkrClient {
       throw new LinkrError('INVALID_EVENT', 'events must be a non-empty array');
     }
     const normalized = events.map((event, index) => validateEvent(event, index));
+    // Yield only unsent preview work. Never cancel a recording/verification
+    // snapshot or reorder two control batches.
+    this.queuedPoll?.abort();
     await this.schedule(async () => {
       beforeSend?.();
       let response: Response;

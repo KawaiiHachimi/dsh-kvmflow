@@ -180,6 +180,7 @@ export class LinkrClient {
     timeoutMs;
     tail = Promise.resolve();
     lastRequestAt = 0;
+    queuedPoll;
     constructor(baseUrl, token, options = {}) {
         const trimmed = String(baseUrl ?? '').trim().replace(/\/+$/, '');
         if (trimmed === '')
@@ -227,9 +228,27 @@ export class LinkrClient {
      * Capture one JPEG frame.
      * @returns the JPEG bytes and capture time.
      */
+    async pollPreview() {
+        if (this.queuedPoll)
+            return;
+        const poll = this.queuedPoll = new AbortController();
+        try {
+            return await this.snapshot(poll.signal);
+        }
+        catch (error) {
+            if (!poll.signal.aborted)
+                throw error;
+        }
+        finally {
+            if (this.queuedPoll === poll)
+                this.queuedPoll = undefined;
+        }
+    }
     async snapshot(signal) {
         return this.schedule(async () => {
             signal?.throwIfAborted();
+            if (this.queuedPoll?.signal === signal)
+                this.queuedPoll = undefined;
             let response;
             try {
                 response = await fetch(`${this.baseUrl}/api/public/snapshot`, {
@@ -276,6 +295,9 @@ export class LinkrClient {
             throw new LinkrError('INVALID_EVENT', 'events must be a non-empty array');
         }
         const normalized = events.map((event, index) => validateEvent(event, index));
+        // Yield only unsent preview work. Never cancel a recording/verification
+        // snapshot or reorder two control batches.
+        this.queuedPoll?.abort();
         await this.schedule(async () => {
             beforeSend?.();
             let response;
