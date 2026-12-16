@@ -1,4 +1,12 @@
+import { PanelAgent } from './panel-agent.js';
+import { LiveInput } from './live-input.js';
 /** KVMFlow Host plugin: IP-KVM control, recording, workflows, verified runs, and agent tools. */
+import { NanoSession } from './nano-transport.js';
+import { NanoKvmClient } from './nanokvm.js';
+import { serveMjpeg } from './nano-video.js';
+import { GlSession } from './gl-transport.js';
+import { GlKvmClient } from './glkvm.js';
+import type { KvmClient } from './device.js';
 import { LinkrClient } from './linkr.js';
 import { Store, type StoreConfig } from './store.js';
 import { disposeDecoder } from './similarity.js';
@@ -20,20 +28,16 @@ export interface Config extends StoreConfig {}
 
 const PROMPT_TEXT = [
   'KVMFlow controls a real computer through an IP-KVM. Its tools are kvmflow_* (device list/add, snapshot, keyboard, mouse, text, control, verify, record, workflow, flow, node test, run).',
-  'Operating loop: take kvmflow_snapshot before deciding an action; act in small steps; use one kvmflow_snapshot with waitFor="stable" or "change_then_stable" instead of polling the agent. Reuse its final image for the next decision. Similar smart snapshots may omit the attachment. Use forceImage=true for detail and exact=true to disable noise tolerance. Use kvmflow_verify to check outcomes. Never assume a click or keypress changed the screen.',
-  'UI coordinates are normalized: (0,0) top-left, (1,1) bottom-right. Keyboard keys use KeyboardEvent.code (F2, Escape, Enter, KeyA); shortcuts pass an ordered keys array.',
-  'Recording: start a recording, let the human drive the target or drive it yourself, mark each human-meaningful step with a name and description, stop, then read the recording with kvmflow_record_get. kvmflow_workflow_generate turns it into a linear graph.',
-  'AI smart recording: include the recordingId from the launch prompt on every input, snapshot, verify and check-in. After a handoff discard old actions and take a fresh image. Use kvmflow_verify with final=true before done. kvmflow_smart_checkin reports progress with step boundaries, blocks for user guidance/manual takeover ({status:"blocked", reason}), marks completion ({status:"done"}) after verifying the goal, and returns review. Stop and let the operator choose key steps before generating a draft.',
-  'Workflows are graphs (schema v2): nodes with typed output ports wired by `next`. Read kvmflow_flow_catalog before authoring. Branch on screens with vision_classify (one call, N ports) or if/switch; wait with wait_until; repeat with loop or a back edge plus maxVisits; read values with vision_extract; find click targets with locate and template the coordinates. Every path should reach an end node.',
-  'Edit an existing workflow with kvmflow_flow_patch (small, validated operations) instead of rewriting the YAML. Only operate a live device or test a node with explicit permission.',
-  'BIOS: a workflow with a bios prelude taps the hotkey before power-on, waits for the first video signal, and then starts the graph. Ask the human to press the target power button only after the run reports armed/waiting for power.',
-  'Runs pause for a human when a node fails without an error port, reaches an unconnected port, or is a human node. Read kvmflow_run_status (awaiting.actions, routes, options) and answer with kvmflow_run_control. Do not start a second run while one is active.',
-  'Strict trials and fixed versions follow reviewed branches and verify a fresh final screen. They disable automatic repairs, retries and jumps. Do not retry uncertain submissions. Recorded mouse_abs values are target space: use the `frame` point kvmflow_record_get lists for click nodes, or space: target.',
+  'Use only an authorized device and route. Check kvmflow_device_capabilities. Never change device settings to resolve a mismatch. Observe via kvmflow_snapshot, act, then reuse a stable snapshot to check results and plan the next action. Continue from an open menu toward the original goal, checking its owner and any new dialog separately. Never repeat an uncertain submission.',
+  'Prefer known shortcuts. Click with kvmflow_mouse(target,context) naming the window and row. navigation=true only for reversible navigation, changing the view of the active window, or field focus. Never for changing settings. Never replay raw pointer presses. Pause on ambiguity.',
+  'During smart recording include recordingId everywhere. Report meaningful transitions with kvmflow_smart_checkin. Use blocked for help. Re-observe after handoff. Require kvmflow_verify(final=true) before done. Wait for review.',
+  'Author reviewed v2 drafts via kvmflow_record_get and kvmflow_workflow_generate. Preserve reviewed actions and order. Use vision_classify for already-ready, needs-action and unknown states. New routes require operator review. Never test a draft automatically.',
+  'Edit drafts with kvmflow_flow_patch. Only run or test with permission. Never change a published route. Operator-only decisions and delegation of bounded AI hot repair belong to the panel. Never resume or change a paused run to bypass review.',
   'The KVM token is a credential: do not print it in messages, logs, or workflow files. Pass passwords as secret inputs, never as literal text in a workflow.',
 ].join('\n');
 
 function clientKey(device: DeviceRecord, minIntervalMs: number): string {
-  return `${device.id}|${device.baseUrl}|${device.token}|${minIntervalMs}`;
+  return JSON.stringify([device.driver, device.baseUrl, device.token, device.username, device.password, device.fingerprint, minIntervalMs]);
 }
 
 /**
@@ -44,27 +48,29 @@ function clientKey(device: DeviceRecord, minIntervalMs: number): string {
 export function apply(ctx: any, config: Config = {}): void {
   const store = new Store(config);
   store.initSync();
-  const clientCache = new Map<string, LinkrClient>();
-  const clientFor = (device: DeviceRecord): LinkrClient => {
+  const clientCache = new Map<string, { key: string; client: KvmClient }>();
+  const forgetDevice = (id: string) => {
+    liveInput.forget(id);
+    clientCache.get(id)?.client.dispose?.();
+    clientCache.delete(id);
+    for (const key of sessionCache.keys()) if (key.startsWith(id + '|')) sessionCache.delete(key);
+  };
+  const clientFor = (device: DeviceRecord): KvmClient => {
     const key = clientKey(device, config.linkrMinIntervalMs ?? 230);
-    const cached = clientCache.get(key);
-    if (cached !== undefined) return cached;
-    const client = new LinkrClient(device.baseUrl, device.token, {
-      minIntervalMs: Math.max(120, config.linkrMinIntervalMs ?? 230),
-    });
-    clientCache.set(key, client);
-    // A small cache: configuration changes produce a new key and the old
-    // client stays until the plugin reloads.
-    if (clientCache.size > 16) {
-      const first = clientCache.keys().next().value;
-      if (first !== undefined) clientCache.delete(first);
-    }
+    const cached = clientCache.get(device.id);
+    if (cached?.key === key) return cached.client;
+    if (cached) forgetDevice(device.id);
+    const client = device.driver === 'nanokvm' ? new NanoKvmClient(new NanoSession(device))
+      : device.driver === 'glkvm' ? new GlKvmClient(new GlSession(device))
+      : new LinkrClient(device.baseUrl, device.token, { minIntervalMs: Math.max(120, config.linkrMinIntervalMs ?? 230) });
+    clientCache.set(device.id, { key, client });
     return client;
   };
 
   // Web sessions outlive one RPC call so a burst of signaling reuses the token.
   const sessionCache = new Map<string, LinkrWebSession>();
   const sessionFor = (device: DeviceRecord): LinkrWebSession => {
+    if (device.driver !== 'linkr') throw new Error('This video adapter is for Linkr only.');
     const key = `${device.id}|${device.baseUrl}|${device.username ?? ''}|${device.password ?? ''}`;
     const cached = sessionCache.get(key);
     if (cached !== undefined) return cached;
@@ -78,13 +84,15 @@ export function apply(ctx: any, config: Config = {}): void {
   };
 
   const recorder = new Recorder({ store, clientFor });
+  const liveInput = new LiveInput(recorder.controls,clientFor);
   void recorder.recover().catch(error => {
     console.error('[kvmflow] recorder recovery failed:', error);
   });
   const smart = new SmartRecorder({ store, recorder });
   const runner = new Runner({ ctx, store, clientFor, controls: recorder.controls });
   const flows = new FlowService(store);
-  registerTools({ ctx, store, recorder, smart, runner, flows, clientFor });
+  const services = { ctx, store, recorder, smart, runner, flows, clientFor };
+  const panel = new PanelAgent(services, registerTools(services));
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -95,7 +103,8 @@ export function apply(ctx: any, config: Config = {}): void {
     auth: 'required',
     handler: async (req: any, res: any, peer?: unknown) => {
       const url = new URL(req.url ?? '/', 'http://localhost');
-      if (req.method !== 'POST' || url.pathname !== '/kvmflow/rpc') {
+      const video = req.method === 'GET' && url.pathname === '/kvmflow/mjpeg';
+      if (!video && (req.method !== 'POST' || url.pathname !== '/kvmflow/rpc')) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('not found');
         return;
@@ -114,6 +123,16 @@ export function apply(ctx: any, config: Config = {}): void {
         // Neither the central admission nor the legacy guard admitted this request.
         res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end('unauthorized');
+        return;
+      }
+      if (video) {
+        const id = url.searchParams.get('deviceId');
+        if (id && (!req.headers['sec-fetch-site'] || req.headers['sec-fetch-site'] === 'same-origin')) {
+          const device = store.listDevices().find(entry => entry.id === id && entry.driver === 'nanokvm');
+          if (device) return serveMjpeg(res, clientFor(store.getDevice(id)));
+        }
+        res.writeHead(404);
+        res.end();
         return;
       }
       let body = '';
@@ -138,7 +157,10 @@ export function apply(ctx: any, config: Config = {}): void {
         res.end(JSON.stringify({ ok: false, error: { code: 'kvmflow/BAD_REQUEST', message: 'method is required', details: {} } }));
         return;
       }
-      const result = await handleRpc({ ctx, store, recorder, smart, runner, flows, clientFor, sessionFor }, envelope.method, envelope.params);
+      const offer = envelope.method === 'rtc.offer' ? new AbortController() : undefined;
+      if (offer) res.once('close', () => offer.abort());
+      const result = await handleRpc({ ...services, panel, sessionFor, forgetDevice, liveInput, offerSignal: offer?.signal }, envelope.method, envelope.params);
+      if (res.destroyed) return;
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(result));
     },
@@ -154,9 +176,12 @@ export function apply(ctx: any, config: Config = {}): void {
   }
 
   ctx.effect(() => () => {
+    panel.dispose();
+    liveInput.forget();
     smart.dispose();
     recorder.dispose();
     runner.dispose();
+    for (const id of clientCache.keys()) forgetDevice(id);
     disposeDecoder();
   }, 'kvmflow: teardown');
 }

@@ -116,3 +116,17 @@ test('host route rejects unknown paths and non-POST methods', async () => {
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('the live MJPEG endpoint requires DSH admission, same-origin requests and an explicit NanoKVM device',async()=>{
+  const dataDir=mkdtempSync(join(tmpdir(),'kvmflow-auth-'));
+  const {ctx,routes,effects}=fakeCtx({});
+  try {
+    apply(ctx,{dataDir});
+    const args={method:'GET',path:'/kvmflow/mjpeg?deviceId=missing'};
+    assert.equal((await callRoute(routes[0],args)).status,401);
+    assert.equal((await callRoute(routes[0],args,{principal:{kind:'browser'}})).status,404);
+  } finally {
+    for(const close of effects.reverse()) if(typeof close==='function')close();
+    rmSync(dataDir,{recursive:true,force:true});
+  }
+});

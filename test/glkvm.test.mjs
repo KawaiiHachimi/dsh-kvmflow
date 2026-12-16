@@ -141,6 +141,52 @@ test('coordinates, click masks, wheel direction, ASCII text, key down and releas
   assert.deepEqual(inputs.at(-1), [4,0,255,3]);
 });
 
+test('partial HID delivery terminates the session and cannot be automatically retried', async t => {
+  const { client, inputs, sockets } = setup(t);
+  const fake = fakeHost();
+  fake.host.device.control = events => client.control(events, () => { if (inputs.length) throw Error('control changed'); });
+  const graph = { version: 2, name: 'Guard', limits: { actionSettleMs: 0 }, start: 'act', nodes: {
+    act: { type: 'key', config: { key: 'Enter' }, retry: { times: 3 }, next: { next: 'done', error: 'act' } },
+    done: { type: 'end', config: {} },
+  } };
+  await assert.rejects(run(graph, fake).promise, UncertainInput);
+  assert.equal(inputs.length, 1);
+  assert.equal(sockets[0].readyState, 3);
+});
+
+test('the existing recording and smart ownership rules cover GLKVM, including access to hardware OCR', async t => {
+  const { add, rpc, inputs, requests } = setup(t);
+  const deviceId = (await add()).id;
+  assert.equal((await rpc('screen.ocr', { deviceId })).value.text, 'Example text');
+  assert.equal((await rpc('record.start', { deviceId })).ok, true);
+  assert.equal((await rpc('screen.ocr', { deviceId })).ok, false);
+  const events = [['mouse_abs', 0, 0.5, 0.5, 0, 0]];
+  assert.equal((await rpc('screen.control', { deviceId, events })).ok, true);
+  const result = await rpc('record.stop', {});
+  assert.equal(result.value.recording.deviceId, deviceId);
+  assert.deepEqual(result.value.recording.events[0].event, events[0]);
+  assert.ok(!requests.some(path => path.includes('preview=')));
+  await rpc('smart.start', { deviceId, goal: 'Example' });
+  assert.equal((await rpc('screen.control', { deviceId, events })).ok, false);
+  assert.equal(inputs.length, 1);
+  await rpc('smart.stop', {});
+});
+
+test('Janus sessions have independent leases, shared device channel and no Linkr signaling', async t => {
+  const { add, rpc, sockets } = setup(t);
+  const deviceId = (await add()).id;
+  const first = (await rpc('rtc.open', { deviceId })).value;
+  const second = (await rpc('rtc.open', { deviceId })).value;
+  assert.equal(first.offer, 'fixture SDP');
+  assert.notEqual(first.id, second.id);
+  assert.equal(sockets.length, 3);
+  assert.equal((await rpc('rtc.answer', { deviceId, id: first.id, sdp: 'answer' })).ok, true);
+  assert.equal((await rpc('rtc.close', { deviceId, id: first.id })).ok, true);
+  assert.equal((await rpc('rtc.keep', { deviceId, id: first.id })).ok, false);
+  assert.equal((await rpc('rtc.keep', { deviceId, id: second.id })).ok, true);
+  assert.equal((await rpc('rtc.offer', { deviceId, offer: 'linkr' })).ok, false);
+});
+
 test('a dropped control channel invalidates later input already in the queue', async t => {
   const { client, inputs, sockets } = setup(t);
   await client.snapshot();
@@ -173,4 +219,53 @@ test('a mismatched GLKVM certificate is rejected before sending HTTP credentials
   await assert.rejects(session.get('auth/check'), { code: 'CERT_CHANGED' });
   assert.equal(destroyed, true);
   session.dispose();
+});
+
+test('capabilities are consistent for the panel and tools and use existing GLKVM status events', async t => {
+  const { registerTools } = await import('../dist/host/tools.js');
+  const { store, add, rpc, client, requests, sockets } = setup(t);
+  const deviceId = (await add()).id;
+  const tokenOnly = await store.addDevice({ baseUrl: 'example.invalid', token: 'fixture' });
+  const tools = new Map();
+  registerTools({ store, ctx: { tools: { register: def => tools.set(def.name, def.execute) } }, clientFor: d => d.driver === 'glkvm' ? client : {} });
+  const read = id => tools.get('kvmflow_device_capabilities')({ deviceId: id });
+  const linkr = (await read(tokenOnly.id)).capabilities;
+  assert.equal(linkr.video, false);
+  assert.equal(linkr.snapshotPolling, true);
+  assert.deepEqual(linkr.snapshotWidths, []);
+  const { capabilities } = await read(deviceId);
+  assert.equal(capabilities.protocol, 'janus');
+  assert.equal(capabilities.snapshotPolling, false);
+  assert.deepEqual(capabilities.snapshotWidths, [1280, 960]);
+  assert.equal(sockets.length, 0, 'reading capabilities alone does not open a socket');
+  await client.snapshot();
+  const initial = requests.length;
+  const status = () => rpc('device.capabilities', { deviceId });
+  assert.deepEqual((await status()).value.capabilities, capabilities);
+  sockets[0].emit('message', JSON.stringify({ event_type: 'hid', event: { mouse: { absolute: false, online: true }, keyboard: { online: false } } }), false);
+  sockets[0].emit('message', JSON.stringify({ event_type: 'ocr', event: { enabled: false } }), false);
+  const current = (await status()).value.capabilities;
+  assert.equal(current.absolute, false);
+  assert.equal(current.keyboard, false);
+  assert.equal(current.ocr, undefined);
+  assert.equal(requests.length, initial);
+});
+
+test('mouse output follows advertised GLKVM modes and is locked while the device is owned',async t=>{
+  const {client,rpc,add,hid,transport,recorder}=setup(t);
+  const {id:deviceId}=await add();
+  const changes=[];
+  transport.setMouseOutput=async output=>{changes.push(output);hid.mouse.absolute=output==='usb';};
+  assert.equal((await rpc('mouse.mode',{deviceId,absolute:false})).ok,false);
+  hid.mouse.outputs={available:['usb','usb_rel']};
+  assert.equal((await client.capabilities()).mouseModes,true);
+  const release=recorder.controls.acquire(deviceId,'run');
+  assert.equal((await rpc('mouse.mode',{deviceId,absolute:false})).error.code,'kvmflow/DEVICE_BUSY');
+  release();
+  const finish=recorder.controls.acquire(deviceId,'recording');
+  assert.equal((await rpc('mouse.mode',{deviceId,absolute:false})).error.code,'kvmflow/DEVICE_BUSY');
+  finish();
+  assert.equal((await rpc('mouse.mode',{deviceId,absolute:false})).value.absolute,false);
+  assert.equal((await rpc('mouse.mode',{deviceId,absolute:true})).value.absolute,true);
+  assert.deepEqual(changes,['usb_rel','usb']);
 });

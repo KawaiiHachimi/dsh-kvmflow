@@ -1,11 +1,15 @@
+import { deviceCapabilities, deviceFeatures } from './device.js';
 /** Authenticated browser RPC surface for the KVMFlow panel. */
-import { keySteps, review } from './review.js';
+import { keySteps, review, summarizeSteps } from './review.js';
+import { GlError } from './gl-transport.js';
+import { DeviceTlsError, inspectCertificate } from './device-tls.js';
+import { NanoError } from './nano-transport.js';
 import { LinkrError, validateEvent } from './linkr.js';
 import { imageFacts, toBase64 } from './image.js';
 import { StoreError } from './store.js';
 import { YamlError } from './yaml.js';
 import { FlowInvalidError } from './flow/service.js';
-import { listAvailableModels } from './model.js';
+import { describeModel, listAvailableModels } from './model.js';
 function fail(code, message, details = {}) {
     return { ok: false, error: { code, message, details } };
 }
@@ -18,6 +22,12 @@ function str(value) {
 function describe(error) {
     if (error instanceof FlowInvalidError)
         return fail('kvmflow/INVALID_FLOW', error.message, { issues: error.issues });
+    if (error instanceof DeviceTlsError)
+        return fail('kvmflow/' + error.code, error.message);
+    if (error instanceof NanoError)
+        return fail('kvmflow/nanokvm/' + error.code, error.message);
+    if (error instanceof GlError)
+        return fail(`kvmflow/glkvm/${error.code}`, error.message);
     if (error instanceof LinkrError)
         return fail(`kvmflow/linkr/${error.code}`, error.message);
     if (error instanceof StoreError)
@@ -36,6 +46,9 @@ function describe(error) {
 export async function handleRpc(deps, endpoint, payload) {
     const args = isRecord(payload) ? payload : {};
     try {
+        if (['record.review', 'record.delete', 'record.updateStep'].includes(endpoint) &&
+            deps.panel?.draftingNow(str(args.id) ?? str(args.recordingId) ?? ''))
+            return fail('kvmflow/BUSY', '正在生成草稿，请稍后再编辑录制。 / Draft in progress. Edit the recording afterwards.');
         if (endpoint.startsWith('smart.') && args.recordingId !== undefined) {
             const session = deps.smart.view();
             if (args.recordingId !== session?.recordingId || (endpoint !== 'smart.stop' && args.controlEpoch !== undefined && args.controlEpoch !== session.controlEpoch)) {
@@ -48,11 +61,20 @@ export async function handleRpc(deps, endpoint, payload) {
                 // so the panel never disables "Run" because of a previous attempt.
                 const state = await deps.store.state({ recording: deps.recorder.current(), run: deps.runner.activeRun() });
                 const smartSession = deps.smart.view();
-                return { ok: true, value: { ...state, ...(smartSession === undefined ? {} : { smartSession }) } };
+                return { ok: true, value: { ...state, nativePlanner: deps.panel?.nativeAvailable() ?? false, drafts: deps.panel?.draftStatus(), ...(smartSession === undefined ? {} : { smartSession }) } };
+            }
+            case 'device.certificate': {
+                return { ok: true, value: { fingerprint: await inspectCertificate(args.baseUrl) } };
+            }
+            case 'device.capabilities': {
+                const device = deps.store.getDevice(str(args.deviceId));
+                const client = deps.clientFor(device);
+                return { ok: true, value: await deviceCapabilities(device, client) };
             }
             case 'device.add': {
                 const device = await deps.store.addDevice({
                     name: args.name,
+                    driver: args.driver, fingerprint: args.fingerprint,
                     baseUrl: args.baseUrl,
                     token: args.token,
                     username: args.username,
@@ -65,9 +87,12 @@ export async function handleRpc(deps, endpoint, payload) {
                 const id = str(args.id);
                 if (id === undefined)
                     return fail('kvmflow/INVALID_INPUT', 'id is required');
-                if (['baseUrl', 'token', 'username', 'password'].some(key => key in args))
+                const reconnect = ['baseUrl', 'token', 'username', 'password', 'fingerprint'].some(key => key in args);
+                if (reconnect)
                     deps.recorder.controls.assertIdle(id);
                 const device = await deps.store.updateDevice(id, args);
+                if (reconnect)
+                    deps.forgetDevice?.(id);
                 return { ok: true, value: { device } };
             }
             case 'device.remove': {
@@ -76,6 +101,7 @@ export async function handleRpc(deps, endpoint, payload) {
                     return fail('kvmflow/INVALID_INPUT', 'id is required');
                 deps.recorder.controls.assertIdle(id);
                 await deps.store.removeDevice(id);
+                deps.forgetDevice?.(id);
                 return { ok: true, value: { removed: id } };
             }
             case 'device.probe': {
@@ -85,7 +111,13 @@ export async function handleRpc(deps, endpoint, payload) {
             }
             case 'screen.snapshot': {
                 const device = deps.store.getDevice(str(args.deviceId));
-                const snapshot = await deps.clientFor(device).snapshot();
+                if (args.polling === true && !deviceFeatures(device).snapshotPolling)
+                    return { ok: true, value: { skipped: true } };
+                const width = typeof args.previewWidth === 'number' && deviceFeatures(device).snapshotWidths.includes(args.previewWidth) ? args.previewWidth : undefined;
+                const client = deps.clientFor(device);
+                const snapshot = args.polling === true && client.pollPreview ? await client.pollPreview() : await client.snapshot(undefined, width);
+                if (!snapshot)
+                    return { ok: true, value: { skipped: true } };
                 const facts = imageFacts(snapshot.data);
                 return {
                     ok: true,
@@ -101,11 +133,38 @@ export async function handleRpc(deps, endpoint, payload) {
                     },
                 };
             }
+            case 'screen.ocr': {
+                const device = deps.store.getDevice(str(args.deviceId));
+                deps.recorder.controls.assertIdle(device.id);
+                const client = deps.clientFor(device);
+                if (!client.readText)
+                    return fail('kvmflow/UNSUPPORTED', 'Device OCR unavailable');
+                const release = deps.recorder.controls.acquire(device.id, 'test');
+                try {
+                    if (!(await client.capabilities?.())?.ocr)
+                        return fail('kvmflow/UNSUPPORTED', 'Device OCR not enabled');
+                    return { ok: true, value: { text: await client.readText() } };
+                }
+                finally {
+                    release();
+                }
+            }
             case 'screen.control': {
                 if (!Array.isArray(args.events) || args.events.length === 0)
                     return fail('kvmflow/INVALID_INPUT', 'events must be a non-empty array');
                 const events = args.events.map((event, index) => validateEvent(event, index));
                 const device = deps.store.getDevice(str(args.deviceId));
+                if (events.some(event => event[0] === 'mouse_rel' && event.slice(1).some(Boolean)) &&
+                    (deps.recorder.current()?.deviceId === device.id || deps.runner.activeRun()?.deviceId === device.id)) {
+                    return fail('kvmflow/DEVICE_BUSY', '相对移动仅用于手动预览。 / Relative movement is for manual preview only.');
+                }
+                if (args.previewMove === true) {
+                    const [move] = events;
+                    if (device.driver !== 'nanokvm' || events.length !== 1 || move[0] !== 'mouse_abs' || move[1] || move[4] || move[5])
+                        return fail('kvmflow/INVALID_INPUT', 'Invalid preview move');
+                    // A delayed hover must never become a recorded event or a manual takeover.
+                    deps.recorder.controls.assertIdle(device.id);
+                }
                 await deps.smart.humanInput(device, events, str(args.recordingId), typeof args.controlEpoch === 'number' ? args.controlEpoch : undefined);
                 return { ok: true, value: { deviceId: device.id, sent: events.length } };
             }
@@ -167,7 +226,7 @@ export async function handleRpc(deps, endpoint, payload) {
                 if (id === undefined)
                     return fail('kvmflow/NO_RECORDING', 'no recording id and no active recording');
                 const recording = await deps.store.getRecording(id);
-                return { ok: true, value: { recording, candidates: keySteps(recording) } };
+                return { ok: true, value: { recording, candidates: summarizeSteps(recording, keySteps(recording)) } };
             }
             case 'record.review': {
                 const recording = review(await deps.store.getRecording(str(args.id) ?? ''), args.ids);
@@ -183,7 +242,27 @@ export async function handleRpc(deps, endpoint, payload) {
                 await deps.store.deleteRecording(id);
                 return { ok: true, value: { removed: id } };
             }
+            case 'record.draft': {
+                if (!deps.panel || !str(args.id))
+                    return fail('kvmflow/UNAVAILABLE', 'Panel drafting unavailable');
+                if (args.mode !== undefined && args.mode !== 'smart' && args.mode !== 'sequence')
+                    return fail('kvmflow/INVALID_INPUT', 'Unknown draft mode');
+                return { ok: true, value: await deps.panel.draft(str(args.id), args.mode) };
+            }
             case 'smart.start': {
+                const embedded = args.mode === 'panel';
+                if (embedded && !deps.panel)
+                    return fail('kvmflow/UNAVAILABLE', 'Panel recording unavailable');
+                const limit = args.maxInputs;
+                if (limit !== undefined && (!embedded || typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 40))
+                    return fail('kvmflow/INVALID_INPUT', 'AI 输入次数上限须为 1 到 40 的整数 / Expected 1–40 actions.');
+                if (args.planner !== undefined && (!embedded || !['native', 'single', 'auto'].includes(String(args.planner))))
+                    return fail('kvmflow/INVALID_INPUT', '请选择有效的录制模式 / Invalid recording mode.');
+                const native = embedded && args.planner !== 'single' && deps.panel.nativeAvailable();
+                if (args.planner === 'native' && !native)
+                    return fail('kvmflow/UNAVAILABLE', '当前 DSH 未提供 Agent Loop / DSH Agent Loop unavailable.');
+                if (embedded)
+                    await deps.panel.ready();
                 const device = deps.store.getDevice(str(args.deviceId));
                 const result = await deps.smart.start({
                     device,
@@ -193,6 +272,10 @@ export async function handleRpc(deps, endpoint, payload) {
                     routeHint: str(args.routeHint),
                     ...(str(args.expected) === undefined ? {} : { expected: str(args.expected) }),
                 });
+                if (embedded) {
+                    deps.panel.launch(result.session, typeof limit === 'number' ? limit : undefined, native, args.autoArrange === true);
+                    return { ok: true, value: { session: deps.smart.view(), recording: result.recording } };
+                }
                 return { ok: true, value: result };
             }
             case 'smart.status': {
@@ -228,7 +311,9 @@ export async function handleRpc(deps, endpoint, payload) {
                 const id = str(args.id);
                 if (id === undefined)
                     return fail('kvmflow/INVALID_INPUT', 'id is required');
-                return { ok: true, value: await deps.flows.view(id) };
+                const runId = str(args.runId);
+                const snapshot = runId && await deps.runner.runGraph(runId, id);
+                return { ok: true, value: snapshot || await deps.flows.view(id) };
             }
             case 'flow.publish':
                 return { ok: true, value: await deps.flows.publish(str(args.runId) ?? '') };
@@ -323,12 +408,17 @@ export async function handleRpc(deps, endpoint, payload) {
             case 'model.list': {
                 return { ok: true, value: await listAvailableModels(deps.ctx) };
             }
+            case 'model.describe': {
+                const choice = str(args.provider) && str(args.model) ? { provider: str(args.provider), model: str(args.model) } : undefined;
+                return { ok: true, value: await describeModel(deps.ctx, choice, AbortSignal.timeout(8000)) };
+            }
             case 'run.start': {
                 const vm = isRecord(args.visionModel) && typeof args.visionModel.provider === 'string' && typeof args.visionModel.model === 'string' && args.visionModel.provider !== '' && args.visionModel.model !== ''
                     ? { provider: args.visionModel.provider, model: args.visionModel.model }
                     : undefined;
                 const run = await deps.runner.start(str(args.workflowId) ?? '', str(args.deviceId), {
                     armBios: args.armBios !== false,
+                    autoHot: args.autoHot === true,
                     strictReplay: args.strictReplay === true, expected: str(args.expected),
                     ...(str(args.startNode) === undefined || str(args.startNode) === '' ? {} : { startNode: str(args.startNode) }),
                     ...(isRecord(args.inputs) ? { inputs: args.inputs } : {}),
@@ -336,9 +426,48 @@ export async function handleRpc(deps, endpoint, payload) {
                 });
                 return { ok: true, value: { run } };
             }
+            case 'run.repair.preview': {
+                const id = str(args.id);
+                if (!id)
+                    return fail('kvmflow/INVALID_INPUT', 'Run id required');
+                return { ok: true, value: await deps.runner.previewRepair(id, str(args.hint) ?? '') };
+            }
+            case 'run.repair.apply': {
+                const id = str(args.id) ?? '', pause = str(args.pause) ?? '';
+                const run = await deps.runner.applyRepair(id, pause, { ticket: str(args.ticket), workflowId: str(args.workflowId) });
+                return { ok: true, value: { run } };
+            }
+            case 'run.repair.save': {
+                const id = str(args.id), ticket = str(args.ticket);
+                if (!id || !ticket)
+                    return fail('kvmflow/INVALID_INPUT', 'Run id and proposal required');
+                return { ok: true, value: await deps.runner.saveRepair(id, ticket) };
+            }
+            case 'run.hot.ai':
+            case 'run.hot.stop':
+            case 'run.hot.edit':
+            case 'run.hot.preview':
+            case 'run.hot.apply': {
+                const id = str(args.id) ?? '', pause = str(args.pause) ?? '';
+                if (endpoint === 'run.hot.ai')
+                    return { ok: true, value: { run: await deps.runner.aiHot(id, pause, str(args.hint) ?? '') } };
+                if (endpoint === 'run.hot.stop')
+                    return { ok: true, value: { run: await deps.runner.stopAiHot(id, pause) } };
+                if (endpoint === 'run.hot.edit')
+                    return { ok: true, value: await deps.runner.editPaused(id, pause) };
+                if (endpoint === 'run.hot.preview')
+                    return { ok: true, value: await deps.runner.previewHot(id, pause, str(args.workflowId) ?? '') };
+                return { ok: true, value: { run: await deps.runner.applyHot(id, pause, str(args.ticket) ?? '') } };
+            }
             case 'run.get': {
                 const id = str(args.id);
-                const run = id === undefined ? await deps.runner.latestRun() : await deps.store.getRun(id);
+                const active = deps.runner.activeRun();
+                const run = id === undefined ? await deps.runner.latestRun() : active?.id === id ? active : await deps.store.getRun(id);
+                if (run?.awaiting?.kind === 'failure' && !run.awaiting.evidence && !run.awaiting.workflowId) {
+                    const evidence = await deps.store.failureShot(run);
+                    if (evidence)
+                        return { ok: true, value: { run: { ...run, awaiting: { ...run.awaiting, evidence } } } };
+                }
                 return { ok: true, value: { run: run ?? null } };
             }
             case 'run.lastInputs': {
@@ -402,15 +531,79 @@ export async function handleRpc(deps, endpoint, payload) {
             case 'history.clear': {
                 return { ok: true, value: { items: await deps.store.clearTextHistory() } };
             }
+            case 'mouse.mode': {
+                const id = str(args.deviceId);
+                if (!id || typeof args.absolute !== 'boolean')
+                    return fail('kvmflow/INVALID_INPUT', 'Device and mouse mode required.');
+                const device = deps.store.getDevice(id);
+                const target = device.driver === 'linkr' ? deps.sessionFor(device) : deps.clientFor(device);
+                if (!target.setMouseMode)
+                    return fail('kvmflow/UNSUPPORTED', 'Device has no mouse mode setting.');
+                const release = deps.recorder.controls.acquire(id, 'display');
+                try {
+                    await target.setMouseMode(args.absolute);
+                    return { ok: true, value: { deviceId: id, absolute: args.absolute } };
+                }
+                finally {
+                    release();
+                }
+            }
+            case 'video.set': {
+                const id = str(args.deviceId), key = str(args.key), value = str(args.value);
+                if (!id || !key || !value || args.confirmed !== true)
+                    return fail('kvmflow/INVALID_INPUT', 'Confirm the video setting for a specific device first.');
+                const device = deps.store.getDevice(id);
+                const target = device.driver === 'linkr' ? deps.sessionFor(device) : deps.clientFor(device);
+                if (!target.setVideo)
+                    return fail('kvmflow/UNSUPPORTED', 'Video settings unavailable.');
+                const release = deps.recorder.controls.acquire(id, 'display');
+                try {
+                    await target.setVideo(key, value);
+                    return { ok: true, value: { deviceId: id, key, value } };
+                }
+                finally {
+                    release();
+                }
+            }
+            case 'rtc.open':
+            case 'rtc.answer':
+            case 'rtc.keep':
+            case 'rtc.close': {
+                const device = deps.store.getDevice(str(args.deviceId));
+                const client = deps.clientFor(device);
+                if (!client.keepVideo || !client.closeVideo)
+                    return fail('kvmflow/UNSUPPORTED', 'Device does not provide video sessions');
+                if (endpoint === 'rtc.open' || endpoint === 'rtc.answer') {
+                    if (!client.openVideo || !client.answerVideo)
+                        return fail('kvmflow/UNSUPPORTED', 'Device does not provide a video offer');
+                    if (endpoint === 'rtc.open')
+                        return { ok: true, value: await client.openVideo() };
+                }
+                const id = str(args.id);
+                if (!id)
+                    return fail('kvmflow/INVALID_INPUT', 'Video session ID required');
+                if (endpoint === 'rtc.answer') {
+                    if (typeof args.sdp !== 'string' || !args.sdp.trim())
+                        return fail('kvmflow/INVALID_INPUT', 'Video answer required');
+                    await client.answerVideo(id, args.sdp);
+                }
+                else if (endpoint === 'rtc.keep')
+                    client.keepVideo(id);
+                else
+                    client.closeVideo(id);
+                return { ok: true, value: {} };
+            }
             case 'video.status': {
                 const device = deps.store.getDevice(str(args.deviceId));
-                const session = deps.sessionFor(device);
-                if (!str(device.username) || !device.password) {
+                const { protocol } = deviceFeatures(device);
+                if (protocol === 'janus' || protocol === 'mjpeg')
+                    return { ok: true, value: { available: true, protocol } };
+                if (!protocol) {
                     return { ok: true, value: { available: false, reason: 'no_web_credentials' } };
                 }
                 try {
-                    const info = await session.videoInfo();
-                    return { ok: true, value: { available: true, ...info } };
+                    const info = await deps.sessionFor(device).videoInfo();
+                    return { ok: true, value: { available: true, protocol, ...info } };
                 }
                 catch (error) {
                     return {
@@ -423,16 +616,51 @@ export async function handleRpc(deps, endpoint, payload) {
                     };
                 }
             }
+            case 'rtc.input':
+            case 'rtc.release':
+            case 'rtc.inputKeep':
+            case 'rtc.sent':
+            case 'rtc.detach': {
+                const channel = str(args.channel), deviceId = str(args.deviceId);
+                if (!deps.liveInput || !deviceId || !channel || deps.store.getDevice(deviceId).driver !== 'linkr')
+                    return fail('kvmflow/INVALID_INPUT', 'Invalid Linkr channel');
+                if (endpoint === 'rtc.detach')
+                    await deps.liveInput.close(channel, deviceId);
+                else if (endpoint === 'rtc.release')
+                    await deps.liveInput.release(channel, deviceId);
+                else if (endpoint === 'rtc.inputKeep')
+                    deps.liveInput.keep(channel, deviceId);
+                else if (endpoint === 'rtc.sent')
+                    deps.liveInput.ack(channel, deviceId, str(args.ticket) ?? '');
+                else {
+                    if (!Array.isArray(args.events))
+                        return fail('kvmflow/INVALID_INPUT', 'Missing input');
+                    return { ok: true, value: deps.liveInput.begin(channel, deviceId, args.events) };
+                }
+                return { ok: true, value: {} };
+            }
             case 'rtc.offer': {
                 const device = deps.store.getDevice(str(args.deviceId));
+                if (device.driver === 'nanokvm') {
+                    const client = deps.clientFor(device);
+                    if (!client.offerVideo || typeof args.offer !== 'string' || args.input)
+                        return fail('kvmflow/INVALID_INPUT', 'A receive-only offer is required.');
+                    deps.recorder.controls.assertIdle(device.id);
+                    return { ok: true, value: await client.offerVideo(args.offer) };
+                }
+                if (device.driver !== 'linkr')
+                    return fail('kvmflow/UNSUPPORTED', 'WHEP is only supported on Linkr');
                 const offer = str(args.offer);
                 if (offer === undefined)
                     return fail('kvmflow/INVALID_INPUT', 'offer is required');
                 if (!device.username || !device.password) {
                     return fail('kvmflow/NO_WEB_CREDENTIALS', 'this device has no Linkr web username/password, so real-time video is unavailable');
                 }
-                const answer = await deps.sessionFor(device).whep(offer);
-                return { ok: true, value: answer };
+                const answer = await deps.sessionFor(device).whep(offer, deps.offerSignal);
+                deps.offerSignal?.throwIfAborted();
+                const channel = args.input === true && /^m=application [1-9]/m.test(answer.answer)
+                    ? deps.liveInput?.open(device) : undefined;
+                return { ok: true, value: { ...answer, channel } };
             }
             case 'image.read': {
                 const path = str(args.path);
