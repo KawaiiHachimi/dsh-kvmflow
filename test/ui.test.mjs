@@ -58,15 +58,22 @@ let recentRuns = [];
 let smartSession = null;
 const hidEvents = [];
 const device = { id: 'dev-1', name: 'Linkr', driver: 'linkr', baseUrl: 'http://x', hasToken: true, hasWebCredentials: false, createdAt: 1, updatedAt: 1 };
+const panelDevices = [device];
+let hardware;
+let videoFails = false;
+let linkrAbsolute = true;
+let activeRecording;
+let waitingVideo;
 async function handle(method, params) {
   calls.push([method, params]);
   switch (method) {
-    case 'state': return { dataDir, settings: await store.getSettings(), devices: [device], defaultDeviceId: 'dev-1', recordings: await store.listRecordings(), workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}) };
+    case 'state': return { dataDir, nativePlanner: true, activeRecording, settings: await store.getSettings(), devices: panelDevices, defaultDeviceId: 'dev-1', recordings: await store.listRecordings(), workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}) };
     case 'flow.fork': return flows.fork(params.id);
     case 'record.get': {
       const recording = await store.getRecording(params.id);
       return { recording, candidates: keySteps(recording) };
     }
+    case 'record.draft': return {};
     case 'record.review': return { recording: review(await store.getRecording(params.id), params.ids) };
     case 'flow.catalog': return { nodes: flows.catalog() };
     case 'flow.get': return flows.view(params.id);
@@ -84,6 +91,20 @@ async function handle(method, params) {
       defaultModel: { provider: 'deepseek', model: 'deepseek-chat' },
     };
     case 'run.get': return { run: runRecords.get(params.id) ?? activeRun };
+    case 'run.repair.preview': return {ticket:'reviewed',reason:'Navigation collapsed',changes:[
+      {node:'Open',kind:'check',before:'Window and navigation',after:'Window visible'},
+      {node:'Select',kind:'prepare',before:'Apps',after:'最大化',previous:[{target:'展开侧栏'}],
+        stages:[{target:'最大化',context:'Preferences title bar',ready:'目标窗口已最大化',needed:'窗口未最大化',readyNext:0}]}]};
+    case 'run.repair.save': return {id:workflowId};
+    case 'run.repair.apply': return {run:{...activeRun,autoHot:true,awaiting:undefined,status:'running'}};
+    case 'run.hot.preview': return {ticket:'once',workflowId,view:await flows.view(workflowId),workflow:'Reviewed',entry:'begin',changes:[
+      {id:'begin',name:'Test step',before:{verify:{prompt:'Old result'}},after:{verify:{prompt:'New result'}}}]};
+    case 'run.hot.apply': return {run:activeRun};
+    case 'run.hot.ai':
+    case 'run.hot.stop': {
+      activeRun.awaiting.hot.ai=method==='run.hot.ai'?'pending':undefined;
+      return {run:{...activeRun}};
+    }
     case 'run.control': calls.push(['control', params]); return { run: activeRun };
     case 'run.delete': recentRuns = recentRuns.filter(entry => entry.id !== params.id); return { removed: params.id };
     case 'run.clear': { const n = recentRuns.length; recentRuns = []; return { removed: n }; }
@@ -95,7 +116,7 @@ async function handle(method, params) {
     case 'smart.start': {
       smartSession = {
         id: 'smart-ui', recordingId: 'rec-ui', recordingName: params.name ?? 'AI task', deviceId: params.deviceId,
-        goal: params.goal, expected: params.expected ?? '', status: 'running', createdAt: 1, updatedAt: 2,
+        goal: params.goal, expected: params.expected ?? '', status: 'running', createdAt: 1, updatedAt: 2, panelPhase: 'locate',
         log: [{ id: 'log-1', at: 1, kind: 'start', text: `目标：${params.goal}` }], pendingGuidance: 0,
       };
       return { session: smartSession, recording: { id: 'rec-ui', name: smartSession.recordingName, deviceId: params.deviceId, status: 'recording', mode: 'ai', events: [], steps: [] }, prompt: '请调用 kvmflow_smart_checkin 并按目标操作。' };
@@ -118,7 +139,22 @@ async function handle(method, params) {
     }
     case 'smart.clear': smartSession = null; return { ok: true };
     case 'device.probe': return { probe: { reachable: false, authenticated: false, video: false } };
-    case 'screen.snapshot': throw Object.assign(new Error('no signal'), { code: 'x' });
+    case 'device.capabilities': return { capabilities: hardware };
+    case 'rtc.open':
+      if (waitingVideo) return waitingVideo.promise;
+      if (videoFails) throw Error('Janus unavailable');
+      return { id: 'mock-video', offer: 'fixture' };
+    case 'rtc.offer':
+      if (videoFails === 'limited') throw Object.assign(Error('limited'),{code:'kvmflow/linkr/WHEP_RATE_LIMITED'});
+      if (videoFails) throw Error('WHEP unavailable');
+      return { answer: 'fixture',channel:params.input?'demo-channel':undefined, ...(params.deviceId==='nano-rtc'?{id:'pro-peer'}:{}) };
+    case 'mouse.mode': linkrAbsolute=params.absolute; return {deviceId:params.deviceId,absolute:linkrAbsolute};
+    case 'video.status': return {available:true,firmware:'1.6.0',absolute:linkrAbsolute,mouse:true,videoSettings:[{key:'quality',choices:['1','2','3'],current:'1'}]};
+    case 'rtc.input': return {ticket:'fixture',packets:[{data:[1,2,3]}]};
+    case 'screen.snapshot':
+      if (params.deviceId === 'dev-video') return { width: 200, height: 160, data: 'AQ==', mediaType: 'image/jpeg', bytes: 1, capturedAt: Date.now() };
+      if (params.deviceId === 'dev-gl') return { width: 960, height: 540, data: '', mediaType: 'image/jpeg', bytes: 0, capturedAt: Date.now() };
+      throw Object.assign(new Error('no signal'), { code: 'x' });
     default: return {};
   }
 }
@@ -128,7 +164,7 @@ g.fetch = async (_url, init) => {
     const value = await handle(body.method, body.params);
     return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, value }) };
   } catch (error) {
-    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: false, error: { code: 'kvmflow/x', message: error.message, details: error.issues ? { issues: error.issues } : {} } }) };
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: false, error: { code: error.code ?? 'kvmflow/x', message: error.message, details: error.issues ? { issues: error.issues } : {} } }) };
   }
 };
 
@@ -357,6 +393,26 @@ test('devices tab uses modals for add/edit and delete confirmation, and unifies 
   const addDialog = document.querySelector('[role="dialog"]');
   assert.ok(addDialog && addDialog.textContent.includes('添加 IP-KVM 设备'), 'add device modal opened');
   assert.ok(addDialog.textContent.includes('Radxa Linkr'), 'driver selector shown');
+  const driver = addDialog.querySelector('select[aria-label="设备类型"]');
+  await act(async () => {
+    driver.value = 'glkvm';
+    driver.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  });
+  assert.ok(addDialog.textContent.includes('设备证书'));
+  assert.equal(addDialog.querySelector('details.kvmflow-advanced').open,false);
+  await click(addDialog.querySelector('details.kvmflow-advanced summary'));
+  assert.ok(addDialog.querySelector('details.kvmflow-advanced').open);
+  assert.ok(addDialog.textContent.includes('读取指纹'));
+  assert.equal(addDialog.querySelectorAll('input[type=password]').length, 1);
+  assert.ok([...addDialog.querySelectorAll('input')].some(el => el.value === 'admin'));
+  assert.ok(!addDialog.textContent.includes('访问令牌'));
+  assert.ok(!calls.some(([method]) => method === 'device.certificate'), 'the operator chooses when to inspect a certificate');
+  await act(async () => {
+    driver.value = 'linkr';
+    driver.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  });
+  assert.ok(!addDialog.textContent.includes('设备证书'));
+  assert.ok(addDialog.textContent.includes('访问令牌'));
   await click(byText('.kvmflow-modal-foot button', '取消'));
   await settle(80);
   assert.equal(document.querySelector('[role="dialog"]'), null, 'add modal closed');
@@ -476,6 +532,39 @@ test('runs tab shows the run graph, trace and decision buttons', async () => {
   await click(byText('.kvmflow-modal-foot button', '清理'));
   await settle(150);
   assert.equal(recentRuns.length, 0, 'finished run deleted');
+});
+
+test('input log follows the latest row at either end even after the 80-row window fills', async () => {
+  await click(byText('[role="tab"]', '实时画面'));
+  const card = byText('.kvmflow-card', '键鼠操作日志');
+  const action = label => [...card.querySelectorAll('button')].find(b => b.textContent.trim() === label);
+  const preset = key => byText('.kvmflow-viewer button', key);
+  await click(action('清空'));
+  const first = preset('F2');
+  await act(async () => {
+    for (let i = 0; i < 81; i++) first.click();
+  });
+  await settle();
+  const list = card.querySelector('.kvmflow-log');
+  assert.equal(list.children.length, 80);
+  // JSDOM does not calculate the height of overflowing content.
+  Object.defineProperty(list, 'scrollHeight', { value: 1800 });
+  await click(preset('F12'));
+  assert.equal(list.scrollTop, 1800);
+  assert.match(list.lastElementChild.textContent, /shortcut F12/);
+  await click(action('切为倒序'));
+  assert.equal(list.scrollTop, 0);
+  assert.match(list.firstElementChild.textContent, /shortcut F12/);
+  list.scrollTop = 400;
+  await click(preset('Esc'));
+  assert.equal(list.scrollTop, 0);
+  assert.match(list.firstElementChild.textContent, /shortcut Escape/);
+  assert.equal(list.children.length, 80);
+  await click(action('切为正序'));
+  assert.equal(list.scrollTop, 1800);
+  assert.match(list.lastElementChild.textContent, /shortcut Escape/);
+  await click(action('清空'));
+  assert.equal(card.querySelector('.kvmflow-log'), null);
 });
 
 test('live tab: the + button adds a custom shortcut, which sends its chord and can be deleted', async () => {
@@ -598,14 +687,30 @@ test('live tab AI smart recording starts, guides, takes over/hands back, and sto
   await setField(nameInput, 'UI 智能录制');
   await setField(goalArea, '关闭自动更新');
   await setField(expectedArea, '系统设置显示自动更新已关闭');
+  const trial = byText('.kvmflow-card summary', '试跑限制');
+  assert.ok(trial);
+  const auto = byText('.kvmflow-card label','完成后自动智能编排').querySelector('input');
+  assert.equal(auto.checked,false);
+  await click(auto);
+  const native = trial.parentElement.querySelector('input[type=checkbox]');
+  assert.equal(native.checked,true);
+  await click(native);
+  assert.equal(native.checked,false);
+  await click(native);
+  await setField(trial.parentElement.querySelector('input[type=number]'), '2');
   await click(byText('.kvmflow-card button', '开始 AI 智能录制'));
   await settle(120);
   const startCall = calls.find(([method]) => method === 'smart.start');
   assert.ok(startCall, 'smart.start called');
+  assert.equal(startCall[1].mode, 'panel');
+  assert.equal(startCall[1].planner, 'auto');
+  assert.equal(startCall[1].autoArrange,true);
+  assert.equal(startCall[1].maxInputs, 2);
   assert.equal(startCall[1].goal, '关闭自动更新');
   assert.equal(startCall[1].expected, '系统设置显示自动更新已关闭');
   assert.ok(document.querySelector('.kvmflow-screen-overlay'), 'screen locked while AI drives');
   assert.ok(byText('.kvmflow-card', 'AI 执行中'));
+  assert.ok(byText('.kvmflow-smart-title', '定位控件'));
 
   const guideArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(input => (input.getAttribute('placeholder') ?? '').includes('告诉 AI'));
   await setField(guideArea, '不要登录 Apple ID');
@@ -662,9 +767,16 @@ test('reviewing two key steps can exclude a detour without discarding recording 
   const boxes = document.querySelectorAll('.kvmflow-rec input[type=checkbox]');
   assert.equal(boxes.length, 2);
   await click(boxes[0]);
-  await click(byText('button', '按选择生成草稿'));
+  assert.ok(!byText('button','按选择生成草稿'));
+  await click(byText('button', '智能编排工作流'));
+  assert.ok(calls.some(([method,args]) => method === 'record.draft' && args.mode==='smart'));
   assert.deepEqual(calls.find(([method]) => method === 'record.review')[1].ids, ['range-2-2']);
   assert.equal((await store.getRecording('rec-test')).events.length, 2);
+  const menu=document.querySelector('select[aria-label="更多生成方式"]');
+  assert.ok(byText('option','使用独立 DSH 会话生成'));
+  await act(async()=>{ menu.value='sequence';menu.dispatchEvent(new dom.window.Event('change',{bubbles:true})); });
+  await settle(120);
+  assert.ok(calls.some(([method,args]) => method==='record.draft'&&args.mode==='sequence'));
 });
 
 test('strict trials require a final condition, fixed versions open read-only and can be forked', async () => {
@@ -688,6 +800,461 @@ test('strict trials require a final condition, fixed versions open read-only and
   assert.ok(document.querySelector('.kf-run-form input[aria-label="最终画面条件"]'));
   assert.equal(document.querySelector('.kf-run-form select').disabled, true);
   assert.equal(byText('.kf-run-form button', '开始执行').disabled, true);
+});
+
+test('device capabilities select video, polling and on-demand actions without leaking options between devices', async t => {
+  let peer;
+  const nativePackets=[];
+  const original = g.RTCPeerConnection;
+  const gl = { ...device, id: 'dev-gl', driver: 'glkvm', name: 'Comet', hasWebCredentials: true, preview: 'snapshot' };
+  const linkr = { ...device, id: 'dev-video', hasWebCredentials: true };
+  panelDevices.push(gl, linkr);
+  hardware = { model: 'RM10', keyboard: false, mouse: true, absolute: false, snapshotWidths: [1280, 960],
+    videoSettings:[{key:'resolution',choices:['1280x720','1920x1080'],current:'1920x1080'}] };
+  t.after(() => {
+    g.RTCPeerConnection = original;
+    panelDevices.splice(1);
+    activeRun = null;
+    videoFails = false;
+  });
+  g.RTCPeerConnection = class {
+    constructor(){peer=this;}
+    createDataChannel(name,opts){
+      assert.equal(name,'chat');
+      assert.equal(opts.protocol,'binary');
+      assert.equal(opts.ordered,true);
+      return this.channel={readyState:'open',bufferedAmount:0,send:data=>nativePackets.push([...data]),close(){}};
+    }
+    iceGatheringState = 'complete';
+    async setRemoteDescription() {
+      this.connectionState='connected';
+      this.channel?.onopen();
+      this.ontrack({ track: { muted: false }, streams: [{}] });
+    }
+    async createOffer() { return { sdp: 'offer' }; }
+    async createAnswer() { return { sdp: 'answer' }; }
+    async setLocalDescription(value) { this.localDescription = value; }
+    addTransceiver() {}
+    close() {}
+  };
+  const select = async (selector, value) => {
+    const field = document.querySelector(selector);
+    assert.ok(field, selector);
+    await act(async () => {
+      field.value = value;
+      field.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    });
+    await settle(90);
+  };
+  const deviceMenu = 'select[aria-label="选择设备"]';
+  const mode = 'select[aria-label="预览方式"]';
+  const rate = 'select[aria-label="预览刷新频率"]';
+  const size = 'select[aria-label="单帧分辨率"]';
+  const glCalls = name => calls.filter(([method, args]) => method === name && args.deviceId === gl.id);
+  await click(byText('.kvmflow-head-right button', '刷新'));
+  await click(byText('[role="tab"]', '实时画面'));
+  assert.ok(document.querySelector(rate), 'token-only Linkr has a polling rate');
+  const firstControl = () => document.querySelector('.kvmflow-hardware select')?.getAttribute('aria-label');
+  assert.equal(firstControl(), '鼠标模式');
+  assert.ok(document.querySelector('select[aria-label="分辨率 / 刷新率"]').disabled);
+  assert.ok(document.querySelector('select[aria-label="视频画质"]').disabled);
+  assert.ok(byText('.kvmflow-hardware label','优先实时键鼠'));
+  assert.ok(document.querySelector(mode).disabled);
+  assert.ok(!calls.some(([name, args]) => name === 'rtc.offer' && args.deviceId === device.id));
+  await select(deviceMenu, gl.id);
+  assert.equal(firstControl(), '鼠标模式');
+  assert.equal(glCalls('rtc.open').length, 1);
+  assert.equal(document.querySelector('select[aria-label="视频分辨率"]').value,'1920x1080');
+  await select('select[aria-label="视频分辨率"]','1280x720');
+  await click(byText('.kvmflow-video-settings button','取消'));
+  assert.equal(glCalls('video.set').length,0);
+  assert.ok(document.querySelector('video.kvmflow-screen'));
+  assert.equal(document.querySelector(mode), null);
+  assert.equal(document.querySelector(rate), null);
+  assert.equal(document.querySelector(size), null);
+  assert.equal(byText('button', '识别屏幕文字'), undefined);
+  assert.ok(!document.body.textContent.includes('设备 OCR'));
+  assert.equal(document.querySelector('input[placeholder*="GLKVM"]').disabled, true);
+  assert.equal(glCalls('screen.snapshot').length, 0);
+  const area = document.querySelector('.kvmflow-screen-wrap');
+  await act(async () => {
+    for (const event of ['mousedown', 'mouseup']) area.dispatchEvent(new dom.window.MouseEvent(event, { bubbles: true }));
+  });
+  assert.equal(glCalls('screen.control').length, 0);
+  await click(byText('.kvmflow-card button', '暂停'));
+  assert.equal(glCalls('rtc.close').length, 1);
+  assert.equal(glCalls('screen.snapshot').length, 0);
+  await select(size, '960');
+  await click(byText('button', '获取单帧'));
+  assert.equal(glCalls('screen.snapshot').length, 1);
+  assert.equal(glCalls('screen.snapshot')[0][1].previewWidth, 960);
+  hardware = { ...hardware, keyboard: true, absolute: true, ocr: 'rknn' };
+  videoFails = true;
+  await click(byText('.kvmflow-card button', '继续'));
+  await settle(1250);
+  assert.equal(glCalls('screen.snapshot').length, 1, 'failed video does not start background polling');
+  assert.ok(byText('button', '识别屏幕文字'));
+  assert.equal(document.querySelector('input[placeholder*="GLKVM"]').disabled, false);
+  videoFails = false;
+  await click(byText('button', '重试视频'));
+  assert.ok(document.querySelector('video.kvmflow-screen'));
+  await select(deviceMenu, linkr.id);
+  assert.equal(document.querySelector('select[aria-label="视频分辨率"]'),null);
+  await select('select[aria-label="视频画质"]','2');
+  await click(byText('.kvmflow-video-settings button','应用到设备'));
+  assert.ok(calls.some(([name,args])=>name==='video.set' && args.deviceId===linkr.id && args.key==='quality' && args.value==='2' && args.confirmed));
+  assert.ok(document.querySelector(mode));
+  assert.ok(!document.querySelector(rate));
+  const snapshots=()=>calls.filter(([name,args])=>name==='screen.snapshot'&&args.deviceId===linkr.id).length;
+  const stream=document.querySelector('video.kvmflow-screen');
+  assert.ok(stream);
+  assert.ok(byText('.kvmflow-card','WebRTC · DataChannel'));
+  assert.ok(byText('.kvmflow-hardware .kvmflow-card-title','Linkr · 1.6.0'));
+  assert.equal(byText('.kvmflow-hardware','设备状态'),undefined);
+  assert.equal(byText('.kvmflow-hardware','固件'),undefined);
+  assert.equal(document.querySelector('select[aria-label="分辨率 / 刷新率"]').disabled,false,'missing EDID value does not remove the menu');
+  const beforeLive=calls.length;
+  await click(byText('.kvmflow-viewer button','Ctrl+Alt+Del'));
+  await settle(100);
+  assert.deepEqual(nativePackets,[[1,2,3]]);
+  assert.deepEqual(calls.slice(beforeLive).filter(([name])=>['rtc.input','rtc.sent','screen.control'].includes(name)).map(([name])=>name),['rtc.input','rtc.sent']);
+  await act(async()=>{peer.connectionState='disconnected';peer.onconnectionstatechange();});
+  assert.ok(byText('span','正在恢复视频'));
+  await act(async()=>{peer.connectionState='connected';peer.onconnectionstatechange();});
+  assert.equal(document.querySelector('video.kvmflow-screen'),stream);
+  assert.equal(snapshots(),0);
+  await click(byText('.kvmflow-viewer button','截图'));
+  assert.equal(snapshots(),1);
+  assert.ok(document.querySelector('[role=dialog] img[alt="当前画面截图"]'));
+  await click(document.querySelector('[role=dialog] .kvmflow-modal-head button'));
+  assert.equal(document.querySelector('video.kvmflow-screen'),stream);
+  assert.equal(byText('button', '识别屏幕文字'), undefined);
+  await select(mode, 'snapshot');
+  assert.ok(calls.some(([name,args])=>name==='rtc.detach'&&args.channel==='demo-channel'));
+  assert.ok(document.querySelector(rate));
+  assert.ok(calls.some(([name, args]) => name === 'screen.snapshot' && args.deviceId === linkr.id));
+  await select(rate,'2000');
+  const beforeInput=snapshots();
+  await click(byText('.kvmflow-viewer button','Ctrl+Alt+Del'));
+  await settle(140);
+  assert.equal(snapshots(),beforeInput+1,'one prompt refresh after HID without waiting two seconds');
+
+  activeRun = { id: 'gl-run', deviceId: gl.id, status: 'running', workflowName: 'Fixture', steps: [], trace: [], log: [], createdAt: Date.now() };
+  await click(byText('.kvmflow-head-right button', '刷新'));
+  await click(byText('[role="tab"]', '执行'));
+  await settle(1650);
+  assert.ok(document.querySelector('video.kvmflow-preview'));
+  assert.equal(glCalls('screen.snapshot').length, 1, 'run monitoring shares the WebRTC-only policy');
+  const before = glCalls('rtc.open').length;
+  activeRun = { ...activeRun, status: 'succeeded' };
+  await settle(1300);
+  assert.ok(!document.querySelector('video.kvmflow-preview'));
+  assert.equal(glCalls('rtc.open').length, before);
+  assert.equal(glCalls('screen.snapshot').length, 1, 'history does not wake the device');
+});
+
+test('late Janus offers close on switch, recording controls follow the owner and only Linkr falls back to polling', async t => {
+  const prior = g.RTCPeerConnection;
+  const gl = { ...device, id: 'gl-delayed', driver: 'glkvm', hasWebCredentials: true, name: 'Comet' };
+  const linkr = { ...device, id: 'whep-delayed', hasWebCredentials: true };
+  panelDevices.push(gl, linkr);
+  t.after(() => {
+    g.RTCPeerConnection = prior;
+    panelDevices.splice(1);
+    videoFails = false;
+    activeRecording = waitingVideo = undefined;
+  });
+  g.RTCPeerConnection = class {
+    iceGatheringState = 'complete';
+    async createOffer() { return { sdp: 'offer' }; }
+    async setLocalDescription(value) { this.localDescription = value; }
+    addTransceiver() {}
+    close() {}
+  };
+  const changeDevice = async id => {
+    const select = document.querySelector('select[aria-label="选择设备"]');
+    await act(async () => {
+      select.value = id;
+      select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    });
+    await settle(100);
+  };
+  activeRecording = { id: 'demo-manual', deviceId: device.id, name: 'Recording fixture', mode: 'manual', stepCount: 0, eventCount: 0 };
+  await click(byText('.kvmflow-head-right button', '刷新'));
+  await click(byText('[role="tab"]', '实时画面'));
+  waitingVideo = Promise.withResolvers();
+  await changeDevice(gl.id);
+  assert.ok(byText('button', '切回录制设备'));
+  assert.ok(!byText('button', '停止录制'));
+  assert.ok(calls.some(([name, args]) => name === 'rtc.open' && args.deviceId === gl.id));
+  await click(byText('button', '切回录制设备'));
+  assert.ok(byText('button', '停止录制'));
+  waitingVideo.resolve({ id: 'late-offer', offer: 'unused' });
+  await settle();
+  assert.ok(calls.some(([name, args]) => name === 'rtc.close' && args.id === 'late-offer' && args.deviceId === gl.id));
+  assert.ok(!calls.some(([name, args]) => name === 'screen.snapshot' && args.deviceId === gl.id));
+  videoFails = true;
+  await changeDevice(linkr.id);
+  assert.ok(calls.some(([name, args]) => name === 'rtc.offer' && args.deviceId === linkr.id));
+  assert.ok(calls.some(([name, args]) => name === 'screen.snapshot' && args.deviceId === linkr.id));
+  assert.ok(document.querySelector('select[aria-label="预览刷新频率"]'));
+  assert.match(document.querySelector('select[aria-label="预览方式"]').selectedOptions[0].textContent,/截图轮询/);
+});
+
+test('Linkr WebRTC video and DataChannel input survive internal tab switches', async t => {
+  const prior = g.RTCPeerConnection;
+  const nativePackets = [];
+  const peers = [];
+  let channelClosed = 0;
+  const linkr = { ...device, id: 'keepalive-linkr', name: 'Linkr keepalive', hasWebCredentials: true };
+  panelDevices.push(linkr);
+  t.after(() => {
+    g.RTCPeerConnection = prior;
+    panelDevices.pop();
+    activeRecording = undefined;
+    videoFails = false;
+  });
+  g.RTCPeerConnection = class {
+    constructor() { peers.push(this); }
+    addTransceiver() {}
+    createDataChannel() {
+      return this.channel = {
+        readyState: 'open', bufferedAmount: 0,
+        send: data => nativePackets.push([...data]),
+        close() { channelClosed++; this.readyState = 'closed'; },
+      };
+    }
+    iceGatheringState = 'complete';
+    async createOffer() { return { sdp: 'offer' }; }
+    async setLocalDescription(value) { this.localDescription = value; }
+    async setRemoteDescription() {
+      this.connectionState = 'connected';
+      this.channel?.onopen?.();
+      this.ontrack?.({ track: { muted: false }, streams: [{}] });
+    }
+    close() { this.closed = true; }
+  };
+  const select = async (selector, value) => {
+    const field = document.querySelector(selector);
+    assert.ok(field, selector);
+    await act(async () => {
+      field.value = value;
+      field.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    });
+    await settle(120);
+  };
+  await click(byText('.kvmflow-head-right button', '刷新'));
+  await click(byText('[role="tab"]', '实时画面'));
+  await select('select[aria-label="选择设备"]', linkr.id);
+  await settle(200);
+
+  const screen = document.querySelector('video.kvmflow-screen');
+  assert.ok(screen, 'Linkr video is live');
+  assert.ok(byText('.kvmflow-card', 'WebRTC · DataChannel'), 'official data channel is used for input');
+  const peer = peers.at(-1);
+  await click(byText('.kvmflow-viewer button', 'Ctrl+Alt+Del'));
+  await settle(100);
+  assert.deepEqual(nativePackets, [[1, 2, 3]]);
+  const offers = calls.filter(([name, args]) => name === 'rtc.offer' && args.deviceId === linkr.id).length;
+  const before = calls.length;
+
+  // Switching to another internal tab hides the live pane but keeps it mounted
+  // and leaves the negotiated WebRTC peer and data channel untouched.
+  await click(byText('[role="tab"]', '工作流'));
+  await settle(200);
+  assert.equal(document.querySelector('video.kvmflow-screen'), screen, 'same live video node remains mounted while hidden');
+  assert.equal(peer.closed, undefined, 'peer connection was not closed');
+  assert.equal(channelClosed, 0, 'data channel was not closed');
+  assert.ok(!calls.slice(before).some(([name, args]) => ['rtc.offer', 'rtc.close', 'rtc.detach'].includes(name) && args && args.deviceId === linkr.id), 'no reconnect or detach happened on tab switch');
+  assert.ok(!calls.slice(before).some(([name]) => name === 'screen.snapshot'), 'no JPEG fallback polling starts while retained');
+
+  await click(byText('[role="tab"]', '实时画面'));
+  await settle(200);
+  assert.equal(document.querySelector('video.kvmflow-screen'), screen, 'the same screen is shown immediately on return');
+  assert.equal(calls.filter(([name, args]) => name === 'rtc.offer' && args.deviceId === linkr.id).length, offers, 'returning reused the existing negotiation');
+  await click(byText('.kvmflow-viewer button', 'Ctrl+Alt+Del'));
+  await settle(100);
+  assert.equal(nativePackets.length, 2, 'input still goes through the same data channel after returning');
+  assert.deepEqual(nativePackets[1], [1, 2, 3]);
+
+  activeRun = {id:'linkr-monitor',deviceId:linkr.id,status:'running',workflowName:'Demo',steps:[],trace:[],log:[],createdAt:Date.now()};
+  t.after(()=>{activeRun=null;});
+  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(byText('[role="tab"]','执行'));
+  await settle(120);
+  assert.ok(screen.srcObject);
+  assert.equal(document.querySelector('video.kvmflow-preview')?.srcObject,screen.srcObject);
+  assert.equal(calls.filter(([name,args])=>name==='rtc.offer' && args.deviceId===linkr.id).length,offers);
+  activeRun=null;
+  await click(byText('[role="tab"]','实时画面'));
+  await click(byText('.kvmflow-head-right button','刷新'));
+
+  const mode = 'select[aria-label="预览方式"]';
+  const toggle=()=>byText('.kvmflow-hardware label','优先实时键鼠').querySelector('input');
+  await select(mode,'snapshot');
+  assert.ok(toggle().checked);
+  assert.ok(byText('.kvmflow-hardware','公开 API · HTTP'));
+  videoFails='limited';
+  const start=calls.length;
+  await select(mode,'video');
+  const requests=()=>calls.slice(start).filter(([name,args])=>name==='rtc.offer' && args.deviceId===linkr.id);
+  assert.equal(requests().length,1,'throttling is not a channel incompatibility');
+  assert.match(document.querySelector(mode).selectedOptions[0].textContent,/截图轮询（临时）/);
+  assert.ok(byText('.kvmflow-notice','稍后自动重试'));
+  assert.ok(toggle().checked);
+  videoFails=false;
+  await settle(8200);
+  await settle(100);
+  assert.equal(requests().length,2);
+  assert.ok(requests().every(([,args])=>args.input));
+  assert.equal(document.querySelector(mode).value,'video');
+  assert.ok(byText('.kvmflow-card','WebRTC · DataChannel'));
+  assert.equal(document.querySelector('select[aria-label="预览刷新频率"]'),null);
+  assert.ok(!calls.slice(start).some(([name,args])=>name==='device.update'&&args.preview==='snapshot'));
+  await act(async()=>peers.at(-1).channel.onclose());
+  assert.ok(toggle().checked);
+  assert.ok(byText('.kvmflow-hardware','正在自动重连'));
+  await settle(1400);
+  await settle(90);
+  assert.ok(byText('.kvmflow-hardware','WebRTC · DataChannel'));
+  await click(toggle());
+  assert.equal(toggle().checked,false);
+  assert.equal(window.localStorage.getItem('kvmflow.linkrInput.'+linkr.id),'http');
+  await click(toggle());
+  assert.ok(byText('.kvmflow-hardware','WebRTC · DataChannel'));
+
+  const mouseMode='select[aria-label="鼠标模式"]';
+  await select(mouseMode,'relative');
+  assert.equal(document.querySelector(mouseMode).value,'relative');
+  assert.ok(byText('.kvmflow-hardware','WebRTC · DataChannel'));
+  const area=document.querySelector('.kvmflow-screen-wrap');
+  const mouse=(type,dx=0,dy=0)=>{
+    const event=new dom.window.MouseEvent(type,{bubbles:true,button:0,cancelable:true});
+    Object.defineProperties(event,{movementX:{value:dx},movementY:{value:dy}});
+    area.dispatchEvent(event);
+  };
+  const offset=calls.length;
+  const sent=()=>calls.slice(offset).filter(([method])=>method==='rtc.input').flatMap(([,args])=>args.events);
+  await act(async()=>{mouse('mousedown');mouse('mouseup');});
+  assert.deepEqual(sent(),[],'the activation click is local only');
+  await act(async()=>{
+    mouse('mousemove',6,-4); mouse('mousemove',3,2);
+    mouse('mousedown');mouse('mouseup');
+  });
+  await settle();
+  assert.deepEqual(sent(),[['mouse_rel',0,9,-2,0,0],['mouse_rel',1,0,0,0,0],['mouse_rel',0,0,0,0,0]]);
+  await act(async()=>{
+    area.dispatchEvent(new dom.window.KeyboardEvent('keydown',{bubbles:true,code:'Escape'}));
+    mouse('mousemove',5,8);
+  });
+  await settle();
+  assert.equal(sent().length,3);
+  await select(mouseMode,'absolute');
+  assert.equal(document.querySelector(mouseMode).value,'absolute');
+  assert.ok(!calls.slice(offset).some(([method])=>method==='screen.control'));
+});
+
+test('NanoKVM Pro uses authenticated MJPEG even without WebRTC and keeps unrelated hardware controls hidden',async t=>{
+  const pro={id:'nano-demo',name:'Pro demo',driver:'nanokvm',baseUrl:'https://pro.invalid',hasWebCredentials:true,hasToken:false,preview:'snapshot'};
+  panelDevices.push(pro);
+  const oldHardware=hardware;
+  hardware={model:'NanoKVM Pro',firmware:'1.2.15',imageVersion:'v1.0.15',hidMode:'normal',captureEnabled:true,keyboard:true,mouse:true,absolute:true};
+  t.after(()=>{panelDevices.splice(1);hardware=oldHardware;});
+  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(byText('[role="tab"]','实时画面'));
+  const offset=calls.length;
+  const selector=document.querySelector('select[aria-label="选择设备"]');
+  await act(async()=>{selector.value=pro.id;selector.dispatchEvent(new dom.window.Event('change',{bubbles:true}));});
+  await settle(120);
+  const img=document.querySelector('.kvmflow-screen-wrap img');
+  assert.ok(img);
+  assert.equal(new URL(img.src).pathname,'/kvmflow/mjpeg');
+  assert.equal(document.querySelector('select[aria-label="预览方式"]'),null);
+  assert.equal(document.querySelector('select[aria-label="预览刷新频率"]'),null);
+  assert.equal(new URL(img.src).searchParams.get('deviceId'),pro.id);
+  assert.ok(!img.src.includes('pro.invalid'));
+  assert.ok(byText('.kvmflow-card','WebSocket · USB HID'));
+  assert.equal(byText('.kvmflow-card','Linkr 设备状态'),undefined);
+  assert.equal(byText('button','识别屏幕文字'),undefined);
+  assert.ok(!calls.slice(offset).some(([method,p])=>p?.deviceId===pro.id && ['rtc.open','rtc.offer','screen.snapshot','video.status'].includes(method)));
+  await act(async()=>{img.dispatchEvent(new dom.window.Event('load'));});
+  await settle();
+  assert.ok(byText('.kvmflow-screen-status','MJPEG'));
+  const mode=document.querySelector('select[aria-label="鼠标模式"]');
+  assert.equal(document.querySelector('.kvmflow-hardware select'),mode);
+  const setMode=value=>act(async()=>{
+    mode.value=value;
+    mode.dispatchEvent(new dom.window.Event('change',{bubbles:true}));
+  });
+  await setMode('relative');
+  assert.equal(mode.value,'relative');
+  assert.equal(window.localStorage.getItem('kvmflow.mouseMode.'+pro.id),'relative');
+  assert.ok(!calls.slice(offset).some(([method])=>method==='mouse.mode'));
+  await setMode('absolute');
+  await click(byText('.kvmflow-viewer button','暂停'));
+  assert.equal(document.querySelector('.kvmflow-screen-wrap img'),null);
+  assert.equal(img.hasAttribute('src'),false,'pause cancels the multipart HTTP request even when the detached element is retained');
+  await click(byText('[role="tab"]','设备'));
+  await click(byText('.kvmflow-card button','添加设备'));
+  const dialog=document.querySelector('[role="dialog"]');
+  const driver=dialog.querySelector('select[aria-label="设备类型"]');
+  await act(async()=>{driver.value='nanokvm';driver.dispatchEvent(new dom.window.Event('change',{bubbles:true}));});
+  assert.ok(dialog.textContent.includes('设备证书'));
+  assert.ok(!dialog.textContent.includes('访问令牌'));
+  await click(byText('[role="dialog"] button','取消'));
+});
+
+test('Nano uses H.264 without Linkr input, shares MJPEG for recording, and falls back without polling', async t=>{
+  const pro={id:'nano-rtc',name:'RTC demo',driver:'nanokvm',baseUrl:'https://pro.invalid',hasWebCredentials:true,preview:'snapshot'};
+  const prior=g.RTCPeerConnection, previous=hardware;
+  panelDevices.push(pro);
+  hardware={model:'NanoKVM Pro',keyboard:true,mouse:true,absolute:true,videoSettings:[
+    {key:'quality',choices:['60','80']},{key:'bitrate',choices:['0','1000','3000','5000','10000'],range:{min:1000,max:20000}},{key:'edid',choices:['E54-1080P60FPS','E18-4K30FPS'],current:'E18-4K30FPS'}]};
+  t.after(()=>{panelDevices.splice(1);hardware=previous;activeRecording=undefined;videoFails=false;g.RTCPeerConnection=prior;});
+  g.RTCPeerConnection=class {
+    iceGatheringState='complete';
+    addTransceiver(){}
+    async createOffer(){return {sdp:'offer'};}
+    async setLocalDescription(local){this.localDescription=local;}
+    async setRemoteDescription(){this.ontrack({track:{muted:false},streams:[{}]});}
+    close(){}
+  };
+  const change=async(label,value)=>{
+    const field=document.querySelector('select[aria-label="'+label+'"]');
+    await act(async()=>{field.value=value;field.dispatchEvent(new dom.window.Event('change',{bubbles:true}));});
+    await settle(90);
+  };
+  const refresh=()=>click(byText('.kvmflow-head-right button','刷新'));
+  await refresh();
+  await click(byText('[role="tab"]','实时画面'));
+  await change('选择设备',pro.id);
+  const seen=method=>calls.filter(([name,args])=>name===method && args.deviceId===pro.id);
+  assert.equal(seen('rtc.offer')[0][1].input,false);
+  assert.ok(document.querySelector('video.kvmflow-screen'));
+  assert.ok(document.querySelector('select[aria-label="视频画质"]').textContent.includes('中 · 3 Mbps'));
+  assert.ok(document.querySelector('select[aria-label="视频画质"]').textContent.includes('无损 · 10 Mbps'));
+  await change('视频画质','manual');
+  assert.equal(document.querySelector('input[aria-label="自定义视频画质"]').max,'20000');
+  assert.ok(byText('.kvmflow-video-settings button','应用到设备').disabled);
+  await click(byText('.kvmflow-video-settings button','取消'));
+  assert.equal(document.querySelector('select[aria-label="JPEG 画质"]'),null);
+  assert.ok(document.querySelector('select[aria-label="分辨率 / 刷新率"]').textContent.includes('1920 × 1080 · 60 Hz'));
+  await change('分辨率 / 刷新率','E54-1080P60FPS');
+  assert.ok(document.querySelector('.kvmflow-video-settings').textContent.includes('短暂黑屏'));
+  assert.equal(seen('video.set').length,0);
+  activeRecording={id:'fixture',deviceId:pro.id,name:'Demo',mode:'manual',stepCount:0,eventCount:0};
+  await refresh();
+  assert.equal(seen('rtc.close')[0][1].id,'pro-peer');
+  assert.ok(document.querySelector('.kvmflow-screen-wrap img'));
+  assert.ok(document.querySelector('select[aria-label="JPEG 画质"]').disabled);
+  activeRecording=undefined;
+  videoFails=true;
+  await refresh();
+  await settle(120);
+  assert.ok(document.querySelector('.kvmflow-screen-wrap img'));
+  assert.ok(document.querySelector('.kvmflow-video-settings').textContent.includes('已切换到 MJPEG'));
+  assert.equal(seen('screen.snapshot').length,0);
+  assert.equal(seen('video.set').length,0);
 });
 
 test('no React errors were logged', async () => {

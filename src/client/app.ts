@@ -6,6 +6,10 @@
  * `/kvmflow` RPC channel.
  */
 import type { FlowUi } from './flow/types';
+import { useDevicePreview } from './preview';
+import { VideoSettings } from './video-settings';
+import { useRelativeMouse } from './relative-mouse';
+import { hardwareNames } from '../shared/hardware';
 import { solarIcons } from './solar-icons';
 
 /**
@@ -167,8 +171,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-smart-entry.guidance .kvmflow-smart-entry-kind, .kvmflow-smart-entry.takeover .kvmflow-smart-entry-kind { color: var(--dsw-alias-brand-primary); }
 .kvmflow-smart-entry.failed .kvmflow-smart-entry-kind { color: var(--dsw-alias-state-error-primary); }
 .kvmflow-smart-entry-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.kvmflow-screen-overlay { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 18px; text-align: center; color: #fff; background: color-mix(in srgb, #000 48%, transparent); pointer-events: auto; }
-.kvmflow-screen-overlay-title { font-size: 13px; font-weight: 650; }
+.kvmflow-screen-overlay { position: absolute; inset: 0; z-index: 5; display: flex; align-items: flex-start; justify-content: flex-end; padding: 12px; pointer-events: auto; }
+.kvmflow-screen-overlay-title { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 8px; color: #fff; background: rgba(15,23,42,.82); font-size: 12px; font-weight: 550; }
 .kvmflow-screen-badge { position: absolute; z-index: 4; top: 8px; right: 8px; pointer-events: none; }
 .kvmflow-events { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; max-height: 460px; overflow: auto; }
 .kvmflow-event-row { display: grid; grid-template-columns: 58px 68px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 4px 8px; border-bottom: 1px solid var(--dsw-alias-border-l1); font-size: 11.5px; }
@@ -187,6 +191,11 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; font-size: 12px; }
 .kvmflow-kv dt { color: var(--dsw-alias-label-secondary); }
 .kvmflow-kv dd { margin: 0; }
+.kvmflow-hardware .kvmflow-kv { align-items: center; }
+.kvmflow-video-settings { padding-bottom: 4px; margin-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.kvmflow-video-settings dl { align-items: center; gap: 6px 10px; margin: 6px 0; }
+.kvmflow-video-settings select { width: 100%; min-width: 0; font-size: 12px; }
+.kvmflow-video-settings .kvmflow-actions { margin-top: 6px; }
 .kvmflow-device { border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-sm, 8px); padding: 11px 13px; display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; background: var(--dsw-alias-bg-layer-1); flex-wrap: wrap; min-width: 0; }
 .kvmflow-device > div:first-child { min-width: 0; flex: 1 1 160px; }
 .kvmflow-device.kvmflow-run-item { display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 9px 11px; min-width: 0; max-width: 100%; overflow: hidden; }
@@ -238,6 +247,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-card-title-main { display: inline-flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
 .kvmflow-card-title-main > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kvmflow-card-title > .kvmflow-actions { flex: none; flex-wrap: nowrap; }
+.kvmflow-viewer .kvmflow-card-title, .kvmflow-viewer .kvmflow-card-title > .kvmflow-actions { flex-wrap: wrap; max-width: 100%; }
+.kvmflow-advanced > summary { cursor: pointer; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.kvmflow-advanced[open] > summary { margin-bottom: 8px; }
 .kvmflow-card-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--dsw-alias-label-secondary); }
 .kvmflow-notice-msg { display: inline-flex; align-items: flex-start; gap: 8px; }
 .kvmflow-notice-msg > .kvmflow-glyph { margin-top: 2px; }
@@ -702,7 +714,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         }
         const contentLuma = count === 0 ? 0 : sum / count;
         // An all-black frame would otherwise trim to a false 40% box.
-        if (contentLuma < 12) return undefined;
+        if (contentLuma < 12) return null; // No usable frame yet. Preserve the last mapping.
         const mapping = {
           left: left / width,
           top: top / height,
@@ -720,24 +732,6 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       } catch (error) {
         return undefined;
       }
-    }
-
-    /** Resolve once the local description carries its candidates, or after a bounded wait. */
-    function waitForIce(pc: any, timeoutMs = 1500): Promise<void> {
-      return new Promise(resolve => {
-        if (pc.iceGatheringState === 'complete') { resolve(); return; }
-        let settled = false;
-        const done = (): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (typeof pc.removeEventListener === 'function') pc.removeEventListener('icegatheringstatechange', check);
-          resolve();
-        };
-        const check = (): void => { if (pc.iceGatheringState === 'complete') done(); };
-        const timer = setTimeout(done, timeoutMs);
-        if (typeof pc.addEventListener === 'function') pc.addEventListener('icegatheringstatechange', check);
-      });
     }
 
     function formatTime(at?: number): string {
@@ -761,6 +755,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 
     function smartStatusLabel(t: (zh: string, en: string) => string, status?: string): { label: string; tone: string } {
       switch (status) {
+        case 'waiting': return { label: t('等待会话接入', 'Waiting for session'), tone: 'warn' };
         case 'running': return { label: t('AI 执行中', 'AI running'), tone: 'brand' };
         case 'blocked': return { label: t('AI 等待帮助', 'AI blocked'), tone: 'warn' };
         case 'human': return { label: t('人工接管中', 'Manual takeover'), tone: 'warn' };
@@ -951,6 +946,29 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       return h(Pill, { tone: statusTone(status), status }, label);
     }
 
+    const arranging = (status: any) => ['evidence', 'planning', 'validating'].includes(status?.phase);
+    function ArrangementSummary({ status, t }: any): any {
+      if (!status) return null;
+      const title = ({
+        evidence: t('整理已选步骤与画面', 'Preparing selected evidence'),
+        planning: t('分析操作意图与条件分支', 'Planning steps and branches'),
+        validating: t('校验工作流', 'Validating workflow'),
+        review: t('请先审阅关键步骤', 'Review key steps first'),
+        failed: t('编排未完成', 'Draft not created'),
+        ready: t('工作流草稿已生成', 'Workflow draft ready'),
+      } as Record<string, string>)[status.phase];
+      return h('div', { className: cn('kvmflow-smart-banner', status.phase === 'ready' ? 'ok' : arranging(status) ? '' : 'warn'), role: 'status' },
+        h('strong', null, title, status.phase === 'evidence' && status.total ? ` · ${status.completed ?? 0}/${status.total}` : ''),
+        status.phase === 'review' ? t('存在接管、试错或未确认的结果。请核对勾选范围。', 'Check the selected range for handoffs, detours or uncertain results.') : null,
+        status.phase === 'failed' ? t('原录制已保留，可重试或在更多选项中按原始顺序生成。', 'The recording is safe. Retry or choose sequential generation under More.') : null,
+        status.phase !== 'ready' ? null : h('div', { className: 'kvmflow-col' },
+          h('span', null, t(`已选 ${status.total} 步 → ${status.steps} 个关键步骤 · ${status.checks} 个条件判断 · ${status.parameters} 个参数`,
+            `${status.total} selected → ${status.steps} key steps · ${status.checks} checks · ${status.parameters} inputs`)),
+          status.branches?.length ? h('span', null, status.branches.join(' · ')) : null,
+          status.pending ? h('strong', null, t(`${status.pending} 处候选分支或疑问需人工确认`, `${status.pending} suggestions require operator review`)) : null,
+          h('span', { className: 'kvmflow-hint' }, t('尚未执行。请审阅草稿后再试跑。', 'Not executed. Review before a trial.'))));
+    }
+
     function ObservationSummary({ stats, t }: any): any {
       if (!stats) return null;
       const seconds = (value: number) => (value / 1000).toFixed(1) + 's';
@@ -965,9 +983,18 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             `${stats.localSamples} local samples · ${stats.duplicates} duplicates omitted · ${stats.cacheHits} cache hits`)),
           h('span', null, t(`截图耗时 ${seconds(stats.captureMs)} · 等待 ${seconds(stats.waitMs)} · 模型 ${seconds(stats.modelMs)}`,
             `Capture ${seconds(stats.captureMs)} · wait ${seconds(stats.waitMs)} · model ${seconds(stats.modelMs)}`)),
+          stats.pendingSince ? h('span', null, t('等待视觉模型', 'Waiting for vision') + ' · ' + seconds(Date.now() - stats.pendingSince)) : null,
+          stats.nativeRequests || stats.plannerFallbacks ? h('span', null,
+            t(`Agent Loop 请求 ${stats.nativeRequests} · 切回单帧 ${stats.plannerFallbacks} 次`, `Agent Loop requests ${stats.nativeRequests} · single-frame fallbacks ${stats.plannerFallbacks}`)) : null,
+          stats.ocrChecks ? h('span', null, t(`设备 OCR ${stats.ocrChecks} 次 · 暂缓判断 ${stats.ocrDeferred} 次`,
+            `${stats.ocrChecks} device OCR reads · ${stats.ocrDeferred} checks deferred`)) : null,
           stats.pixelChecks ? h('span', null, t(`像素比较 ${stats.pixelChecks} · 近似匹配 ${stats.noiseMatches} · 暂缓复核 ${stats.deferredChecks} · 回退 ${stats.pixelFallbacks} · ${stats.pixelMs} ms`,
             `${stats.pixelChecks} pixel checks · ${stats.noiseMatches} near matches · ${stats.deferredChecks} polls deferred · ${stats.pixelFallbacks} fallbacks · ${stats.pixelMs} ms`)) : null,
           stats.modelRequests ? h('span', null, t(`视觉模型 Token ${tokens}，不含 DSH 对话`, `Vision tokens ${tokens}, excluding DSH chat`)) : null,
+          stats.cacheReadTokens || stats.cacheWriteTokens ? h('span', null,
+            t(`缓存读取 ${stats.cacheReadTokens} · 写入 ${stats.cacheWriteTokens} Token`, `Cache read ${stats.cacheReadTokens} · write ${stats.cacheWriteTokens} tokens`)) : null,
+          stats.pricedImages ? h('span', null, t(`图片估算 ${stats.estimatedImageTokens} Token（${stats.pricedImages} 张，不另计入总量）`,
+            `Image estimate ${stats.estimatedImageTokens} tokens across ${stats.pricedImages} images, not added to total`)) : null,
         ),
       );
     }
@@ -1068,17 +1095,13 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       return [
         `请使用 KVMFlow 工具把录制 ${info?.id} 整理成可审阅的工作流草稿。`,
         '',
-        '步骤：',
-        '1. 调用 kvmflow_flow_catalog 了解节点类型和自愈机制；先用 kvmflow_record_get 查看事件、步骤和 ai 上下文，仅在需要截图时传 includeImages:true 和具体 stepIds。',
-        '2. 仅根据已审阅步骤生成草稿。按状态变化合并操作，保留已选路线，不得补回跳过的序号。用 kvmflow_workflow_generate 生成主干，再用 kvmflow_flow_patch 补充条件与输入。',
-        '3. 使用 kvmflow_flow_validate 静态校验。不要运行工作流或试跑节点，交给用户审阅并从默认起点严格试跑。',
-        '- 关键状态使用明确的视觉条件，动态目标重新定位。变化和静止只能用来等待。结果不明的提交不要重试，保留人工确认和异常分支。',
-        '- 点击坐标：录制的 mouse_abs 是目标屏幕坐标；写 click 节点时用 record_get 给出的 frame 坐标，或原值加 space: target。',
-        '- 录制里输入的用户名、密码、主机名等可变值，改成 inputs（密码用 type: secret）并用 text 节点 "{{inputs.xxx}}" 输入；输入前先点击聚焦输入框，并确认输入法为英文。不要回放录制里的逐键事件。不要在工作流或回复中写明文密码。',
-        '- 可选弹窗或分叉页面（如登录、跳过确认、键盘助理）用 vision_classify 判断后分支处理；需要等待的地方用 wait_until。',
-        '- human 节点只留给确实无法自动判断的情况，且所有路径最终到达 end 节点。',
+        '仅使用 kvmflow_ 工具和本次录制，勿访问项目源码、其他工作流或其他设备。默认沿用插件设置的视觉模型。先用 kvmflow_record_get 查看关键步骤摘要。需要补充证据时仅请求相关 stepIds 的截图，必要时 includeEvents:true。不得补回已排除操作。',
+        '用 kvmflow_workflow_generate 生成草稿。有可信 proposal 时传 stepId。连续导航或聚焦输入可合为一个 type:"task" 的 actions 列表。每步写明 verify:{mode:"vision",prompt:"可见结果"}。',
+        '点击用 target 和 context 限定控件和所在行，只有可逆导航标 navigation:true。输入框可用 text 的 target 和 selectAll。保留授权和不可逆提交边界，结果不明绝不重发。',
+        '多状态判断使用 vision_classify，可用 fields 同时读值，share:true 预定位下一步。用 kvmflow_flow_patch 补充必要的分支和变量。密码仅用 secret 输入。',
+        '对输入法、窗口和可逆准备动作区分已满足、需操作和未知，未知交给操作者。未演示的候选路径需要人工核对，不添加设备动作，不自动绕过授权。用 kvmflow_flow_validate 校验，不执行或试跑。',
         ...(goal === '' && expected === '' ? [] : [
-          '- 这份录制来自 AI 智能录制，record_get 返回的 summary.ai 包含目标、预期结果、阻塞原因、用户补充提示和人工接管记录：',
+          '- 这份录制来自 AI 智能录制，record_get 返回的 summary.ai 包含目标、预期、路线和补充提示：',
           ...(goal === '' ? [] : [`  · 任务目标：${goal}`]),
           ...(ai.routeHint ? [`  · 仅使用这条操作路线，遇阻暂停：${ai.routeHint}`] : []),
           ...(expected === '' ? [] : [`  · 预期结果：${expected}`]),
@@ -1218,7 +1241,13 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const [recordDraft, setRecordDraft] = useState({ reviewId: '', name: '', description: '', stepName: '', stepDesc: '' });
         const [promptFallback, setPromptFallback] = useState('');
         const [logs, setLogs] = useState([]);
+        const [newestFirst, setNewestFirst] = useState(false);
+        const [linkPreview, setLinkPreview] = useState(undefined);
         const [deviceHealth, setDeviceHealth] = useState({});
+        // Stable container used to tell a retained Linkr preview that the DSH
+        // panel itself is still on screen, even while another internal tab is
+        // showing instead of the Live tab.
+        const tabPanelRef = useRef(null);
         const reportDeviceHealth = useCallback((id: string, status: 'ok' | 'err') => {
           if (id === '') return;
           setDeviceHealth((current: Record<string, 'ok' | 'err'>) => (current[id] === status ? current : { ...current, [id]: status }));
@@ -1279,7 +1308,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             setNotice({ message: error?.message ?? String(error), tone: 'err', backend: true });
           }
         }, [deviceId, setDeviceId]);
-        const smartBusy = state?.smartSession !== undefined && ['running', 'blocked', 'human'].includes(state.smartSession.status);
+        const smartBusy = Object.values(state?.drafts ?? {}).some(arranging) ||
+          (state?.smartSession !== undefined && ['running', 'blocked', 'human'].includes(state.smartSession.status));
         useEffect(() => {
           void refresh();
           const timer = setInterval(() => { void refresh(); }, smartBusy ? 1000 : 4000);
@@ -1329,16 +1359,20 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           const probeValue = value.probe ?? {};
           const connected = probeValue.video === true || (probeValue.reachable === true && probeValue.authenticated === true);
           reportDeviceHealth(id, connected ? 'ok' : 'err');
-          if (probeValue.video === true) notify(t('连接成功，已获取画面信号。', 'Connected; video signal available.'), 'ok');
+          if (probeValue.driver === 'nanokvm') notify(t('NanoKVM Pro 登录成功。', 'Connected to NanoKVM Pro.'), 'ok');
+          else if (probeValue.driver === 'glkvm') notify(t('GLKVM 登录成功。打开实时画面可查看信号和硬件能力。', 'GLKVM connected. Open Live for signal and hardware details.'), 'ok');
+          else if (probeValue.video === true) notify(t('连接成功，已获取画面信号。', 'Connected; video signal available.'), 'ok');
           else if (probeValue.reachable === false) notify(t('无法连接设备，请检查地址与网络。', 'Cannot reach the device; check the origin and network.'), 'err', undefined, { connection: true });
           else if (probeValue.authenticated === false) notify(t('设备可达但访问令牌被拒绝。', 'Device reachable but the access token was rejected.'), 'err', undefined, { connection: true });
           else notify(t('设备与令牌有效，但当前没有画面信号（目标机可能未开机）。', 'Device and token are valid, but there is no video signal (the target may be off).'), 'warn', undefined, { connection: true });
         }, [notify, reportDeviceHealth, runRpc, t]);
         useEffect(() => {
-          if (deviceId === '' || state === undefined) return undefined;
+          // Active viewers report their own health. Linkr's probe itself grabs a JPEG.
+          if (!deviceId || !state || tab === 'live' || tab === 'runs') return;
           let cancelled = false;
           let timer: any;
           const check = (): void => {
+            if (document.hidden) { timer = setTimeout(check, 15000); return; }
             void rpc('device.probe', { deviceId }).then((value: any) => {
               if (cancelled) return;
               const probeValue = value?.probe ?? {};
@@ -1354,7 +1388,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           };
           check();
           return () => { cancelled = true; clearTimeout(timer); };
-        }, [deviceId, state !== undefined, reportDeviceHealth]);
+        }, [deviceId, state !== undefined, tab, reportDeviceHealth]);
         const shared = useMemo(() => ({
           state, setState, tab, setTab, deviceId, setDeviceId, busy, setBusy, notify, log, logs, setLogs, refresh, rpc, runRpc, t,
           workflowDraft, setWorkflowDraft, recordDraft, setRecordDraft, handPrompt, probe, reportDeviceHealth, compact,
@@ -1388,6 +1422,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           { id: 'settings', zh: '设置', en: 'Settings', glyph: 'gear' },
         ];
         const selectedDevice = (state.devices ?? []).find((device: any) => device.id === deviceId);
+        // Keep the Live tab mounted for Linkr so its WebRTC session and the
+        // official input DataChannel survive internal tab switches. GL.iNet and
+        // the other tabs keep their previous unmount behavior.
+        const retainLiveTab = tab === 'live' || selectedDevice?.driver === 'linkr';
         return h('div', { className: cn('kvmflow-root', compact ? 'compact' : '') },
           h('style', null, CSS),
           h('style', null, flowUi.CSS),
@@ -1400,11 +1438,15 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   className: cn('kvmflow-pill', 'kvmflow-pill-btn', statusTone(state.activeRun.status), state.activeRun.awaiting ? 'attention' : ''),
                   onClick: () => setTab('runs'),
                   title: t('查看执行', 'Open the run'),
-                }, h('span', { className: cn('kvmflow-dot', state.activeRun.awaiting ? 'err' : 'on') }), state.activeRun.awaiting ? t('等待处理', 'Needs you') : statusLabel(t, state.activeRun.status), ` · ${state.activeRun.workflowName}`),
+                }, h('span', { className: cn('kvmflow-dot', state.activeRun.awaiting ? 'err' : 'on') }), state.activeRun.awaiting?.hot?.ai === 'pending' ? t('AI 热修复中', 'AI repairing') :
+                  state.activeRun.awaiting ? t('等待处理', 'Needs you') : statusLabel(t, state.activeRun.status), ` · ${state.activeRun.workflowName}`),
                 state.activeRecording === undefined ? null : h('button', {
                   type: 'button',
                   className: 'kvmflow-pill kvmflow-pill-btn warn',
-                  onClick: () => setTab('live'),
+                  onClick: () => {
+                    if (state.activeRecording.deviceId) setDeviceId(state.activeRecording.deviceId);
+                    setTab('live');
+                  },
                   title: t('在实时画面中控制录制', 'Control the recording from the Live screen'),
                 }, h('span', { className: 'kvmflow-dot err kvmflow-rec-dot' }), state.activeRecording.mode === 'ai'
                   ? t(`AI 录制中 · ${state.activeRecording.eventCount} 事件`, `AI recording · ${state.activeRecording.eventCount} events`)
@@ -1497,12 +1539,16 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               }, icon(entry.glyph, 15), h('span', null, t(entry.zh, entry.en)), badge === '' ? null : h('span', { className: cn('kvmflow-tab-badge', alert ? 'alert' : '') }, badge));
             }),
           ),
-          h('div', { role: 'tabpanel', id: 'kvmflow-tabpanel', 'aria-labelledby': `kvmflow-tab-${tab}` },
-            tab === 'live' ? h(LiveTab, shared) : null,
+          h('div', { role: 'tabpanel', id: 'kvmflow-tabpanel', 'aria-labelledby': `kvmflow-tab-${tab}`, ref: tabPanelRef },
+            retainLiveTab ? h('div', {
+              key: 'live-pane',
+              hidden: tab !== 'live',
+              style: { display: tab === 'live' ? undefined : 'none' },
+            }, h(LiveTab, { ...shared, key: deviceId, activeTab: tab === 'live', panelRef: tabPanelRef, newestFirst, setNewestFirst, setLinkPreview })) : null,
             tab === 'devices' ? h(DevicesTab, shared) : null,
             tab === 'recorder' ? h(RecorderTab, shared) : null,
             tab === 'workflows' ? h(WorkflowsTab, shared) : null,
-            tab === 'runs' ? h(RunsTab, shared) : null,
+            tab === 'runs' ? h(RunsTab, { ...shared, linkPreview }) : null,
             tab === 'settings' ? h(SettingsTab, shared) : null,
           ),
         );
@@ -1681,18 +1727,27 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const [editingId, setEditingId] = useState('');
         const EMPTY_FORM = {
           driver: 'linkr', name: '', baseUrl: '', token: '', notes: '',
-          webUsername: '', webPassword: '',
+          webUsername: '', webPassword: '', fingerprint: '',
         };
         const [form, setForm] = useState(EMPTY_FORM);
+        const secure = form.driver !== 'linkr';
+        const [pendingPin, setPendingPin] = useState('');
+        const readPin = async () => {
+          const value = await runRpc(t('读取设备证书', 'Inspect certificate'), 'device.certificate', { baseUrl: form.baseUrl });
+          if (value) setPendingPin(value.fingerprint);
+        };
         const editingDevice = (state.devices ?? []).find((device: any) => device.id === editingId);
         const openAdd = (): void => {
           setEditingId('');
+          setPendingPin('');
           setForm(EMPTY_FORM);
           setModalOpen(true);
         };
         const openEdit = (device: any): void => {
           setEditingId(device.id);
+          setPendingPin('');
           setForm({
+            fingerprint: device.fingerprint ?? '',
             driver: device.driver ?? 'linkr',
             name: device.name ?? '',
             baseUrl: device.baseUrl ?? '',
@@ -1705,6 +1760,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         };
         const closeModal = (): void => {
           setModalOpen(false);
+          setPendingPin('');
           setEditingId('');
           setForm(EMPTY_FORM);
         };
@@ -1712,6 +1768,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           if (editingId === '') {
             const value = await runRpc(t('添加设备', 'Add device'), 'device.add', {
               name: form.name,
+              driver: form.driver,
+              ...(secure ? { fingerprint: form.fingerprint } : {}),
               baseUrl: form.baseUrl,
               token: form.token,
               notes: form.notes,
@@ -1730,6 +1788,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             const patch: any = {
               id: editingId,
               name: form.name,
+              driver: form.driver,
+              ...(secure ? { fingerprint: form.fingerprint } : {}),
               baseUrl: form.baseUrl,
               notes: form.notes,
               username: form.webUsername,
@@ -1754,7 +1814,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             await refresh();
           }
         };
-        const canSave = busy === '' && form.baseUrl.trim() !== '' && (editingId !== '' || form.token.trim() !== '');
+        const identityChanged = editingId === '' || editingDevice?.baseUrl !== form.baseUrl || (editingDevice?.fingerprint ?? '') !== form.fingerprint;
+        const canSave = busy === '' && form.baseUrl.trim() !== '' && (secure
+          ? (!identityChanged || !!form.webPassword) && (!pendingPin || pendingPin === form.fingerprint)
+          : editingId !== '' || form.token.trim() !== '');
         return h('div', null,
           h(Card, {
             icon: 'tune',
@@ -1777,9 +1840,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   h('div', { className: 'kvmflow-device-name' }, device.name),
                   h('div', { className: 'kvmflow-muted kvmflow-mono' }, device.baseUrl),
                   h('div', { className: 'kvmflow-hint' }, [
-                    device.driver === 'linkr' ? 'Radxa Linkr' : device.driver,
-                    device.hasToken ? t('令牌已保存', 'token saved') : t('缺少令牌', 'token missing'),
-                    device.hasWebCredentials ? t('视频账号已配置', 'video account set') : t('无视频账号', 'no video account'),
+                    hardwareNames[device.driver],
+                    device.driver !== 'linkr' ? (device.fingerprint ? t('证书已固定', 'Pinned certificate') : 'HTTPS') : device.hasToken ? t('令牌已保存', 'token saved') : t('缺少令牌', 'token missing'),
+                    device.driver !== 'linkr' ? (device.hasWebCredentials ? t('账号已配置', 'Account configured') : t('缺少密码', 'Missing password')) : device.hasWebCredentials ? t('视频账号已配置', 'video account set') : t('无视频账号', 'no video account'),
                     device.id === deviceId ? t('当前使用中', 'active') : '',
                   ].filter(Boolean).join(' · ')),
                   device.notes ? h('div', { className: 'kvmflow-hint' }, device.notes) : null,
@@ -1817,33 +1880,49 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           },
             h('div', { className: 'kvmflow-form-grid' },
               h(Field, { label: t('设备类型', 'Device driver'), className: 'wide' },
-                h('select', { className: 'kvmflow-select', value: form.driver, onChange: (event: any) => setForm({ ...form, driver: event.target.value }) },
+                h('select', { className: 'kvmflow-select', value: form.driver, disabled: !!editingId, 'aria-label': t('设备类型', 'Device driver'), onChange: (event: any) => {
+                  const driver = event.target.value;
+                  setPendingPin('');
+                  setForm({ ...EMPTY_FORM, driver, name: form.name, notes: form.notes, webUsername: driver !== 'linkr' ? 'admin' : '' });
+                } },
                   h('option', { value: 'linkr' }, t('Radxa Linkr（公开 HTTP API + WebRTC）', 'Radxa Linkr (Public HTTP API + WebRTC)')),
-                  h('option', { value: 'other', disabled: true }, t('其他 IP-KVM（GL.iNet / PiKVM — 预留扩展点）', 'Other IP-KVM (GL.iNet / PiKVM — coming soon)')),
+                  h('option', { value: 'glkvm' }, 'GL.iNet Comet · GLKVM (WebRTC + HID)'),
+                  h('option', { value: 'nanokvm' }, 'Sipeed NanoKVM Pro (H.264 / MJPEG + HID)'),
                 ),
               ),
               h(Field, { label: t('名称', 'Name'), className: 'wide' },
-                h('input', { className: 'kvmflow-input', value: form.name, placeholder: 'Lab Linkr', onChange: (event: any) => setForm({ ...form, name: event.target.value }) }),
+                h('input', { className: 'kvmflow-input', value: form.name, placeholder: form.driver === 'nanokvm' ? 'NanoKVM Pro' : secure ? 'Comet Pro' : 'Lab Linkr', onChange: (event: any) => setForm({ ...form, name: event.target.value }) }),
               ),
-              h(Field, { label: t('地址', 'Origin'), className: 'wide', hint: t('填 IP 或主机名即可，保存时会自动补全 http://。', 'An IP or host name is enough; http:// is added on save.') },
+              h(Field, { label: t('地址', 'Origin'), className: 'wide', hint: secure ? t('使用设备的局域网地址，默认 HTTPS。', 'Enter the LAN address. HTTPS is required.') : t('填 IP 或主机名即可，保存时会自动补全 http://。', 'An IP or host name is enough; http:// is added on save.') },
                 h('input', {
                   className: 'kvmflow-input',
                   value: form.baseUrl,
                   placeholder: '192.168.1.100',
-                  onChange: (event: any) => setForm({ ...form, baseUrl: event.target.value }),
-                  onBlur: () => setForm((current: any) => ({ ...current, baseUrl: normalizeBaseUrlInput(current.baseUrl) })),
+                  onChange: (event: any) => { setPendingPin(''); setForm({ ...form, baseUrl: event.target.value, fingerprint: '' }); },
+                  disabled: busy !== '',
+                  onBlur: () => setForm((current: any) => ({ ...current, baseUrl: normalizeBaseUrlInput(secure && current.baseUrl.trim() && !current.baseUrl.includes('://') ? 'https://' + current.baseUrl.trim() : current.baseUrl) })),
                 }),
               ),
-              h(Field, { label: t('访问令牌', 'Access token'), className: 'wide', hint: editingId === '' ? t('在 Linkr Web 控制台的“系统设置 → 访问令牌”中生成后粘贴到这里；保存为 devices.json（权限 0600）。', 'Generate one in the Linkr web console under System settings → Access tokens, then paste it here. Stored in devices.json with mode 0600.') : t('留空表示保留现有令牌。', 'Leave blank to keep the current token.') },
+              secure ? h('details', { className: 'wide kvmflow-advanced' },
+                h('summary', null, t('高级设置 · 设备证书', 'Advanced · Device certificate'),
+                  pendingPin && pendingPin !== form.fingerprint ? t('（待核对）', ' (review required)') : ''),
+                h(Field, { label: 'SHA-256', className: 'wide',
+                hint: t('默认使用系统信任。自签名证书请读取并核对指纹，确认后仅信任该证书。', 'System trust by default. For a self-signed device, inspect and verify its fingerprint before pinning.') },
+                h('div', { className: 'kvmflow-actions' },
+                  h(Btn, { small: true, disabled: !!busy || !form.baseUrl.trim(), onClick: readPin }, t('读取指纹', 'Inspect certificate')),
+                  pendingPin && pendingPin !== form.fingerprint ? h(Btn, { small: true, onClick: () => setForm({ ...form, fingerprint: pendingPin }) }, t('确认并固定', 'Verify and pin')) : null,
+                  form.fingerprint ? h(Btn, { small: true, onClick: () => { setPendingPin(''); setForm({ ...form, fingerprint: '' }); } }, t('改用系统信任', 'Use system trust')) : null),
+                h('div', { className: 'kvmflow-hint kvmflow-mono', style: { overflowWrap: 'anywhere' } }, pendingPin || form.fingerprint)),
+              ) : h(Field, { label: t('访问令牌', 'Access token'), className: 'wide', hint: editingId === '' ? t('在 Linkr Web 控制台的“系统设置 → 访问令牌”中生成后粘贴到这里；保存为 devices.json（权限 0600）。', 'Generate one in the Linkr web console under System settings → Access tokens, then paste it here. Stored in devices.json with mode 0600.') : t('留空表示保留现有令牌。', 'Leave blank to keep the current token.') },
                 h('input', { className: 'kvmflow-input', type: 'password', value: form.token, placeholder: editingId === '' ? 'radxa_linkr_…' : '••••••••', onChange: (event: any) => setForm({ ...form, token: event.target.value }) }),
               ),
               h(Field, { label: t('备注', 'Notes'), className: 'wide' },
                 h('input', { className: 'kvmflow-input', value: form.notes, onChange: (event: any) => setForm({ ...form, notes: event.target.value }) }),
               ),
-              h(Field, { label: t('Web 用户名（实时视频用）', 'Web username (for live video)'), hint: t('只有实时视频需要 Web 账号。', 'Only live video needs the web account.') },
+              h(Field, { label: secure ? t('设备用户名', 'Device username') : t('Web 用户名（实时视频用）', 'Web username (for live video)'), hint: secure ? t('使用设备本地账号。', 'Use a local device account.') : t('只有实时视频需要 Web 账号。', 'Only live video needs the web account.') },
                 h('input', { className: 'kvmflow-input', value: form.webUsername, autoComplete: 'off', onChange: (event: any) => setForm({ ...form, webUsername: event.target.value }) }),
               ),
-              h(Field, { label: t('Web 密码', 'Web password'), hint: editingId === '' ? t('与 Web 控制台登录密码相同（0600）。', 'Same as web console password (0600).') : t('留空表示保留现有密码。', 'Leave blank to keep stored password.') },
+              h(Field, { label: t('Web 密码', 'Web password'), hint: secure && identityChanged ? t('保存到本机 devices.json（0600）。修改地址或证书后需重新输入。', 'Saved locally in devices.json (0600). Re-enter after changing address or certificate.') : editingId === '' ? t('与 Web 控制台登录密码相同（0600）。', 'Same as web console password (0600).') : t('留空表示保留现有密码。', 'Leave blank to keep stored password.') },
                 h('input', { className: 'kvmflow-input', type: 'password', value: form.webPassword, autoComplete: 'new-password', placeholder: editingId === '' ? '' : (editingDevice?.hasWebCredentials ? '••••••••' : t('未设置', 'not set')), onChange: (event: any) => setForm({ ...form, webPassword: event.target.value }) }),
               ),
             ),
@@ -1853,7 +1932,32 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 
       function LiveTab(shared: any): any {
         const { state, deviceId, runRpc, rpc, log, logs, t, refresh, busy } = shared;
+        const activeTab = shared.activeTab !== false;
+        const panelRef = shared.panelRef;
+        const { newestFirst, setNewestFirst } = shared;
+        const inputLogRef = useRef(null);
+        const inputRows = useMemo(() => {
+          const recent = logs.slice(-80);
+          return newestFirst ? recent.reverse() : recent;
+        }, [logs, newestFirst]);
+        React.useLayoutEffect(() => {
+          const list = inputLogRef.current;
+          if (activeTab && list) list.scrollTop = newestFirst ? 0 : list.scrollHeight;
+        }, [activeTab, inputRows, newestFirst]);
         const device = (state.devices ?? []).find((entry: any) => entry.id === deviceId);
+        const isGl = device?.driver === 'glkvm';
+        const isNano = device?.driver === 'nanokvm';
+        const isLinkr = device?.driver === 'linkr';
+        const [hardware, setHardware] = useState(undefined);
+        const [videoSize, setVideoSize] = useState(undefined);
+        const [linkInfo, setLinkInfo] = useState(undefined);
+        const [nativeEnabled, setNativeEnabled] = useState(() => {
+          try { return window.localStorage.getItem('kvmflow.linkrInput.'+deviceId) !== 'http'; }
+          catch { return true; }
+        });
+        const [ocrText, setOcrText] = useState('');
+        const [previewWidth, setPreviewWidth] = useState(0);
+        const [still, setStill] = useState('');
         const smartSession = state?.smartSession !== undefined && state.smartSession.deviceId === deviceId ? state.smartSession : undefined;
         const smartLocked = smartSession !== undefined && (smartSession.status === 'running' || smartSession.status === 'blocked');
         const smartHuman = smartSession?.status === 'human';
@@ -1863,6 +1967,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const smartTarget = { recordingId: smartSession?.recordingId, controlEpoch: smartSession?.controlEpoch };
         const [recordMode, setRecordMode] = useState('manual');
         const [smartName, setSmartName] = useState('');
+        const [actionLimit, setActionLimit] = useState('');
+        const [sessionMode, setSessionMode] = useState(false);
+        const [autoArrange, setAutoArrange] = useState(false);
+        const [manualFinished, setManualFinished] = useState('');
+        const [preferAgent, setPreferAgent] = useState(true);
+        const nativePlanner = state.nativePlanner && preferAgent;
         const [smartGoal, setSmartGoal] = useState('');
         const [routeHint, setRouteHint] = useState('');
         const [smartExpected, setSmartExpected] = useState('');
@@ -1879,9 +1989,132 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             return next;
           });
         }, []);
-        const [frame, setFrame] = useState(undefined);
-        const [frameError, setFrameError] = useState('');
         const [live, setLive] = useState(true);
+        const [videoBusy, setVideoBusy] = useState(false);
+        const [videoRevision, setVideoRevision] = useState(0);
+        const [followMouse, setFollowMouse] = useState(false);
+        const [localRelative, setLocalRelative] = useState(() => {
+          try { return window.localStorage.getItem('kvmflow.mouseMode.'+deviceId)==='relative'; }
+          catch { return false; }
+        });
+        const [mouseBusy, setMouseBusy] = useState(false);
+        const runningHere = state.activeRun?.deviceId === deviceId;
+        const videoLocked = !!deviceId && (runningHere || state.activeRecording?.deviceId === deviceId || smartLocked || smartHuman);
+        const {
+          features, active: previewActive, screenRef, videoRef, videoLive, videoStream, mjpeg, videoFps, interrupted, videoError, retry, protocol, canChoose, chooseMode,
+          frame, frameError, capture, polling, frameIntervalMs, chooseFrameInterval, beginInput, sendLive, inputState, streamStats, nanoRtc, chooseNano, fallback,
+        } = useDevicePreview(device, live, rpc, t, shared.reportDeviceHealth, {
+          interactive: true,
+          evidence: videoLocked,
+          foreground: activeTab,
+          ...(panelRef === undefined ? {} : { panelRef }),
+        });
+        // Share the selected Linkr's pending or live peer with the read-only
+        // monitor. Never share the input channel or another device's video.
+        React.useLayoutEffect(() => {
+          if (!previewActive || protocol !== 'whep') return;
+          shared.setLinkPreview({deviceId,stream:videoStream,interrupted,error:videoError,retry});
+          return () => shared.setLinkPreview(undefined);
+        }, [deviceId,previewActive,protocol,videoStream,interrupted,videoError,retry,shared.setLinkPreview]);
+        const manualFrame = !features.snapshotPolling && (!live || !!videoError);
+        const videoFallback = protocol === 'whep' && !!videoError;
+        const videoConnecting = protocol === 'whep' && previewActive && !videoError && !videoLive;
+        const deviceInfo = isLinkr ? linkInfo : hardware;
+        const localMouse = isNano || (isLinkr && !device.hasWebCredentials);
+        const modeKnown = localMouse || typeof deviceInfo?.absolute === 'boolean';
+        const canChangeMouse = !isGl || hardware?.mouseModes;
+        const relative = localMouse ? localRelative && !videoLocked : deviceInfo?.absolute === false;
+        const changeMouse = async (value:string) => {
+          if (videoLocked || mouseBusy || !canChangeMouse) return;
+          const absolute = value === 'absolute';
+          if (localMouse) {
+            setLocalRelative(!absolute);
+            try { window.localStorage.setItem('kvmflow.mouseMode.'+deviceId,value); } catch { /* optional */ }
+            return;
+          }
+          setMouseBusy(true);
+          try {
+            const result = await rpc('mouse.mode',{deviceId,absolute});
+            if (result.deviceId !== deviceId || result.absolute !== absolute) throw new Error(t('鼠标模式未确认。','Mouse mode not confirmed.'));
+            const setInfo = isLinkr ? setLinkInfo : setHardware;
+            setInfo(old=>({...old,absolute}));
+          } catch (error:any) {
+            shared.notify(error.message ?? String(error),'err');
+            setVideoRevision(v=>v+1);
+          } finally { setMouseBusy(false); }
+        };
+        const hardwareTitle = isLinkr ? 'Linkr' : isGl ? 'GL.iNet · ' + (hardware?.model || 'GLKVM') : 'Sipeed · NanoKVM Pro';
+        const keyboardLocked = smartLocked || interrupted || videoBusy || mouseBusy || hardware?.keyboard === false;
+        const pointerLocked = smartLocked || interrupted || videoBusy || mouseBusy || (isNano && videoLive && !videoSize) || deviceInfo?.mouse === false ||
+          (relative && (videoLocked || !canChangeMouse)) ||
+          (!videoLive && (!frame || !!frameError || !polling));
+        const recordingElsewhere = state.activeRecording?.deviceId && state.activeRecording.deviceId !== deviceId;
+        const nanoH264 = protocol === 'nano-rtc';
+        const videoSettings = device && h(VideoSettings, {
+          driver:device.driver, t, settings:deviceInfo?.videoSettings, needsLogin:isLinkr && !device.hasWebCredentials,
+          locked:videoLocked, busy:videoBusy || mouseBusy,
+          mouse:{ mode:modeKnown ? (relative ? 'relative' : 'absolute') : '', available:canChangeMouse && deviceInfo?.mouse !== false, change:changeMouse },
+          nano:isNano ? { h264:nanoH264, available:nanoRtc, choose:chooseNano, fallback } : undefined,
+          apply: async (key:string,value:string) => {
+            setVideoBusy(true);
+            try {
+              await rpc('video.set',{deviceId,key,value,confirmed:true});
+              shared.notify(t('已发送画面设置，请核对实际信号。','Video setting sent. Check the live signal.'),'ok');
+              if (key==='edid' || key==='resolution' || isGl) {
+                detected.current.size = '';
+                setStill('');
+                retry();
+              }
+              return true;
+            } catch (error:any) {
+              shared.notify(error.message ?? String(error),'err');
+              return false;
+            } finally {
+              setVideoBusy(false);
+              setVideoRevision(v=>v+1);
+            }
+          }
+        });
+        const liveInputAvailable = videoLive && isLinkr && !!sendLive && modeKnown && linkInfo?.mouse !== false;
+        const liveInput = liveInputAvailable && nativeEnabled && !runningHere && !smartHuman &&
+          (!state.activeRecording || recordingElsewhere) && !smartLocked;
+        const displaySize = videoLive ? videoSize : frame;
+        const source = videoLive ? protocol === 'mjpeg' ? 'MJPEG' : ['WebRTC',streamStats.codec || (nanoH264 ? 'H.264' : '')].filter(Boolean).join(' · ')
+          : polling ? t('截图轮询','JPEG polling') : !live ? t('已暂停','Paused') : videoError ? t('未连接','Disconnected') : t('连接中','Connecting');
+        const inputTransport = isNano ? 'WebSocket · USB HID' : isGl ? 'WebSocket · KVMD' :
+          interrupted ? t('恢复中','Reconnecting') : liveInput ? 'WebRTC · DataChannel' : t('公开 API · HTTP','Public API · HTTP');
+        const currentFps = protocol === 'mjpeg' ? hardware?.fps : videoFps;
+        const deviceRows = [
+          [t('预览信号','Preview'), source],
+          [t('画面尺寸','Resolution'), displaySize ? displaySize.width+' × '+displaySize.height : '—'],
+          [t('视频帧率','Video FPS'), videoLive && currentFps !== undefined ? currentFps+' fps' : '—'],
+          [t('视频码率','Video bitrate'), videoLive && streamStats.kbps !== undefined ? streamStats.kbps+' kbps' : '—'],
+          [t('往返延迟','Round trip'), videoLive && streamStats.rtt !== undefined ? streamStats.rtt+' ms' : '—'],
+          [t('键鼠通道','Keyboard & mouse'),inputTransport],
+          ...(isNano ? [
+            [t('系统镜像','System image'),hardware?.imageVersion || '—'],
+            [t('HDMI 采集','HDMI capture'),hardware?.captureEnabled === undefined ? '—' : hardware.captureEnabled ? t('已启用','Enabled') : t('已禁用','Disabled')],
+            [t('USB 模式','USB mode'),hardware?.hidMode || '—'],
+          ] : isGl ? [
+            [t('输入信号','Source'),hardware?.source || '—'],
+            [t('采集帧率','Capture rate'),hardware?.fps ? hardware.fps+' fps' : '—'],
+            [t('编码能力','Codecs'),[hardware?.h264 && 'H.264', hardware?.h265 && 'H.265'].filter(Boolean).join(' / ') || '—'],
+            [t('键盘','Keyboard'),hardware?.keyboard === undefined ? '—' : hardware.keyboard ? t('在线','Online') : t('离线','Offline')],
+            ...(hardware?.ocr ? [[t('设备 OCR','On-device OCR'),hardware.ocr]] : []),
+          ] : []),
+        ];
+        const inputHint = !nativeEnabled ? t('已选择公开 API。','Public API selected.')
+          : videoLocked ? t('录制、接管和执行期间使用公开 API。','Recording, takeover and playback use the public API.')
+          : !device?.hasWebCredentials ? t('实时键鼠需要 Web 账号。','Live input requires a web account.')
+          : !live ? t('恢复视频后可使用实时键鼠。','Resume video to use live input.')
+          : !protocol || videoFallback ? t('截图轮询时使用公开 API，恢复视频后自动切回。','Polling uses the public API. Live input returns with video.')
+          : interrupted || videoConnecting || inputState === 'connecting' ? t('正在连接实时键鼠…','Connecting live input…')
+          : inputState === 'recovering' ? t('实时键鼠已断开，正在自动重连。','Live input dropped. Reconnecting.')
+          : !sendLive ? t('实时键鼠未连接，暂用公开 API。','Live input unavailable. Using the public API.')
+          : linkInfo?.absolute === undefined ? t('未确认鼠标模式，暂用公开 API。','Mouse mode unknown. Using the public API.')
+          : !liveInputAvailable ? t('设备鼠标已禁用。','The device mouse is disabled.')
+          : t('文本、录制和工作流使用公开 API。','Text, recordings and workflows use the public API.');
+        const ocrAvailable = hardware?.ocr && !smartLocked && !unrecorded && (!state.activeRecording || recordingElsewhere) && !runningHere && previewActive;
         const [pressed, setPressed] = useState({});
         const [focused, setFocused] = useState(false);
         const [text, setText] = useState('');
@@ -2007,20 +2240,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         // The target's screen inside the frame, when the frame is letterboxed.
         const [mapping, setMapping] = useState(device?.viewMapping);
         const [pointer, setPointer] = useState(undefined);
-        // Real-time preview is WebRTC (needs the device's web account); JPEG
-        // polling stays available and is the fallback when the peer fails.
-        const [previewMode, setPreviewMode] = useState(() => {
-          const stored = (() => {
-            try { return window.localStorage.getItem('kvmflow.preview'); } catch { return null; }
-          })();
-          if (stored === 'video' || stored === 'snapshot') return stored;
-          return device?.preview === 'snapshot' ? 'snapshot' : 'video';
-        });
-        const [videoStream, setVideoStream] = useState(undefined);
-        const [videoError, setVideoError] = useState('');
-        const [videoSize, setVideoSize] = useState(undefined);
-        const [videoRetry, setVideoRetry] = useState(0);
-        const videoRef = useRef(null);
+        useEffect(() => { if (!videoLive) setVideoSize(undefined); }, [videoLive]);
         const detected = useRef({ size: '', persisted: JSON.stringify(device?.viewMapping ?? null) });
 
         useEffect(() => {
@@ -2028,10 +2248,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           detected.current = { size: '', persisted: JSON.stringify(device?.viewMapping ?? null) };
         }, [device?.id, JSON.stringify(device?.viewMapping ?? null)]);
         const applyDetected = useCallback(async (image: any) => {
-          const size = `${image.naturalWidth}x${image.naturalHeight}`;
+          if (image.tagName === 'VIDEO' && image.readyState < 2) return;
+          const size = `${image.tagName}:${image.videoWidth || image.naturalWidth}x${image.videoHeight || image.naturalHeight}`;
           if (detected.current.size === size) return;
-          detected.current.size = size;
           const next = detectContentMapping(image);
+          if (next === null) return;
+          detected.current.size = size;
           const serialized = JSON.stringify(next ?? null);
           setMapping(next);
           if (serialized === detected.current.persisted) return;
@@ -2045,71 +2267,30 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             shared.notify(error.message ?? String(error), 'err');
           }
         }, [deviceId, rpc, log, shared]);
-        const screenRef = useRef(null);
-        const captureInFlight = useRef(false);
-        // The right Sidebar hides docked bodies by moving them off-frame rather
-        // than unmounting, so capture also requires the screen to be on screen.
-        const onScreen = useRef(true);
-        const [onScreenState, setOnScreenState] = useState(true);
-        // Linkr's public API allows 5 requests/second, shared by snapshots and
-        // every HID event, so a faster preview costs input headroom. A 429 backs
-        // off exponentially instead of hammering the limiter.
-        const [frameIntervalMs, setFrameIntervalMs] = useState(() => {
-          try {
-            const stored = Number(window.localStorage.getItem('kvmflow.frameIntervalMs'));
-            return Number.isFinite(stored) && stored >= 400 ? stored : 1100;
-          } catch {
-            return 1100;
-          }
-        });
-        const rateStrikes = useRef(0);
-        const rateBackoffUntil = useRef(0);
-        const capture = useCallback(async () => {
-          if (deviceId === '' || captureInFlight.current || !onScreen.current) return;
-          if (Date.now() < rateBackoffUntil.current) return;
-          captureInFlight.current = true;
-          try {
-            const value = await rpc('screen.snapshot', { deviceId });
-            setFrame(value);
-            setFrameError('');
-            shared.reportDeviceHealth?.(deviceId, 'ok');
-            rateStrikes.current = 0;
-          } catch (error: any) {
-            setFrameError(error.message ?? String(error));
-            shared.reportDeviceHealth?.(deviceId, 'err');
-            if (typeof error?.code === 'string' && error.code.includes('RATE_LIMITED')) {
-              rateStrikes.current = Math.min(3, rateStrikes.current + 1);
-              rateBackoffUntil.current = Date.now() + 1000 * 2 ** rateStrikes.current;
-            }
-          } finally {
-            captureInFlight.current = false;
-          }
-        }, [deviceId, rpc]);
-        const chooseFrameInterval = useCallback((ms: number) => {
-          setFrameIntervalMs(ms);
-          rateStrikes.current = 0;
-          rateBackoffUntil.current = 0;
-          try { window.localStorage.setItem('kvmflow.frameIntervalMs', String(ms)); } catch { /* ignore */ }
-        }, []);
+        // NanoKVM can change the active area without changing frame size.
+        // Recheck after a cold HDMI connection even when onload fired once.
         useEffect(() => {
-          setFrame(undefined);
-          setFrameError('');
-          setVideoStream(undefined);
-          setVideoError('');
-          setVideoSize(undefined);
-        }, [deviceId]);
-        useEffect(() => {
-          const element = screenRef.current;
-          if (element === null || element === undefined || typeof IntersectionObserver === 'undefined') return undefined;
-          const observer = new IntersectionObserver(entries => {
-            for (const current of entries) {
-              onScreen.current = current.isIntersecting;
-              setOnScreenState(current.isIntersecting);
-            }
-          });
-          observer.observe(element);
-          return () => observer.disconnect();
-        }, [deviceId]);
+          if (!isNano || !videoLive || !activeTab) return;
+          const remeasure = () => {
+            const image = videoRef.current ?? screenRef.current?.querySelector('img');
+            if (!image || !('videoWidth' in image ? image.videoWidth : image.naturalWidth)) return;
+            detected.current.size = '';
+            void applyDetected(image);
+          };
+          const timer = setTimeout(remeasure, 2500);
+          const interval = setInterval(remeasure, 15000);
+          return () => { clearTimeout(timer); clearInterval(interval); };
+        }, [isNano, videoLive, activeTab, deviceId, videoRevision]);
+        const inspectVideo = (element: any) => {
+          if (!element.videoWidth || !element.videoHeight) return;
+          setVideoSize({ width: element.videoWidth, height: element.videoHeight });
+          // WebRTC metadata can arrive before the decoder presents any pixels.
+          const presented = () => {
+            if (videoRef.current === element && element.srcObject) void applyDetected(element);
+          };
+          if (element.requestVideoFrameCallback) element.requestVideoFrameCallback(presented);
+          else requestAnimationFrame(presented);
+        };
         useEffect(() => {
           const element = screenRef.current;
           if (element === null || element === undefined) return undefined;
@@ -2132,84 +2313,41 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             element.removeEventListener('pointerleave', onPointerLeave);
           };
         }, [deviceId]);
-        const videoLive = previewMode === 'video' && videoStream !== undefined;
         useEffect(() => {
-          if (videoLive && deviceId !== '') {
-            shared.reportDeviceHealth?.(deviceId, 'ok');
-            setFrameError('');
-          }
-        }, [videoLive, deviceId, shared.reportDeviceHealth]);
-        const rpcRef = useRef(rpc);
-        rpcRef.current = rpc;
-        const translateRef = useRef(t);
-        translateRef.current = t;
-        useEffect(() => {
-          const element = videoRef.current;
-          if (element === null || element === undefined) return;
-          if (element.srcObject !== videoStream) element.srcObject = videoStream ?? null;
-        }, [videoStream, videoLive]);
-        // Real-time video replaces the polling loop entirely: it costs no
-        // snapshot quota and leaves the device's 5 req/s for actual input.
-        useEffect(() => {
-          if (deviceId === '' || !live || videoLive) return undefined;
-          void capture();
-          const timer = setInterval(() => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-            void capture();
-          }, frameIntervalMs);
-          return () => clearInterval(timer);
-        }, [deviceId, live, capture, frameIntervalMs, videoLive]);
-        useEffect(() => {
-          if (deviceId === '' || !live || previewMode !== 'video' || !onScreenState) return undefined;
-          if (typeof RTCPeerConnection === 'undefined') {
-            setVideoError(translateRef.current('当前浏览器不支持 WebRTC。', 'This browser has no WebRTC support.'));
-            return undefined;
-          }
-          let cancelled = false;
-          let pc;
-          setVideoError('');
-          void (async () => {
-            try {
-              pc = new RTCPeerConnection({ iceServers: [] });
-              pc.addTransceiver('video', { direction: 'recvonly' });
-              pc.ontrack = (event: any) => {
-                if (cancelled) return;
-                const stream = event.streams !== undefined && event.streams.length > 0
-                  ? event.streams[0]
-                  : new MediaStream([event.track]);
-                setVideoStream(stream);
-                setVideoError('');
-              };
-              pc.onconnectionstatechange = () => {
-                if (cancelled || pc === undefined) return;
-                const state = pc.connectionState;
-                if (state === 'failed' || state === 'closed') {
-                  setVideoError(translateRef.current('视频连接已断开。', 'The video connection dropped.'));
-                }
-              };
-              const offer = await pc.createOffer();
-              await pc.setLocalDescription(offer);
-              await waitForIce(pc);
-              const local = pc.localDescription ?? offer;
-              const value = await rpcRef.current('rtc.offer', { deviceId, offer: local.sdp });
-              if (cancelled) return;
-              await pc.setRemoteDescription({ type: 'answer', sdp: value.answer });
-            } catch (error: any) {
-              if (cancelled) return;
-              const message = error?.message ?? String(error);
-              setVideoError(message);
-              // Keep the selected mode and the snapshot fallback together: the
-              // picture stays live, and the user decides whether to retry.
-              log('warn', `WebRTC negotiation failed: ${message}`);
-              try { if (pc !== undefined) pc.close(); } catch { /* ignore */ }
-            }
-          })();
-          return () => {
-            cancelled = true;
-            setVideoStream(undefined);
-            try { if (pc !== undefined) pc.close(); } catch { /* ignore */ }
+          if (!features.reportsHardware || !previewActive || mouseBusy) return;
+          let active = true;
+          const update = () => {
+            void rpc('device.capabilities', { deviceId }).then((value: any) => {
+              if (active) {
+                setHardware(value.capabilities);
+                shared.reportDeviceHealth?.(deviceId, 'ok');
+              }
+            }).catch(() => { if (active) shared.reportDeviceHealth?.(deviceId,'err'); });
           };
-        }, [deviceId, live, previewMode, videoRetry, onScreenState]);
+          update();
+          const timer = setInterval(update, 15000);
+          return () => { active = false; clearInterval(timer); };
+        }, [features.reportsHardware, deviceId, previewActive, videoLive, rpc, shared.reportDeviceHealth, videoRevision, mouseBusy]);
+        useEffect(() => {
+          if (!isLinkr || !previewActive || !device?.hasWebCredentials || videoConnecting || mouseBusy) return;
+          let active = true;
+          let timer: ReturnType<typeof setTimeout>;
+          const update = async (first:boolean) => {
+            const info = await rpc('video.status', {deviceId}).catch(() => undefined);
+            if (!active) return;
+            if (info?.available) setLinkInfo(previous=>({...info,firmware:info.firmware || previous?.firmware}));
+            if (first && (videoRevision || !info?.firmware || info.absolute === undefined || info?.videoSettings?.length !== 2))
+              timer = setTimeout(()=>void update(false),2500);
+          };
+          void update(true);
+          return () => { active=false; clearTimeout(timer); };
+        },[deviceId, device?.hasWebCredentials, isLinkr, previewActive, rpc, videoRevision, videoConnecting, mouseBusy]);
+        useEffect(() => {
+          if (!ocrText) return;
+          if (!ocrAvailable) { setOcrText(''); return; }
+          const timer = setTimeout(() => setOcrText(''), 30000);
+          return () => clearTimeout(timer);
+        }, [ocrText, ocrAvailable]);
         const send = useCallback(async (events: any[], label: string, quiet = false) => {
           if (deviceId === '') {
             shared.notify(t('请先选择设备。', 'Select a device first.'), 'warn');
@@ -2224,16 +2362,16 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             );
             return;
           }
+          const done = beginInput();
           try {
-            await rpc('screen.control', { deviceId, events, ...(smartHuman ? smartTarget : {}) });
-            // Input outranks the preview: give a fresh HID batch a clear window
-            // in the device's shared budget instead of competing with polling.
-            rateBackoffUntil.current = Math.max(rateBackoffUntil.current, Date.now() + 300);
+            if (liveInput && !events.some(e => e[0] === 'text')) await sendLive!(events);
+            else await rpc('screen.control', { deviceId, events, ...(smartHuman ? smartTarget : {}) });
             if (!quiet && !unrecorded) log('info', label);
           } catch (error: any) {
             shared.notify(error.message ?? String(error), 'err');
-          }
-        }, [deviceId, rpc, log, shared, t, smartLocked, smartSession]);
+          } finally { done?.(); }
+        }, [deviceId, rpc, log, shared, t, smartLocked, smartSession, beginInput, liveInput, sendLive]);
+        const relativeMouse = useRelativeMouse(screenRef, relative && !pointerLocked && activeTab && previewActive, send);
         // Measure the rendered image, never the padded/bordered wrapper, and then
         // convert the image point into the target's absolute HID space.
         const point = (event: any, useMapping = true): { x: number; y: number; frameX: number; frameY: number } => {
@@ -2250,6 +2388,33 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const heldButton = useRef(0);
         const lastPoint = useRef({ x: 0.5, y: 0.5 });
         const dragAt = useRef(0);
+        // Retain only the newest hover while a USB report is in flight.
+        // Button down/up, scroll, recording and playback never use this path.
+        const hover = useRef({busy:false, pending:false, timer:undefined});
+        const cancelHover = () => {
+          hover.current.pending = false;
+          clearTimeout(hover.current.timer);
+          hover.current.timer = undefined;
+        };
+        useEffect(() => cancelHover, [deviceId,followMouse,videoLocked,videoLive,pointerLocked,activeTab]);
+        const scheduleHover = () => {
+          const state = hover.current;
+          if (state.busy || state.timer || !state.pending) return;
+          state.timer = setTimeout(async () => {
+            state.timer = undefined;
+            if (!state.pending || heldButton.current) return;
+            state.pending = false;
+            state.busy = true;
+            const {x,y} = lastPoint.current;
+            try {
+              await rpc('screen.control',{deviceId,events:[['mouse_abs',0,x,y,0,0]],previewMove:true});
+            } catch (error:any) {
+              cancelHover();
+              setFollowMouse(false);
+              shared.notify(error.message ?? String(error),'err');
+            } finally { state.busy = false; scheduleHover(); }
+          }, 16);
+        };
         // Native listeners outlive one render, so they reach the current closure
         // through this ref instead of capturing a stale one.
         const releaseHeldRef = useRef((): void => {});
@@ -2262,9 +2427,11 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         };
         releaseHeldRef.current = releaseHeld;
         const mouseDown = (event: any): void => {
-          if (smartLocked) return;
+          cancelHover();
+          if (pointerLocked) { if (!keyboardLocked) screenRef.current?.focus(); return; }
           event.preventDefault();
           screenRef.current?.focus();
+          if (relative) { relativeMouse.down(event); return; }
           const { x, y } = point(event);
           const button = event.button === 2 ? 2 : event.button === 1 ? 4 : 1;
           heldButton.current = button;
@@ -2276,7 +2443,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           void send([['mouse_abs', 0, x, y, 0, 0], ['mouse_abs', button, x, y, 0, 0]], `mouse down ${button} @ ${x.toFixed(3)},${y.toFixed(3)}`);
         };
         const mouseUp = (event: any): void => {
-          if (smartLocked) return;
+          if (relative) { relativeMouse.up(event); return; }
+          if (smartLocked || !heldButton.current) return;
           event.preventDefault();
           const { x, y } = point(event);
           heldButton.current = 0;
@@ -2310,20 +2478,24 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         // without re-registering on every frame.
         const wheelHandler = useRef((event: any): void => {});
         const wheel = (event: any): void => {
+          cancelHover();
           // The page must not scroll while the pointer is over the target; the
           // gesture belongs to the remote machine.
           event.preventDefault();
           event.stopPropagation();
-          if (deviceId === '' || frame === undefined || smartLocked) return;
+          if (!deviceId || pointerLocked) return;
+          const { steps, stepsX: rawStepsX } = wheelDelta(event);
+          const stepsX = isNano ? 0 : rawStepsX;
+          if (steps === 0 && stepsX === 0) return;
+          if (relative) { relativeMouse.wheel(steps,stepsX); return; }
           const { x, y } = point(event);
           setPointer({ x, y });
-          const { steps, stepsX } = wheelDelta(event);
-          if (steps === 0 && stepsX === 0) return;
           void send([['mouse_abs', 0, x, y, steps, stepsX]], `wheel ${steps}${stepsX === 0 ? '' : `,${stepsX}`}`);
         };
         wheelHandler.current = wheel;
         const keyDown = (event: any): void => {
-          if (smartLocked) return;
+          if (relative && event.code === 'Escape') { relativeMouse.stop(); return; }
+          if (keyboardLocked) return;
           // Tab must move focus back out of the capture surface; forwarding it
           // would trap keyboard users inside the screen.
           if (event.key === 'Tab') return;
@@ -2334,7 +2506,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           void send([['keyboard', event.code, true]], `key down ${event.code}`);
         };
         const keyUp = (event: any): void => {
-          if (smartLocked) return;
+          if (relative && event.code === 'Escape') return;
+          if (smartLocked || (keyboardLocked && !pressed[event.code])) return;
           if (event.key === 'Tab') return;
           event.preventDefault();
           event.stopPropagation();
@@ -2346,14 +2519,14 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           void send([['keyboard', event.code, false]], `key up ${event.code}`);
         };
         const shortcut = (keys: string[]): void => {
-          if (smartLocked) return;
+          if (keyboardLocked) return;
           const events: any[] = keys.map(key => ['keyboard', key, true]);
           events.push(['delay', 80]);
           for (const key of [...keys].reverse()) events.push(['keyboard', key, false]);
           void send(events, `shortcut ${keys.join('+')}`);
         };
         const sendTextValue = (raw: string): void => {
-          if (smartLocked) return;
+          if (keyboardLocked) return;
           if (raw === '') return;
           const events: any[] = [];
           for (let index = 0; index < raw.length; index += 120) events.push(['text', raw.slice(index, index + 120)]);
@@ -2370,7 +2543,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           sendTextValue(text);
           setText('');
         };
-        const recording = state.activeRecording;
+        const recording = recordingElsewhere ? undefined : state.activeRecording;
         const draft = shared.recordDraft;
         const setDraft = shared.setRecordDraft;
         const stepName = draft.stepName;
@@ -2387,16 +2560,19 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           const value = await runRpc(t('启动 AI 智能录制', 'Start AI smart recording'), 'smart.start', {
             deviceId,
             ...(smartName.trim() === '' ? {} : { name: smartName.trim() }),
+            mode: sessionMode ? 'session' : 'panel',
+            ...(!sessionMode && autoArrange ? { autoArrange: true } : {}),
+            ...(!sessionMode ? { planner: preferAgent ? 'auto' : 'single' } : {}),
+            ...(!sessionMode && actionLimit !== '' ? { maxInputs: Number(actionLimit) } : {}),
             description: smartGoal.trim(),
             goal: smartGoal.trim(),
             routeHint: routeHint.trim(),
             expected: smartExpected.trim(),
           });
           if (value === undefined) return;
-          shared.notify(t('AI 智能录制已开始，正在打开 AI 会话…', 'AI smart recording started; opening an AI session…'), 'ok');
-          await shared.handPrompt(
+          if (sessionMode) await shared.handPrompt(
             value.prompt,
-            t('已打开 AI 会话，AI 将按目标操作实时画面。', 'Opened an AI session; it will start driving the screen.'),
+            t('录制提示已填入新会话，点击发送后 AI 才会操作设备。', 'Recording prompt ready in a new session. Send it to start control.'),
             t('未能自动打开 AI 会话，请复制页面顶部显示的提示词手动启动。', 'Could not open an AI session; copy the prompt shown at the top of the page.'),
           );
           setSmartName('');
@@ -2411,7 +2587,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           const value = await runRpc(t('发送补充提示', 'Send guidance'), 'smart.guidance', { ...smartTarget, text });
           if (value === undefined) return;
           setSmartInput('');
-          shared.notify(t('已发送补充提示，AI 将继续执行。', 'Guidance sent; the AI will continue.'), 'ok');
+          shared.notify(t('已提交提示，AI 下次检查进度或观察画面时会收到。', 'Guidance queued for the next observation or check-in.'), 'ok');
           await refresh();
         };
         const requestTakeover = async (): Promise<void> => {
@@ -2459,7 +2635,18 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           }
         };
         const renderSmartCardBody = (session: any): any => {
-          const status = smartStatusLabel(t, session.status);
+          const draftStatus = state.drafts?.[session.recordingId];
+          const status = smartStatusLabel(t, session.waitingForAgent ? 'waiting' : session.status);
+          const phase = ({
+            observe: t('读取当前画面', 'Observing the screen'),
+            plan: t('核对上一步并判断下一步', 'Checking progress and planning'),
+            locate: t('定位控件', 'Locating the control'),
+            confirm: t('复核点击位置', 'Checking the click point'),
+            send: t('发送操作', 'Sending input'),
+            wait: t('等待画面更新', 'Waiting for the screen'),
+            verify: t('核验结果', 'Verifying the result'),
+            recover: t('重新观察', 'Observing again'),
+          } as Record<string, string>)[session.panelPhase];
           const active = session.status === 'running' || session.status === 'blocked' || session.status === 'human';
           const log = Array.isArray(session.log) ? session.log.slice(-40) : [];
           return h('div', { className: 'kvmflow-col' },
@@ -2482,13 +2669,16 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             h(ObservationSummary, { stats: session.observation, t }),
             session.status === 'running'
               ? h('div', { className: 'kvmflow-smart-banner' },
-                h('div', { className: 'kvmflow-smart-title' }, h('span', { className: 'kvmflow-dot brand' }), t('AI 正在操作目标机', 'AI is driving the target')),
-                h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('你可以随时点击“人工接管”亲自操作，或停止录制。', 'Take over at any time, or stop the recording.')),
+                h('div', { className: 'kvmflow-smart-title' }, h('span', { className: 'kvmflow-dot brand' }), session.waitingForAgent ? status.label : phase ?? t('AI 正在操作目标机', 'AI is driving the target')),
+                phase && session.note ? h('div', { className: 'kvmflow-hint' }, t('最近操作 · ', 'Latest action · '), session.note) : null,
+                session.recovery ? h('div', { role: 'status' }, session.recovery) : null,
+                h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, session.waitingForAgent ? t('请在新会话中发送录制提示。尚未收到 AI 的工具调用。', 'Send the recording prompt in the new session. No tool call received yet.') : t('你可以随时点击“人工接管”亲自操作，或停止录制。', 'Take over at any time, or stop the recording.')),
               )
               : null,
             session.status === 'blocked'
               ? h('div', { className: 'kvmflow-smart-banner warn' },
                 h('div', { className: 'kvmflow-smart-title' }, h('span', { className: 'kvmflow-dot warn' }), t('AI 遇到阻塞，等待你的帮助', 'AI is blocked and needs you')),
+                session.note ? h('div', { className: 'kvmflow-hint' }, t('最近操作 · ', 'Latest action · '), session.note) : null,
                 h('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, session.blockedReason ?? t('AI 需要补充说明才能继续。', 'The AI needs more guidance to continue.')),
                 h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('在下方补充提示词并继续，或点击“人工接管”亲自完成当前步骤。', 'Add guidance below to continue, or take over and do the step yourself.')),
               )
@@ -2506,8 +2696,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             session.status === 'completed'
               ? h('div', { className: 'kvmflow-smart-banner ok' },
                 h('div', { className: 'kvmflow-smart-title' }, h('span', { className: 'kvmflow-dot on' }), t('AI 已完成目标，录制已停止', 'AI finished; recording stopped')),
-                session.workflowId !== undefined
-                  ? h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t(`已生成工作流：${session.workflowId}`, `Workflow generated: ${session.workflowId}`))
+                session.workflowId !== undefined || draftStatus
+                  ? null
                   : h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('先核对关键步骤，排除试错操作，再生成工作流草稿。', 'Review key steps and exclude detours before creating a draft.')),
               )
               : null,
@@ -2523,6 +2713,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('已保存事件、步骤、截图和 AI 上下文，可以继续生成工作流。', 'Events, steps, screenshots, and AI context were saved; you can still generate a workflow.')),
               )
               : null,
+            !active ? h(ArrangementSummary, { status: draftStatus, t }) : null,
             session.status === 'completed' && session.workflowId !== undefined
               ? h(Btn, { kind: 'primary', icon: 'workflow', onClick: async () => { await refresh(); shared.setWorkflowDraft((draft: any) => ({ ...draft, id: session.workflowId })); shared.setTab('workflows'); } }, t('查看工作流', 'Open workflow'))
               : null,
@@ -2570,8 +2761,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               )
               : null,
             active ? null : h('div', { className: 'kvmflow-actions' },
-              session.workflowId === undefined
-                ? h(Btn, { icon: 'sparkles', disabled: busy !== '', onClick: () => openReview(session) }, t('审阅关键步骤', 'Review key steps'))
+              session.workflowId === undefined && !arranging(draftStatus)
+                ? h(Btn, { kind:'primary', icon: 'sparkles', disabled: busy !== '', onClick: () => openReview(session) }, t('审阅并智能编排', 'Review and arrange'))
                 : null,
               h(Btn, { disabled: busy !== '', onClick: () => { void clearSmartSession(); } }, t('关闭', 'Dismiss')),
             ),
@@ -2652,13 +2843,36 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                       onChange: (event: any) => setSmartExpected(event.target.value),
                     }),
                   ),
+                  !sessionMode ? h('label', { className: 'kvmflow-row' },
+                    h('input', { type:'checkbox', checked:autoArrange, onChange:(event:any) => setAutoArrange(event.target.checked) }),
+                    t('完成后自动智能编排', 'Automatically arrange after recording')) : null,
+                  !sessionMode && autoArrange ? h('div', { className:'kvmflow-hint' },
+                    t('仅授权使用本次已确认的 AI 步骤生成草稿，不自动执行。有接管、试错或未确认步骤时先审阅。', 'Use only confirmed AI steps from this recording to create a draft. Handoffs, detours and uncertain steps require review. No automatic playback.')) : null,
+                  !sessionMode ? h('details', { className: 'kvmflow-hint' },
+                    h('summary', null, t('试跑限制与高级选项', 'Trial limit and advanced options'), actionLimit ? ' · ' + actionLimit : '', nativePlanner ? ' · Agent Loop' : ''),
+                    state.nativePlanner ? h('label', { className: 'kvmflow-row' },
+                      h('input', { type: 'checkbox', checked: nativePlanner, onChange: (event: any) => setPreferAgent(event.target.checked) }),
+                      t('优先使用 DSH Agent Loop', 'Prefer DSH Agent Loop')) : null,
+                    h(Field, { label: t('最多发送几次 AI 操作', 'Maximum AI input actions') },
+                      h('input', { className: 'kvmflow-input', type: 'number', min: 1, max: 40, value: actionLimit,
+                        placeholder: t('留空不额外限制', 'No extra limit'), onChange: (event: any) => setActionLimit(event.target.value) })),
+                    t('达到上限后仅核验并停止。每次点击、按键组合或文本输入各计一次。', 'Verify and stop at the limit. Each click, chord or text entry counts once.')) : null,
+                  h('label', { className: 'kvmflow-row' },
+                    h('input', { type: 'checkbox', checked: sessionMode, onChange: (event: any) => setSessionMode(event.target.checked) }),
+                    t('使用独立 DSH 会话', 'Use a separate DSH session')),
+                  h('div', { className: 'kvmflow-hint' }, sessionMode
+                    ? t('将打开独立 DSH 会话。请确认并发送提示词，发送后返回这里查看进度或接管。', 'Send the prepared prompt in the separate DSH session, then return here to monitor or take over.')
+                    : nativePlanner
+                      ? t('使用设置页的模型，在面板中连续观察。历史图片可能增加用量。引擎不可用时切回单帧模式。', 'Use the Settings model with recent frames. History may cost more. Falls back to single-frame mode when unavailable.')
+                      : t('直接在面板中运行，使用设置页的视觉模型。', 'Run here with the vision model from Settings.')),
+                  h('div', { className: 'kvmflow-hint' }, t('发给模型的截图会保存在 DSH 附件中。输入密码前请先选择隐私接管。', 'DSH keeps images sent to the model. Use private takeover before entering secrets.')),
                   h(Btn, {
                     kind: 'primary',
                     icon: 'sparkles',
                     disabled: deviceId === '' || busy !== '' || smartGoal.trim() === '',
                     onClick: () => { void startSmartRecording(); },
-                  }, t('开始 AI 智能录制', 'Start AI smart recording')),
-                  h('p', { className: 'kvmflow-hint' }, t('AI 会操作实时画面并自动标记步骤；途中阻塞可补充提示词或人工接管继续，完成后审阅关键步骤并生成草稿。', 'AI drives the screen and marks stages. If it blocks, add guidance or take over, then review the key steps and generate a draft.')),
+                  }, sessionMode ? t('打开录制会话', 'Open recording session') : t('开始 AI 智能录制', 'Start AI smart recording')),
+                  h('p', { className: 'kvmflow-hint' }, t('AI 会操作设备并标记步骤。你可以随时补充要求、接管或停止。', 'AI operates the device and marks steps. Guide, take over or stop at any time.')),
                 ),
             )
             : h('div', { className: 'kvmflow-col' },
@@ -2691,10 +2905,11 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 onClick: async () => {
                   const value = await runRpc(t('停止录制', 'Stop recording'), 'record.stop');
                   if (value !== undefined) {
+                    setManualFinished(value.recording.id);
                     shared.notify(
                       t('录制结束，已保存步骤与截图。', 'Recording stopped; steps and screenshots saved.'),
                       'ok',
-                      { label: t('查看录制', 'Review recording'), onClick: () => shared.setTab('recorder') },
+                      { label: t('查看录制', 'Review recording'), onClick: () => openReview({ recordingId:value.recording.id }) },
                     );
                     await refresh();
                   }
@@ -2704,39 +2919,72 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const recordingCard = h(Card, {
           icon: 'record',
           title: smartSession === undefined ? t('录制', 'Recording') : t('AI 智能录制', 'AI smart recording'),
-          subtitle: smartSession === undefined ? (recording === undefined ? undefined : t('录制中', 'recording')) : smartStatusLabel(t, smartSession.status).label,
-        }, recordingCardBody);
+          subtitle: smartSession === undefined ? (recording === undefined ? undefined : t('录制中', 'recording')) : smartStatusLabel(t, smartSession.waitingForAgent ? 'waiting' : smartSession.status).label,
+        }, recordingElsewhere ? h('div', { className: 'kvmflow-actions' },
+          h('span', { className: 'kvmflow-hint' }, t('另一台设备正在录制。', 'Recording on another device.')),
+          h(Btn, { small: true, onClick: () => shared.setDeviceId(state.activeRecording.deviceId) }, t('切回录制设备', 'Return to recording device')),
+        ) : runningHere && !smartSession ? h('div', { className: 'kvmflow-actions' },
+          h('span', { className: 'kvmflow-hint' }, t('当前设备正在执行工作流。', 'A workflow is running on this device.')),
+          h(Btn, { small: true, onClick: () => shared.setTab('runs') }, t('查看执行', 'View run')),
+        ) : h(React.Fragment, null,
+          !smartSession && !recording && manualFinished && state.recordings.some((r:any) => r.id === manualFinished)
+            ? h('div', { className:'kvmflow-smart-banner ok' }, t('人工录制已保存', 'Manual recording saved'),
+              h(Btn, { kind:'primary', icon:'sparkles', onClick:() => openReview({ recordingId:manualFinished }) },
+                t('审阅并智能编排', 'Review and arrange'))) : null,
+          recordingCardBody));
         return h('div', { className: cn('kvmflow-grid', wide ? 'wide' : 'two') },
           h('div', null,
             h(Card, {
               icon: 'monitor',
+              className: 'kvmflow-viewer',
               title: t('实时画面', 'Live screen'),
               subtitle: device?.name ?? t('未选择设备', 'No device'),
               // Viewer controls stay on the title line, right-aligned.
               actions: [
-                  h(Btn, { icon: 'camera', onClick: () => { void capture(); }, disabled: deviceId === '' }, t('截图', 'Snapshot')),
-                  h('select', {
-                    className: 'kvmflow-select kvmflow-inline-select',
-                    value: previewMode,
-                    'aria-label': t('预览方式', 'Preview mode'),
-                    title: t('实时视频需要设备 Web 账号；截图模式按下拉右侧的帧率轮询', 'Real-time video needs the device web account; snapshot mode polls at the rate set next to it'),
-                    onChange: (event: any) => {
-                      const next = event.target.value;
-                      setPreviewMode(next);
-                      try { window.localStorage.setItem('kvmflow.preview', next); } catch { /* ignore */ }
-                      if (deviceId !== '') void rpc('device.update', { id: deviceId, preview: next }).catch(() => {});
-                      setFrameError('');
-                      setVideoError('');
+                  manualFrame && !unrecorded && device && hardware?.snapshotWidths?.length ? h('select', {
+                    className: 'kvmflow-select kvmflow-inline-select', value: String(previewWidth),
+                    'aria-label': t('单帧分辨率', 'Still image size'),
+                    onChange: (event: any) => setPreviewWidth(Number(event.target.value)),
+                  }, h('option', { value: '0' }, t('原图', 'Original')),
+                  ...hardware.snapshotWidths.map((width: number) => h('option', { key: width, value: String(width) }, width + ' px'))) : null,
+                  device && !unrecorded && (manualFrame || features.snapshotPolling || (isNano && videoLive)) ? h(Btn, {
+                    icon: 'camera', onClick: async () => {
+                      if (!videoLive) { await capture(manualFrame ? previewWidth : undefined); return; }
+                      if (nanoH264) {
+                        // A panel still must not switch the device encoder. Evidence stays on the Host.
+                        const video = videoRef.current;
+                        if (!video?.videoWidth || video.readyState < 2) return;
+                        const canvas = document.createElement('canvas');
+                        canvas.width = video.videoWidth;
+                        canvas.height = video.videoHeight;
+                        canvas.getContext('2d')?.drawImage(video,0,0);
+                        setStill(canvas.toDataURL('image/jpeg',0.95));
+                        return;
+                      }
+                      const shot = await capture(undefined, true);
+                      if (shot) setStill(`data:${shot.mediaType};base64,${shot.data}`);
+                      else shared.notify(t('暂时无法截图，请稍后重试。', 'Snapshot unavailable. Try again shortly.'), 'warn');
                     },
+                  }, manualFrame ? t('获取单帧', 'Get still') : t('截图', 'Snapshot')) : null,
+                  device && features.snapshotPolling ? h('select', {
+                    className: 'kvmflow-select kvmflow-inline-select',
+                    value: videoFallback ? 'fallback' : videoConnecting ? 'connecting' : protocol ? 'video' : 'snapshot',
+                    disabled: !canChoose,
+                    title: !device.hasWebCredentials ? t('请在设备页配置 Web 账号以启用实时视频。', 'Configure web credentials in Devices to enable video.')
+                      : t('刷新频率只控制截图轮询，实时视频使用设备帧率。', 'The refresh setting controls polling only. Live video follows the device.'),
+                    'aria-label': t('预览方式', 'Preview mode'),
+                    onChange: (event: any) => chooseMode(event.target.value),
                   },
+                    videoFallback ? h('option', { value:'fallback', disabled:true }, t('截图轮询（临时）','Snapshot polling (temporary)')) : null,
+                    videoConnecting ? h('option', { value:'connecting', disabled:true }, t('视频连接中…','Connecting video…')) : null,
                     h('option', { value: 'video' }, t('实时视频', 'Live video')),
                     h('option', { value: 'snapshot' }, t('截图轮询', 'Snapshot polling')),
-                  ),
-                  previewMode === 'video' ? null : h('select', {
+                  ) : null,
+                  !device || !features.snapshotPolling || (protocol && !videoError) ? null : h('select', {
                     className: 'kvmflow-select kvmflow-inline-select',
                     value: String(frameIntervalMs),
                     'aria-label': t('预览刷新频率', 'Preview refresh rate'),
-                    title: t('设备公开 API 限 5 次/秒，且与键鼠事件共用；调高预览会挤占操作余量', 'The public API allows 5 requests/second shared with HID input, so a faster preview leaves less room for input'),
+                    title: t('截图与键鼠共用设备请求额度。', 'Captures and input share the device request quota.'),
                     onChange: (event: any) => chooseFrameInterval(Number(event.target.value)),
                   },
                     h('option', { value: '2000' }, t('0.5 帧/秒', '0.5 fps')),
@@ -2757,6 +3005,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   }, wide ? h(IconCollapse) : h(IconExpand)),
               ],
             },
+              h(Modal, { open: !!still && !unrecorded, wide: true, title: t('截图', 'Snapshot'), onClose: () => setStill('') },
+                still ? h('img', { className: 'kvmflow-image-full', src: still, alt: t('当前画面截图', 'Current screen snapshot') }) : null),
               deviceId === '' ? h('div', { className: 'kvmflow-screen-wrap' }, h('div', { className: 'kvmflow-screen-empty' }, t('先在“设备”页添加并选择一个 KVM。', 'Add and select a KVM on the Devices tab first.'))) : null,
               deviceId === '' ? null : h('div', {
                 ref: screenRef,
@@ -2765,6 +3015,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 role: 'application',
                 'aria-label': t('KVM 画面，点击可发送鼠标，聚焦后可用键盘', 'KVM screen; click for mouse and focus for keyboard'),
                 onMouseMove: (event: any) => {
+                  if (relative) { relativeMouse.move(event.nativeEvent); return; }
                   const { x, y } = point(event);
                   lastPoint.current = { x, y };
                   setPointer(current => {
@@ -2772,17 +3023,22 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     return { x, y };
                   });
                   // A drag has to reach the target while the button is held. The
-                  // device answers 5 requests/second, so moves coalesce and the
-                  // newest position wins instead of queueing every sample.
-                  if (heldButton.current !== 0) {
+                  // selected driver determines the interval between drag updates.
+                  if (isNano && followMouse && videoLive && !videoLocked && !pointerLocked && !heldButton.current && !event.buttons) {
+                    hover.current.pending = true;
+                    scheduleHover();
+                  }
+                  if (!pointerLocked && heldButton.current !== 0) {
                     const now = Date.now();
-                    if (now - dragAt.current >= 200) {
+                    if (now - dragAt.current >= (liveInput ? 24 : features.dragIntervalMs)) {
                       dragAt.current = now;
                       void send([['mouse_abs', heldButton.current, x, y, 0, 0]], 'drag', true);
                     }
                   }
                 },
                 onMouseLeave: () => {
+                  relativeMouse.leave();
+                  cancelHover();
                   setPointer(undefined);
                   releaseHeld();
                 },
@@ -2793,6 +3049,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 onKeyUp: keyUp,
                 onFocus: () => setFocused(true),
                 onBlur: () => {
+                  relativeMouse.stop();
                   setFocused(false);
                   const codes = Object.keys(pressed);
                   setPressed({});
@@ -2801,19 +3058,26 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   }
                 },
               },
-                videoLive
+                videoLive || mjpeg
                   ? h('div', { className: cn('kvmflow-screen-stage', videoSize === undefined ? 'kvmflow-screen-pending' : '') },
-                    h('video', {
+                    mjpeg ? h('img', {
+                      ...mjpeg, className:'kvmflow-screen', alt:t('实时画面','Live screen'), draggable:false,
+                      onLoad:(event:any) => {
+                        const image = event.currentTarget;
+                        mjpeg.onLoad();
+                        if (videoSize?.width !== image.naturalWidth || videoSize?.height !== image.naturalHeight) {
+                          setVideoSize({ width:image.naturalWidth, height:image.naturalHeight });
+                          void applyDetected(image);
+                        }
+                      },
+                    }) : h('video', {
                       ref: videoRef,
                       className: 'kvmflow-screen',
                       autoPlay: true,
                       muted: true,
                       playsInline: true,
-                      onLoadedMetadata: (event: any) => {
-                        const element = event.currentTarget;
-                        setVideoSize({ width: element.videoWidth, height: element.videoHeight });
-                        void applyDetected(element);
-                      },
+                      onLoadedData: (event: any) => inspectVideo(event.currentTarget),
+                      onResize: (event: any) => inspectVideo(event.currentTarget),
                     }),
                     isFullFrameMapping(mapping) ? null : h('div', {
                       className: 'kvmflow-screen-target',
@@ -2827,7 +3091,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     }),
                   )
                   : frame === undefined
-                  ? h('div', { className: 'kvmflow-screen-empty' }, frameError === '' ? (live ? t('正在获取画面…', 'Capturing…') : t('画面已暂停', 'Screen paused')) : t('无画面信号', 'No video signal'))
+                  ? h('div', { className: 'kvmflow-screen-empty' }, frameError ? t('无画面信号', 'No video signal') : !live ? t('画面已暂停', 'Screen paused') :
+                      manualFrame ? t('视频不可用，可重试或获取单帧。', 'Video unavailable. Retry or get a still.') :
+                        protocol && !polling ? t('正在连接实时视频…', 'Connecting to video…') : t('正在获取画面…', 'Capturing…'))
                   : h('div', { className: 'kvmflow-screen-stage' },
                     h('img', {
                       className: 'kvmflow-screen',
@@ -2854,63 +3120,65 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   h('div', { className: 'kvmflow-screen-overlay-title' },
                     smartSession?.status === 'blocked'
                       ? t('AI 正在等待你的处理', 'AI is waiting for you')
-                      : t('AI 正在操作目标机', 'AI is driving the target')),
-                  h('div', { className: 'kvmflow-hint', style: { color: 'rgba(255,255,255,0.82)', margin: 0, maxWidth: '34em' } },
-                    smartSession?.status === 'blocked'
-                      ? t('请在右侧录制面板补充提示词，或先接管后再手动操作。', 'Guide the AI from the recording panel, or take over to operate manually.')
-                      : t('如需亲自操作，请先点击“人工接管”；AI 会在当前动作结束后暂停。', 'Take over to control the screen yourself; AI pauses after its current action.')),
+                      : smartSession?.waitingForAgent ? t('等待 AI 会话接入', 'Waiting for AI session') : t('AI 正在操作目标机', 'AI is driving the target'),
                   h(Btn, {
                     kind: 'primary',
                     icon: 'target',
                     disabled: busy !== '',
                     onClick: () => { void requestTakeover(); },
-                  }, takeoverMode === 'private' ? t('隐私输入接管', 'Take over privately') : takeoverMode === 'temporary' ? t('临时接管', 'Take over temporarily') : t('人工接管', 'Take over')),
+                  }, takeoverMode === 'private' ? t('隐私输入接管', 'Take over privately') : takeoverMode === 'temporary' ? t('临时接管', 'Take over temporarily') : t('人工接管', 'Take over'))),
                 ) : null,
               ),
               deviceId === '' ? null : h('div', { className: 'kvmflow-screen-status' },
-                h('span', { className: cn('kvmflow-dot', videoLive || frameError === '' ? 'on' : 'err') }),
+                h('span', { className: cn('kvmflow-dot', videoLive || (polling && frame && !frameError) ? 'on' : videoError || frameError ? 'err' : '') }),
                 h('span', null, videoLive
-                  ? `${videoSize === undefined ? '—' : `${videoSize.width}×${videoSize.height}`} · WebRTC`
+                  ? `${videoSize === undefined ? '—' : `${videoSize.width}×${videoSize.height}`} · ${nanoH264 ? 'H.264 · WebRTC' : isNano ? 'MJPEG' : 'WebRTC'}`
                   : (frameError === '' ? (frame === undefined ? '—' : `${frame.width}×${frame.height} · ${(frame.bytes / 1024).toFixed(0)} KB`) : t('无信号', 'No signal'))),
-                isFullFrameMapping(mapping) ? null : (() => {
+                isFullFrameMapping(mapping) || (!frame && !videoSize) ? null : (() => {
                   const sourceWidth = videoLive ? (videoSize?.width ?? 0) : (frame?.width ?? 0);
                   const sourceHeight = videoLive ? (videoSize?.height ?? 0) : (frame?.height ?? 0);
                   const targetWidth = Math.round((mapping.right - mapping.left) * sourceWidth);
                   const targetHeight = Math.round((mapping.bottom - mapping.top) * sourceHeight);
                   return h('span', null, t(`目标区 ${targetWidth}×${targetHeight}`, `target ${targetWidth}×${targetHeight}`));
                 })(),
-                pointer === undefined ? null : h('span', { className: 'kvmflow-screen-readout' }, `${pointer.x.toFixed(3)}, ${pointer.y.toFixed(3)}`),
-                h('span', null, live ? t('实时', 'LIVE') : t('已暂停', 'PAUSED')),
+                relative ? h('span',null,relativeMouse.captured ? t('鼠标已捕获 · Esc 退出','Mouse captured · Esc to exit') : t('点击画面捕获鼠标','Click to capture mouse'))
+                  : pointer === undefined ? null : h('span', { className: 'kvmflow-screen-readout' }, `${pointer.x.toFixed(3)}, ${pointer.y.toFixed(3)}`),
+                h('span', null, interrupted ? t('正在恢复视频', 'Reconnecting') : videoLive ? t('实时', 'LIVE') + (videoFps === undefined ? '' : ` · ${videoFps} fps`) : polling ? t('截图轮询', 'Snapshot polling') :
+                  frame ? t(`单帧 · ${formatTime(frame.capturedAt)}`, `Still · ${formatTime(frame.capturedAt)}`) :
+                    !live ? t('已暂停', 'Paused') : videoError ? t('未连接', 'Disconnected') : t('连接中', 'Connecting')),
                 focused ? h('span', { className: 'kvmflow-screen-focus' }, t('键盘已接管 · 按 Tab 退出', 'Keyboard captured · Tab to leave')) : null,
               ),
               deviceId === '' ? null : h('div', { className: 'kvmflow-actions', style: { marginTop: '10px' } },
                 ...visiblePresets.map(entry => h(Btn, {
                   key: `preset-${entry.label}`,
                   onClick: () => shortcut(entry.keys),
-                  disabled: smartLocked,
+                  disabled: keyboardLocked,
                   title: t(`发送 ${entry.label}`, `Send ${entry.label}`),
                 }, entry.label)),
                 ...customShortcuts.map(entry => h(Btn, {
                   key: `custom-${entry.label}`,
                   onClick: () => shortcut(entry.keys),
-                  disabled: smartLocked,
+                  disabled: keyboardLocked,
                   title: t(`发送 ${entry.label}`, `Send ${entry.label}`),
                 }, entry.label)),
                 h(Btn, {
                   onClick: () => { setShortcutError(''); setShortcutOpen(true); },
-                  disabled: smartLocked,
+                  disabled: keyboardLocked,
                   title: t('添加快捷键', 'Add a shortcut'),
                   'aria-label': t('添加快捷键', 'Add a shortcut'),
                 }, '+'),
               ),
               frameError === '' || videoLive ? null : h('div', { className: 'kvmflow-notice err', style: { marginTop: '10px', marginBottom: 0 } },
                 h('span', { className: 'kvmflow-notice-msg' }, h(Glyph, { name: 'bug', size: 15 }), h('span', null, frameError)),
-                h(Btn, { small: true, icon: 'refresh', onClick: () => { void capture(); } }, t('重试截图', 'Retry snapshot')),
+                manualFrame || unrecorded ? null : h(Btn, { small: true, icon: 'refresh', onClick: () => { void capture(); } }, t('重试截图', 'Retry snapshot')),
               ),
               videoError === '' || videoLive ? null : h('div', { className: 'kvmflow-notice', style: { marginTop: '10px', marginBottom: 0 } },
-                h('span', null, t(`实时视频不可用：${videoError}`, `Live video unavailable: ${videoError}`)),
+                h('span', null, polling ? t(`已回退到截图轮询，实时视频不可用 · ${videoError}`, `Using snapshot polling · ${videoError}`) :
+                  (isGl || isNano) && /CERT_CHANGED|certificate|证书|self.signed/i.test(videoError)
+                    ? t('请在「设备 → 编辑 → 高级设置」中核对证书。', 'Verify the certificate under Devices → Edit → Advanced.')
+                    : t(`实时视频不可用：${videoError}`, `Live video unavailable: ${videoError}`)),
                 h('span', { className: 'kvmflow-actions' },
-                  h(Btn, { icon: 'refresh', onClick: () => { setVideoError(''); setVideoRetry(value => value + 1); }, disabled: deviceId === '' }, t('重试', 'Retry')),
+                  !isNano && typeof RTCPeerConnection === 'undefined' ? null : h(Btn, { icon: 'refresh', onClick: retry }, t('重试视频', 'Retry video')),
                 ),
               ),
 
@@ -2922,8 +3190,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   type: privateInput ? 'password' : 'text',
                   autoComplete: 'off',
                   value: text,
-                  disabled: smartLocked,
-                  placeholder: privateInput ? t('隐私输入 · 不保存历史', 'Private input · no history') : t('输入 ASCII 文本（Linkr 文本通道，↑/↓ 翻历史）', 'Type ASCII text (Linkr text channel, ↑/↓ for history)'),
+                  disabled: keyboardLocked,
+                  placeholder: privateInput ? t('隐私输入 · 不保存历史', 'Private input · no history') : isNano ? t('输入 ASCII 文本（美式键盘布局）','Type ASCII text using a US keyboard layout') : isGl ? t('输入 ASCII 文本（GLKVM 键盘布局）', 'Type ASCII text using the GLKVM keymap') : t('输入 ASCII 文本（Linkr 文本通道，↑/↓ 翻历史）', 'Type ASCII text (Linkr text channel, ↑/↓ for history)'),
                   onChange: (event: any) => { setText(event.target.value); setHistoryCursor(-1); },
                   onKeyDown: (event: any) => {
                     if (event.key === 'Enter') {
@@ -2941,7 +3209,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     }
                   },
                 }),
-                h(Btn, { kind: 'primary', icon: 'send', onClick: typeText, disabled: smartLocked || text === '' || deviceId === '' }, t('输入', 'Type')),
+                h(Btn, { kind: 'primary', icon: 'send', onClick: typeText, disabled: keyboardLocked || text === '' || deviceId === '' }, t('输入', 'Type')),
                 h(Btn, {
                   icon: 'history',
                   onClick: () => setHistoryOpen((open: boolean) => !open),
@@ -3106,11 +3374,15 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             ),
             h(Card, { icon: 'detailed', title: t('键鼠操作日志', 'Input log') },
               h(CardActions, null,
+                h(Btn, {
+                  small: true, onClick: () => setNewestFirst(value => !value),
+                  title: newestFirst ? t('最新操作显示在底部', 'Show newest at the bottom') : t('最新操作显示在顶部', 'Show newest at the top'),
+                }, newestFirst ? t('切为正序', 'Oldest first') : t('切为倒序', 'Newest first')),
                 h(Btn, { small: true, icon: 'trash', onClick: () => shared.setLogs([]), disabled: logs.length === 0 }, t('清空', 'Clear')),
               ),
               logs.length === 0
                 ? h('div', { className: 'kvmflow-hint' }, t('尚无操作。', 'No actions yet.'))
-                : h('div', { className: 'kvmflow-log' }, logs.slice(-80).map((entry, index) => h('div', { key: index, className: cn('kvmflow-log-row', entry.kind === 'err' ? 'err' : entry.kind === 'warn' ? 'warn' : '') },
+                : h('div', { className: 'kvmflow-log', ref: inputLogRef }, inputRows.map((entry, index) => h('div', { key: index, className: cn('kvmflow-log-row', entry.kind === 'err' ? 'err' : entry.kind === 'warn' ? 'warn' : '') },
                   h('span', { className: 'kvmflow-log-time' }, formatTime(entry.at)),
                   h('span', null, entry.message),
                 ))),
@@ -3118,12 +3390,48 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           ),
           h('div', null,
             recordingCard,
+            device ? h(Card, { className:'kvmflow-hardware', icon:'monitor', title:hardwareTitle, subtitle:deviceInfo?.firmware || '—' },
+              videoSettings,
+              h('dl',{className:'kvmflow-kv'}, ...deviceRows.map(([label,value]) =>
+                h(React.Fragment, {key:label}, h('dt',null,label), h('dd',null,value)))),
+              isLinkr ? h(React.Fragment,null,
+                h('div',{className:'kvmflow-row'},
+                  h('label',{className:'kvmflow-row'},
+                    h('input',{type:'checkbox',checked:nativeEnabled,disabled:videoLocked,
+                      onChange:(event:any)=>{
+                        const enabled = event.target.checked;
+                        setNativeEnabled(enabled);
+                        try { window.localStorage.setItem('kvmflow.linkrInput.'+deviceId,enabled?'auto':'http'); } catch { /* optional */ }
+                      }}),
+                    t('优先实时键鼠','Prefer live input')),
+                  nativeEnabled && !videoLocked && videoLive && !liveInputAvailable && !interrupted && inputState !== 'connecting' && inputState !== 'recovering'
+                    ? h(Btn,{small:true,icon:'refresh',onClick:sendLive ? ()=>setVideoRevision(v=>v+1) : retry},
+                      sendLive ? t('刷新状态','Refresh status') : t('重连键鼠','Reconnect input')) : null),
+                h('div',{className:'kvmflow-hint'},inputHint),
+              ) : null,
+              isNano ? h(React.Fragment,null,
+                !relative && h('label',{className:'kvmflow-row'},
+                  h('input',{type:'checkbox', checked:followMouse && !videoLocked, disabled:videoLocked || videoBusy || !videoLive,
+                    onChange:(e:any)=>setFollowMouse(e.target.checked)}),
+                  t('鼠标跟随移动（仅手动预览）','Follow pointer (manual preview only)')),
+                h('div',{className:'kvmflow-hint'},t('录制和执行共用 MJPEG。切换编码可能中断其他观看端。','Recording and playback share MJPEG. Switching codecs can interrupt other viewers.')),
+              ) : null,
+              isGl && hardware?.mouse && relative && !canChangeMouse ? h('div', { className: 'kvmflow-hint' }, t('请在 GLKVM 控制台选择绝对鼠标模式后再点击画面。', 'Select absolute mouse mode in GLKVM before clicking the screen.')) : null,
+              relative && canChangeMouse ? h('div',{className:'kvmflow-hint'},t('相对移动用于手动预览。录制和执行前请切回绝对坐标。','Relative movement is for manual preview. Switch to absolute before recording or playback.')) : null,
+              ocrAvailable ? h(Btn, {
+                small: true, disabled: !!busy, onClick: async () => {
+                  const result = await runRpc(t('设备文字识别', 'On-device OCR'), 'screen.ocr', { deviceId });
+                  if (result) setOcrText(result.text || t('没有识别到文字', 'No text detected'));
+                },
+              }, t('识别屏幕文字', 'Read screen text')) : null,
+              ocrText && ocrAvailable ? h('pre', { className: 'kvmflow-pre' }, ocrText) : null,
+            ) : null,
             h(Card, { icon: 'document', title: t('设备与数据', 'Device and data') },
               h('dl', { className: 'kvmflow-kv' },
                 h('dt', null, t('设备', 'Device')), h('dd', null, device?.name ?? '—'),
                 h('dt', null, t('地址', 'Origin')), h('dd', { className: 'kvmflow-mono' }, device?.baseUrl ?? '—'),
                 h('dt', null, t('数据目录', 'Data dir')), h('dd', { className: 'kvmflow-mono' }, state.dataDir ?? '—'),
-                h('dt', null, t('驱动', 'Driver')), h('dd', null, device?.driver ?? '—'),
+                h('dt', null, t('驱动', 'Driver')), h('dd', null, device ? hardwareNames[device.driver] : '—'),
               ),
             ),
           ),
@@ -3198,17 +3506,28 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             await refresh();
           }
         };
-        const askAi = async (recording: any): Promise<void> => {
+        const askAi = async (recording: any, mode: 'smart' | 'sequence' | 'session' = 'smart'): Promise<void> => {
           const result = await runRpc(t('保存审阅', 'Save review'), 'record.review', { id: recording.id, ids: included });
           if (!result) return;
+          if (mode !== 'session') {
+            const draft = await runRpc(t('正在生成草稿', 'Generating draft'), 'record.draft', { id: recording.id, mode });
+            await refresh();
+            if (draft?.id) {
+              notify(t('已生成新草稿，尚未执行。', 'New draft created. No playback started.'), 'ok');
+            }
+            return;
+          }
           const prompt = recordingWorkflowPrompt(result.recording);
           await shared.handPrompt(
             prompt,
-            t('已在新会话中启动 AI 工作流生成，请补充目标描述。', 'Started a new session for AI workflow generation; add your goal there.'),
+            t('已填好草稿生成提示，检查后点击发送。', 'Review and send the prepared workflow prompt.'),
             t('无法自动创建会话，提示词已显示在下方，请手动复制。', 'Could not open a session automatically; copy the prompt shown below.'),
           );
         };
         const selected = (detail?.id === selectedId ? detail : undefined) ?? (active !== undefined && active.id === selectedId ? { id: active.id, name: active.name, status: 'recording', events: [], steps: [], createdAt: active.startedAt } : undefined);
+        const status = state.drafts?.[selectedId] ?? selected?.draft;
+        const draftId = status?.workflowId ?? selected?.ai?.workflowId ?? selected?.draft?.workflowId;
+        const disabled = !!busy || loading || !included.length || arranging(status);
         const [preview, setPreview] = useState(undefined as undefined | { path: string; label: string });
         const recordingBase = selected === undefined ? '' : `recordings/${selected.id}/`;
         const openShot = (path: string | undefined, label: string): void => {
@@ -3259,16 +3578,15 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             title: selected === undefined ? t('录制详情', 'Recording detail') : selected.name,
             subtitle: selected === undefined ? t('未选择', 'none') : selected.status,
             actions: selected === undefined ? undefined : [
-              selected.ai?.workflowId && state.workflows.some((flow: any) => flow.id === selected.ai.workflowId)
+              draftId && state.workflows.some((flow: any) => flow.id === draftId)
                 ? h(Btn, { small: true, icon: 'workflow', onClick: () => {
-                  shared.setWorkflowDraft((draft: any) => ({ ...draft, id: selected.ai.workflowId }));
+                  shared.setWorkflowDraft((draft: any) => ({ ...draft, id: draftId }));
                   shared.setTab('workflows');
                 } }, t('打开草稿', 'Open draft')) : null,
-              selected.status !== 'stopped' ? null : h(Btn, { kind: 'primary', small: true, icon: 'sparkles', disabled: !!busy || loading || !included.length, onClick: () => { void askAi(selected); } }, t('按选择生成草稿', 'Draft from selection')),
               selected.status === 'recording' ? null : h(ConfirmButton, {
                 kind: 'danger',
                 small: true,
-                disabled: busy !== '',
+                disabled: !!busy || arranging(status),
                 confirmTitle: t('删除录制', 'Delete recording'),
                 confirmLabel: t(`确定要删除录制“${selected.name}”吗？`, `Delete recording "${selected.name}"?`),
                 confirmDetail: t('录制的 HID 事件流、人工步骤以及所有截图都会永久删除。', 'All recorded HID events, steps, and screenshots will be permanently deleted.'),
@@ -3288,6 +3606,19 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   h('dt', null, t('开始', 'Started')), h('dd', null, formatDateTime(selected.createdAt)),
                   h('dt', null, t('事件', 'Events')), h('dd', null, String(selected.events?.length ?? 0)),
                 ),
+                selected.status === 'stopped' ? h('div', { className: 'kvmflow-actions' },
+                  h(Btn, { kind:'primary', icon:'sparkles', disabled, onClick: () => { void askAi(selected); } },
+                    arranging(status) || busy === t('正在生成草稿','Generating draft') ? t('正在生成草稿','Generating draft') : t('智能编排工作流','Arrange workflow with AI')),
+                  h('select', { className:'kvmflow-select kvmflow-inline-select', value:'', disabled,
+                    'aria-label': t('更多生成方式','More drafting options'), onChange:(event:any)=>{
+                      const mode = event.target.value;
+                      if (mode === 'sequence' || mode === 'session') void askAi(selected,mode);
+                    } },
+                    h('option', { value:'', disabled:true }, t('更多','More')),
+                    h('option', { value:'sequence' }, t('按原始顺序生成草稿','Draft in recorded order')),
+                    h('option', { value:'session' }, t('使用独立 DSH 会话生成','Draft in a separate DSH session'))),
+                  h('span', { className:'kvmflow-hint' }, t(`仅使用勾选的 ${included.length} 步`, `Only ${included.length} selected steps`))) : null,
+                h(ArrangementSummary, { status, t }),
                 h(ObservationSummary, { stats: selected.observation, t }),
                 selected.ai === undefined ? null : h('div', { className: 'kvmflow-col' },
                   h('div', { className: 'kvmflow-kv' },
@@ -3323,6 +3654,11 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                       h('span', { className: 'kvmflow-step-name' }, step.name || t(`操作 ${index + 1}`, `Action ${index + 1}`)),
                       h('span', { className: 'kvmflow-hint' }, step.source === 'ai' ? 'AI' : t('人工', 'Manual'), ` · #${step.startSeq}–${step.endSeq}`)),
                     step.description ? h('div', { className: 'kvmflow-muted' }, step.description) : null,
+                    step.proposal ? h('div', { className: 'kvmflow-hint' },
+                      t('建议步骤 · ', 'Proposed step · '),
+                      (step.proposal.actions ?? [step.proposal]).map((item: any) => item.type === 'text'
+                        ? `${item.target} ← ${item.text}` : item.target ?? item.key ?? item.keys?.join(' + ')).join(' → ')) :
+                      step.activity?.clicks ? h('div', { className: 'kvmflow-hint' }, t('需根据操作前画面确认目标', 'Identify the target from the before image')) : null,
                     h('div', { className: 'kvmflow-thumb-row' }, ...['before', 'after'].filter(side => step[side]).map(side => {
                       const path = shotSrc(step[side]);
                       const label = side === 'before' ? t('步骤前', 'Before') : t('步骤后', 'After');
@@ -3839,57 +4175,40 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       };
 
       function RunPreview(shared: any): any {
-        const { state, deviceId, rpc, t, setTab, setDeviceId } = shared;
-        const id = deviceId !== '' ? deviceId : (state.defaultDeviceId ?? '');
+        const { state, deviceId: id, rpc, t, setTab, setDeviceId } = shared;
         const device = (state.devices ?? []).find((entry: any) => entry.id === id);
-        const [frame, setFrame] = useState(undefined);
-        const [frameError, setFrameError] = useState('');
-        const [paused, setPaused] = useState(false);
-        const inFlight = useRef(false);
-        const rateBackoffUntil = useRef(0);
-        const capture = useCallback(async () => {
-          if (!device || inFlight.current || Date.now() < rateBackoffUntil.current) return;
-          inFlight.current = true;
-          try {
-            const value = await rpc('screen.snapshot', { deviceId: id });
-            setFrame(value);
-            setFrameError('');
-          } catch (error: any) {
-            setFrameError(error?.message ?? String(error));
-            if (typeof error?.code === 'string' && error.code.includes('RATE_LIMITED')) rateBackoffUntil.current = Date.now() + 3000;
-          } finally {
-            inFlight.current = false;
-          }
-        }, [id, rpc, !!device]);
-        useEffect(() => { setFrame(undefined); setFrameError(''); }, [id]);
-        useEffect(() => {
-          if (id === '' || paused) return undefined;
-          const poll = () => { if (!document.hidden) void capture(); };
-          poll();
-          const timer = setInterval(poll, 1500);
-          return () => clearInterval(timer);
-        }, [id, paused, capture]);
+        // Opening history should never start a connection to the previous target.
+        const [live, setLive] = useState(shared.running === true);
+        const { screenRef, videoRef, videoLive, mjpeg, videoError, retry, frame, frameError, capture, polling } =
+          useDevicePreview(device, live, rpc, t, shared.reportDeviceHealth, {
+            sharedVideo: device?.driver === 'linkr' && shared.linkPreview?.deviceId === id ? shared.linkPreview : undefined,
+          });
         const openLive = () => { setDeviceId(id); setTab('live'); };
         if (!device) return null;
+        const label = live ? t('暂停', 'Pause') : t('查看实时画面', 'Start preview');
+        const unavailable = !!videoError && !polling;
         return h(Card, {
           icon: 'monitor',
           title: t('实时画面', 'Live screen'),
-          subtitle: device?.name ?? id,
+          subtitle: device.name,
           actions: [
-            h(Btn, { small: true, iconOnly: true, icon: 'refresh', onClick: () => { void capture(); }, disabled: inFlight.current, title: t('刷新', 'Refresh'), 'aria-label': t('刷新', 'Refresh') }),
-            h(Btn, { small: true, iconOnly: true, icon: paused ? 'play' : 'pause', onClick: () => setPaused((value: boolean) => !value), title: paused ? t('继续', 'Resume') : t('暂停', 'Pause'), 'aria-label': paused ? t('继续', 'Resume') : t('暂停', 'Pause') }),
+            live && (polling || unavailable) ? h(Btn, { small: true, iconOnly: true, icon: 'camera', onClick: () => { void capture(); }, title: t('获取单帧', 'Get still'), 'aria-label': t('获取单帧', 'Get still') }) : null,
+            live && videoError && typeof RTCPeerConnection !== 'undefined' ? h(Btn, { small: true, icon: 'refresh', onClick: retry }, t('重试视频', 'Retry video')) : null,
+            h(Btn, { small: true, iconOnly: live, icon: live ? 'pause' : 'play', onClick: () => setLive((value: boolean) => !value), title: label, 'aria-label': label }, live ? null : label),
             h(Btn, { small: true, iconOnly: true, icon: 'external', onClick: openLive, title: t('打开大屏实时画面', 'Open the live screen tab'), 'aria-label': t('打开大屏实时画面', 'Open the live screen tab') }),
           ],
         },
-          frame === undefined
-            ? h('div', { className: 'kvmflow-preview kvmflow-screen-empty', style: { aspectRatio: '16 / 9' } }, frameError === '' ? t('正在获取画面…', 'Loading screen…') : t('暂无画面', 'No signal'))
-            : h('img', {
-              className: 'kvmflow-preview',
-              src: `data:${frame.mediaType};base64,${frame.data}`,
-              alt: t('目标机实时画面', 'Target live screen'),
-              onClick: openLive,
-              title: t('点击打开实时画面页', 'Click to open the live screen tab'),
-            }),
+          h('div', { ref: screenRef },
+            mjpeg ? h('img', { ...mjpeg, className:'kvmflow-preview', alt:t('实时画面','Live screen'), onClick:openLive })
+              : videoLive ? h('video', { ref: videoRef, className: 'kvmflow-preview', autoPlay: true, muted: true, playsInline: true, onClick: openLive, title: t('点击打开实时画面页', 'Open live screen') })
+              : frame ? h('img', {
+                className: 'kvmflow-preview', src: `data:${frame.mediaType};base64,${frame.data}`,
+                alt: t('目标机画面', 'Target screen'), onClick: openLive,
+                title: t('点击打开实时画面页', 'Open live screen'),
+              }) : live ? h('div', { className: 'kvmflow-preview kvmflow-screen-empty' },
+                frameError || videoError || t('正在获取画面…', 'Loading screen…')) : null,
+            frame && !polling ? h('span', { className: 'kvmflow-hint' }, t('单帧', 'Still') + ' · ' + formatTime(frame.capturedAt)) : null,
+          ),
         );
       }
 
@@ -3957,6 +4276,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const awaiting = current?.awaiting;
         const actions: string[] = (awaiting?.actions ?? []).filter((action: string) => action !== 'route');
         const live = current !== undefined && !['succeeded', 'failed', 'aborted'].includes(current.status);
+        const monitor = live && current.id === state.activeRun?.id;
         const canPause = live && (current.status === 'running' || current.status === 'armed') && awaiting === undefined;
         const trace: any[] = current?.trace ?? [];
         const graphRun = current?.schema === 2;
@@ -4137,7 +4457,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             ),
           ),
           h('div', null,
-            h(RunPreview, { ...shared, key: current?.deviceId ?? shared.deviceId, deviceId: current?.deviceId ?? shared.deviceId }),
+            h(RunPreview, { ...shared, key: [current?.deviceId ?? shared.deviceId, current?.id, monitor].join(':'), deviceId: current?.deviceId ?? shared.deviceId, running: monitor }),
             h(Card, { icon: 'detailed', title: t('执行日志', 'Run log'), subtitle: `${current?.log?.length ?? 0}` },
               current === undefined
                 ? h('div', { className: 'kvmflow-hint' }, '—')
