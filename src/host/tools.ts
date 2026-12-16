@@ -16,6 +16,7 @@ import { frameToTarget, isFullFrame, mappingExtent, targetToFrame, type ViewMapp
 import type { Recorder } from './recorder.js';
 import type { Runner } from './runner.js';
 import type { SmartRecorder } from './smart.js';
+import type { KvmCuaRunner } from './kvm-cua.js';
 import { groundClick, hasPointerPress, type Location } from './flow/target.js';
 import { actionEvents } from './flow/actions.js';
 import { confirmPointWithVision, locateWithVision, verifyWithVision } from './model.js';
@@ -31,6 +32,7 @@ export interface ToolsDeps {
   store: Store;
   recorder: Recorder;
   smart: SmartRecorder;
+  cua?: KvmCuaRunner;
   runner: Runner;
   flows: FlowService;
   clientFor: ClientFor;
@@ -550,7 +552,15 @@ export function registerTools(deps: ToolsDeps): PanelTool {
       const access = smart.agent(args ?? {}, caller(exec), exec?.signal);
       const { device } = access;
       const events: LinkrEvent[] = [];
-      for (let index = 0; index < text.length; index += 120) events.push(['text', text.slice(index, index + 120)]);
+      // The interactive panel sends shorter text chunks with a short pause so
+      // long commands survive IME/composition timing on the target. Other
+      // callers keep their original batching.
+      const interactive = exec?.[panelHooks] !== undefined;
+      const chunk = interactive ? 24 : 120;
+      for (let index = 0; index < text.length; index += chunk) {
+        if (interactive && index > 0) events.push(['delay', 45]);
+        events.push(['text', text.slice(index, index + chunk)]);
+      }
       // Linkr types the event key by key on the target, so Enter must not be
       // queued right behind a long string or the command submits early.
       if (args?.submit === true) {
@@ -848,6 +858,19 @@ export function registerTools(deps: ToolsDeps): PanelTool {
     },
     async execute() {
       return { session: smart.view() ?? null };
+    },
+  });
+
+  register({
+    name: 'kvmflow_cua_status',
+    description: 'Read the background KVM CUA session: status, goal, expected outcome, action count, log tail, model usage. This loop reads full-resolution device frames on the Host and drives the target through the normal recorder; it does not operate the host desktop.',
+    parameters: objectSchema({}),
+    output: {
+      schema: anyObjectSchema(),
+      render: (_args: unknown, value: any) => [textBlock(JSON.stringify(value, null, 2))],
+    },
+    async execute() {
+      return { session: deps.cua?.view() ?? null };
     },
   });
 

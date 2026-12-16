@@ -11,6 +11,7 @@ import { Store } from './store.js';
 import { disposeDecoder } from './similarity.js';
 import { Recorder } from './recorder.js';
 import { SmartRecorder } from './smart.js';
+import { KvmCuaRunner } from './kvm-cua.js';
 import { Runner } from './runner.js';
 import { registerTools } from './tools.js';
 import { handleRpc } from './rpc.js';
@@ -44,9 +45,11 @@ export function apply(ctx, config = {}) {
         liveInput.forget(id);
         clientCache.get(id)?.client.dispose?.();
         clientCache.delete(id);
-        for (const key of sessionCache.keys())
-            if (key.startsWith(id + '|'))
+        for (const [key, session] of sessionCache)
+            if (key.startsWith(id + '|')) {
+                session.dispose();
                 sessionCache.delete(key);
+            }
     };
     const clientFor = (device) => {
         const key = clientKey(device, config.linkrMinIntervalMs ?? 230);
@@ -74,8 +77,10 @@ export function apply(ctx, config = {}) {
         sessionCache.set(key, session);
         if (sessionCache.size > 16) {
             const first = sessionCache.keys().next().value;
-            if (first !== undefined)
+            if (first !== undefined) {
+                sessionCache.get(first)?.dispose();
                 sessionCache.delete(first);
+            }
         }
         return session;
     };
@@ -85,9 +90,11 @@ export function apply(ctx, config = {}) {
         console.error('[kvmflow] recorder recovery failed:', error);
     });
     const smart = new SmartRecorder({ store, recorder });
+    const cua = new KvmCuaRunner({ ctx, store, recorder, clientFor });
     const runner = new Runner({ ctx, store, clientFor, controls: recorder.controls });
     const flows = new FlowService(store);
     const services = { ctx, store, recorder, smart, runner, flows, clientFor };
+    services.cua = cua;
     const panel = new PanelAgent(services, registerTools(services));
     ctx.effect(() => ctx.webServer.register({
         kind: 'prefix',
@@ -176,11 +183,15 @@ export function apply(ctx, config = {}) {
     ctx.effect(() => () => {
         panel.dispose();
         liveInput.forget();
+        cua.dispose();
         smart.dispose();
         recorder.dispose();
         runner.dispose();
         for (const id of clientCache.keys())
             forgetDevice(id);
+        for (const session of sessionCache.values())
+            session.dispose();
+        sessionCache.clear();
         disposeDecoder();
     }, 'kvmflow: teardown');
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { linkrInput } from './linkr-input';
+import type { linkrInput } from './linkr-input';
+import { createLinkrChannel, linkrHeartbeat, manageLinkrInput, type InputState } from './linkr-peer';
 import { hardwareFeatures, type HardwareDriver } from '../shared/hardware';
 
 type Translate = (zh: string, en: string) => string;
@@ -16,10 +17,10 @@ interface PreviewOptions {
   foreground?: boolean;
   evidence?: boolean;
   panelRef?: React.RefObject<HTMLElement>;
+  log?: (kind:'info'|'warn',message:string)=>void;
   // The read-only run monitor can borrow an existing Linkr video track.
   sharedVideo?: { stream?: MediaStream; interrupted: boolean; error: string; retry: () => void };
 }
-type InputState = 'idle' | 'connecting' | 'recovering' | 'open' | 'unavailable' | 'closed';
 interface StreamStats { codec?: string; kbps?: number; rtt?: number }
 
 /** Resolve once the local description carries its candidates, or after a bounded wait. */
@@ -41,13 +42,23 @@ function waitForIce(pc: RTCPeerConnection, timeoutMs = 1500): Promise<void> {
 }
 
 // A docked DSH panel can stay mounted while completely outside the viewport.
-function useVisible(container: React.RefObject<HTMLElement>, deviceId: string) {
+function useVisible(container: React.RefObject<HTMLElement>, deviceId: string, grace: boolean) {
   const [visible, setVisible] = useState(false);
+  const [retained,setRetained] = useState(false);
   useEffect(() => {
     const element = container.current;
     if (!deviceId || !element) return;
     let intersecting = typeof IntersectionObserver === 'undefined';
-    const update = () => setVisible(intersecting && !document.hidden);
+    let timer:ReturnType<typeof setTimeout> | undefined;
+    const update = () => {
+      const shown=intersecting && !document.hidden;
+      setVisible(shown);
+      if (shown || !grace) {
+        clearTimeout(timer);
+        timer=undefined;
+        setRetained(shown && grace);
+      } else timer ??= setTimeout(()=>setRetained(false),5000);
+    };
     const observer = intersecting ? undefined : new IntersectionObserver(entries => {
       intersecting = entries.some(entry => entry.isIntersecting);
       update();
@@ -56,18 +67,19 @@ function useVisible(container: React.RefObject<HTMLElement>, deviceId: string) {
     document.addEventListener('visibilitychange', update);
     update();
     return () => {
+      clearTimeout(timer);
       observer?.disconnect();
       document.removeEventListener('visibilitychange', update);
     };
-  }, [container, deviceId]);
-  return visible;
+  }, [container, deviceId, grace]);
+  return {visible,retained:grace && retained};
 }
 
 /** Live screen and run supervision use the same transport policy and cleanup. */
 export function useDevicePreview(
   device: PreviewDevice | undefined, live: boolean, rpc: Rpc, t: Translate,
   report?: (id: string, health: 'ok' | 'err') => void,
-  { interactive = false, foreground = true, evidence = false, panelRef, sharedVideo }: PreviewOptions = {},
+  { interactive = false, foreground = true, evidence = false, panelRef, sharedVideo, log }: PreviewOptions = {},
 ) {
   const deviceId = device?.id ?? '';
   const features = hardwareFeatures(device?.driver ?? 'linkr', !!device?.hasWebCredentials);
@@ -88,8 +100,9 @@ export function useDevicePreview(
   // A hidden internal tab is not a hidden DSH panel. Keep only interactive
   // Linkr video alive across our own tabs. Never poll JPEGs in the background.
   const retain = interactive && protocol === 'whep';
-  const visible = useVisible(retain && panelRef ? panelRef : screenRef, deviceId);
-  const active = live && visible && !!deviceId && (foreground || retain);
+  const {visible,retained} = useVisible(retain && panelRef ? panelRef : screenRef, deviceId, live && protocol==='whep' && !sharedVideo);
+  const active = live && (visible || retained) && !!deviceId && (foreground || retain);
+  const inputActive = active && foreground && visible;
   const borrowed = !!sharedVideo;
   const [localStream, setVideoStream] = useState<MediaStream>();
   const videoStream = borrowed ? sharedVideo.stream : localStream;
@@ -102,10 +115,21 @@ export function useDevicePreview(
   const [input, setInput] = useState<ReturnType<typeof linkrInput>>();
   const [inputState, setInputState] = useState<InputState>('idle');
   const [videoOnly, setVideoOnly] = useState(false);
-  const recovered = useRef(false);
+  const inputRetry = useRef<()=>void>();
+  const logRef = useRef(log);
+  logRef.current=log;
+  const note = useCallback((zh:string,en:string,warning=false)=>{
+    logRef.current?.(warning?'warn':'info','Linkr · '+t(zh,en));
+  },[t]);
+  const wasActive=useRef(false);
+  useEffect(()=>{
+    if (wasActive.current && !active && live && protocol==='whep')
+      note('面板隐藏超过 5 秒，已释放视频','Panel hidden for 5 seconds. Video released');
+    wasActive.current=active && !borrowed && protocol==='whep';
+  },[active,borrowed,live,protocol,note]);
   const retriedLimit = useRef(false);
   const retry = useCallback(() => {
-    recovered.current = retriedLimit.current = false;
+    retriedLimit.current = false;
     setFallback(false); setVideoError(''); setVideoOnly(false); setVideoRetry(v => v + 1);
   }, []);
   const chooseNano = (mode: string) => {
@@ -115,8 +139,8 @@ export function useDevicePreview(
     retry();
   };
   useLayoutEffect(() => {
-    if (!foreground || !active) input?.suspend();
-  }, [foreground, active, input]);
+    if (!inputActive) input?.suspend();
+  }, [inputActive, input]);
   const [readyImage, setReadyImage] = useState('');
   const jpegActive = active && protocol === 'mjpeg' && !videoError;
   const jpegUrl = jpegActive ? new URL('kvmflow/mjpeg?deviceId=' + encodeURIComponent(deviceId) + '&v=' + videoRetry, document.baseURI).toString() : '';
@@ -176,7 +200,7 @@ export function useDevicePreview(
     setInterrupted(false);
     if (!active || !protocol || borrowed) {
       setVideoOnly(false);
-      recovered.current = retriedLimit.current = false;
+      retriedLimit.current = false;
       setInputState('idle');
     }
     if (!active || borrowed || protocol === 'mjpeg') return;
@@ -191,44 +215,15 @@ export function useDevicePreview(
     let cancelled = false;
     const offerRequest = new AbortController();
     let pc: RTCPeerConnection | undefined;
+    let receivedVideo=false;
     let videoId = '';
-    let inputId = '';
     let channel: RTCDataChannel | undefined;
-    let sender: ReturnType<typeof linkrInput> | undefined;
-    let inputKeep: ReturnType<typeof setInterval> | undefined;
-    let inputDeadline: ReturnType<typeof setTimeout> | undefined;
+    let inputManager: ReturnType<typeof manageLinkrInput> | undefined;
+    let stopVideoKeep: (()=>void) | undefined;
     let recoverTimer: ReturnType<typeof setTimeout> | undefined;
-    let stableTimer: ReturnType<typeof setTimeout> | undefined;
     const wantsInput = interactive && protocol === 'whep';
     setInputState(wantsInput ? videoOnly ? 'unavailable' : 'connecting' : 'idle');
     let statsTimer: ReturnType<typeof setInterval> | undefined;
-    const detach = () => {
-      clearInterval(inputKeep);
-      clearTimeout(inputDeadline);
-      clearTimeout(stableTimer);
-      sender?.close();
-      sender = undefined;
-      setInput(undefined);
-      if (inputId) void rpc('rtc.detach', {deviceId, channel:inputId}).catch(() => {});
-      inputId = '';
-      if (channel) {
-        channel.onopen = channel.onclose = channel.onerror = null;
-        if (channel.readyState !== 'closed') channel.close();
-      }
-    };
-    const lost = () => {
-      if (cancelled || !inputId) return;
-      detach();
-      // One retry per interruption, including a channel lost during open.
-      // Rearm only after sustained success to avoid a reconnect loop.
-      if (!recovered.current) {
-        setInputState('recovering');
-        recovered.current = true;
-        recoverTimer = setTimeout(() => {
-          if (!cancelled) setVideoRetry(v => v + 1);
-        }, 1200);
-      } else setInputState('closed');
-    };
     let keep: ReturnType<typeof setInterval> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let disconnected: ReturnType<typeof setTimeout> | undefined;
@@ -237,7 +232,11 @@ export function useDevicePreview(
       clearInterval(statsTimer);
       clearTimeout(recoverTimer);
       setStreamStats({});
-      detach();
+      stopVideoKeep?.();
+      inputRetry.current=undefined;
+      inputManager?.close();
+      if (!inputManager && channel && channel.readyState!=='closed') channel.close();
+      setInput(undefined);
       clearInterval(keep);
       clearTimeout(deadline);
       clearTimeout(disconnected);
@@ -249,7 +248,7 @@ export function useDevicePreview(
       pc?.close();
       setVideoStream(undefined);
     };
-    const fail = (error: unknown) => {
+    const fail = (error: unknown, reason?:[string,string]) => {
       if (cancelled) return;
       cancelled = true;
       if (protocol === 'nano-rtc' && !(error as any)?.code?.endsWith('VIDEO_BUSY')) {
@@ -259,6 +258,11 @@ export function useDevicePreview(
       }
       const limited = protocol === 'whep' && (error as any)?.code === 'kvmflow/linkr/WHEP_RATE_LIMITED';
       const recover = limited && !retriedLimit.current;
+      if (protocol==='whep') {
+        if (limited) note('视频协商被限流，暂用截图轮询','Video rate limited. Falling back to snapshots',true);
+        else if (reason) note(...reason,true);
+        else note('视频协商失败，暂用截图轮询','Video negotiation failed. Falling back to snapshots',true);
+      }
       setVideoError(limited
         ? recover ? t('Linkr 限制了视频连接频率，稍后自动重试。','Linkr rate limited video. Retrying shortly.')
           : t('Linkr 仍在限制视频连接频率。','Linkr is still rate limiting video.')
@@ -268,13 +272,14 @@ export function useDevicePreview(
       if (recover) {
         retriedLimit.current = true;
         recoverTimer = setTimeout(() => {
+          note('限流后自动重试视频','Retrying video after rate limiting');
           setVideoError('');
           setVideoRetry(v=>v+1);
         },8000);
       }
     };
-    let attach = () => {};
-    deadline = setTimeout(() => fail(new Error(t('视频连接超时', 'Video connection timed out'))), 15000);
+
+    deadline = setTimeout(() => fail(new Error(t('视频连接超时', 'Video connection timed out')),['视频连接超时','Video connection timed out']), 15000);
     void (async () => {
       const peer = pc = new RTCPeerConnection({ iceServers: [] });
       peer.ontrack = event => {
@@ -283,6 +288,8 @@ export function useDevicePreview(
         const show = () => {
           if (cancelled) return;
           clearTimeout(deadline);
+          if (protocol==='whep' && !receivedVideo) note('视频连接已建立','Video connected');
+          receivedVideo=true;
           setVideoStream(stream);
           retriedLimit.current = false;
           report?.(deviceId, 'ok');
@@ -290,24 +297,26 @@ export function useDevicePreview(
         };
         if (event.track.muted) event.track.onunmute = show;
         else show();
-        event.track.onended = () => fail(new Error(t('视频流已结束', 'Video stream ended')));
+        event.track.onended = () => fail(new Error(t('视频流已结束', 'Video stream ended')),['视频轨道已结束','Video track ended']);
       };
       peer.onconnectionstatechange = () => {
         if (cancelled) return;
         if (protocol === 'whep' && peer.connectionState === 'disconnected') {
           // A short ICE interruption can recover without renegotiation. Don't
           // send input against the frozen frame or start polling in parallel.
+          if (!disconnected) note('网络连接中断，等待 WebRTC 恢复','WebRTC interrupted. Waiting for recovery',true);
           setInterrupted(true);
-          disconnected ??= setTimeout(() => fail(new Error(t('视频连接已断开。', 'The video connection dropped.'))), 3000);
+          disconnected ??= setTimeout(() => fail(new Error(t('视频连接已断开。', 'The video connection dropped.')),['视频断开超过 3 秒','Video disconnected for over 3 seconds']), 3000);
           return;
         }
         if (peer.connectionState === 'connected') {
+          if (disconnected) note('WebRTC 已恢复，未重建视频','WebRTC resumed without reconnecting');
           clearTimeout(disconnected);
           disconnected = undefined;
           setInterrupted(false);
-          if (channel?.readyState === 'open') attach();
+          inputManager?.attach();
         } else if (['failed', 'closed', 'disconnected'].includes(peer.connectionState)) {
-          fail(new Error(t('视频连接已断开。', 'The video connection dropped.')));
+          fail(new Error(t('视频连接已断开。', 'The video connection dropped.')),['WebRTC 连接失败或关闭','WebRTC connection failed or closed']);
         }
       };
       if (protocol === 'janus') {
@@ -333,7 +342,7 @@ export function useDevicePreview(
         // No input channel for the read-only run monitor. Preserve WHEP
         // video on hosts/firmware which cannot negotiate data channels.
         if (wantsInput && !videoOnly && peer.createDataChannel) {
-          try { channel = peer.createDataChannel('chat', {protocol:'binary', ordered:true}); }
+          try { channel = createLinkrChannel(peer); }
           catch { /* video-only peer */ }
         }
         await peer.setLocalDescription(await peer.createOffer());
@@ -341,33 +350,24 @@ export function useDevicePreview(
         if (cancelled) return;
         const value = await rpc('rtc.offer', { deviceId, offer: peer.localDescription?.sdp, input:!!channel },
           protocol === 'whep' ? offerRequest.signal : undefined);
-        if (protocol === 'nano-rtc') {
-          if (cancelled) { await rpc('rtc.close',{deviceId,id:value.id}); return; }
-          videoId = value.id;
-          keep = setInterval(()=>{ void rpc('rtc.keep',{deviceId,id:videoId}).catch(fail); },8000);
+        if (cancelled) {
+          if (value.channel) void rpc('rtc.detach',{deviceId,channel:value.channel}).catch(()=>{});
+          if (value.id) void rpc('rtc.close',{deviceId,id:value.id}).catch(()=>{});
+          return;
         }
-        inputId = value.channel ?? '';
-        if (cancelled) { detach(); return; }
-        if (channel && inputId) {
-          const data = channel;
-          const id = inputId;
-          data.onclose = data.onerror = lost;
-          attach = () => {
-            if (cancelled || !inputId || sender || peer.connectionState !== 'connected' || data.readyState !== 'open') return;
-            clearTimeout(inputDeadline);
-            inputKeep = setInterval(() => {
-              void rpc('rtc.inputKeep', { deviceId, channel: id }).catch(lost);
-            }, 240000);
-            sender = linkrInput(rpc, deviceId, id, data, () => peer.connectionState === 'connected', lost,
-              t('键鼠通道已中断，请核对画面。', 'Input channel interrupted. Check the screen.'));
-            setInput(sender);
-            setInputState('open');
-            stableTimer = setTimeout(()=>{ recovered.current = false; },15000);
-          };
-          data.onopen = attach;
-          inputDeadline = setTimeout(lost, 15000);
+        videoId = value.id ?? '';
+        if (protocol === 'nano-rtc') {
+          keep = setInterval(()=>{ void rpc('rtc.keep',{deviceId,id:videoId}).catch(fail); },8000);
+        } else if (videoId) {
+          stopVideoKeep=linkrHeartbeat(rpc,'rtc.keep',{deviceId,id:videoId},note);
+        }
+        if (channel && value.channel) {
+          inputManager=manageLinkrInput(peer,channel,deviceId,videoId,value.channel,rpc,note,
+            t('键鼠通道已中断，请核对画面。', 'Input channel interrupted. Check the screen.'),
+            (state,sender)=>{ if (!cancelled) { setInputState(state); setInput(sender); } });
+          inputRetry.current=inputManager.reconnect;
         } else if (wantsInput) {
-          detach();
+          channel?.close();
           setInputState('unavailable');
         }
         await peer.setRemoteDescription({ type: 'answer', sdp: value.answer });
@@ -377,7 +377,7 @@ export function useDevicePreview(
             await peer.addIceCandidate(candidate);
           }
         }
-        attach();
+        inputManager?.attach();
       }
       if (cancelled || !interactive || !peer.getStats) return;
       let previous: { bytes:number; at:number } | undefined;
@@ -411,11 +411,15 @@ export function useDevicePreview(
       // throttled, offline or unauthorized peer must not get a second offer.
       const incompatible = ['NotSupportedError','InvalidAccessError','OperationError','RTCError'].includes(error?.name) ||
         (error?.code === 'kvmflow/linkr/WEB_REQUEST_FAILED' && /sdp|data.?channel|sctp|unsupported/i.test(error.message));
-      if (!cancelled && channel && !videoOnly && incompatible) { setVideoOnly(true); return; }
+      if (!cancelled && channel && !videoOnly && incompatible) {
+        note('键鼠协商不兼容，重新协商纯视频','Input negotiation incompatible. Retrying video only',true);
+        setVideoOnly(true);
+        return;
+      }
       fail(error);
     });
     return () => { cancelled = true; close(); };
-  }, [active, protocol, features.snapshotPolling, deviceId, rpc, t, report, videoRetry, videoOnly, interactive, borrowed]);
+  }, [active, protocol, features.snapshotPolling, deviceId, rpc, t, report, videoRetry, videoOnly, interactive, borrowed, note]);
 
   const [frame, setFrame] = useState<{ width: number; height: number; bytes: number; mediaType: string; data: string; capturedAt: number }>();
   const [frameError, setFrameError] = useState('');
@@ -460,7 +464,7 @@ export function useDevicePreview(
     }
   }, [deviceId, rpc, report]);
   // Only Linkr can fall back to periodic stills.
-  const polling = foreground && active && features.snapshotPolling && (!protocol || !!videoError);
+  const polling = visible && foreground && active && features.snapshotPolling && (!protocol || !!videoError);
   const beginInput = useCallback(() => {
     if (!polling) return;
     pendingInputs.current++;
@@ -506,7 +510,7 @@ export function useDevicePreview(
   return {
     features, active, screenRef, videoRef, videoLive, videoFps, interrupted: sharedVideo?.interrupted ?? interrupted, videoError, retry: sharedVideo?.retry ?? retry, protocol, canChoose, chooseMode,
     nanoRtc, chooseNano, fallback,
-    videoStream, mjpeg, sendLive: input?.send, inputState, videoRetry, streamStats,
+    videoStream, mjpeg, sendLive: input?.send, inputState, retryInput:inputRetry.current, inputActive, videoRetry, streamStats,
     frame, frameError, capture, polling, frameIntervalMs, chooseFrameInterval, beginInput,
   };
 }

@@ -64,7 +64,7 @@ export class LiveInput {
         mouseHeld ||= !!event[1];
       } else throw new StoreError('INVALID_INPUT','Unsupported live event');
       const data=linkrPacket(event,buttons);
-      if (event[0]==='mouse_abs') buttons=event[1];
+      if (event[0]==='mouse_abs' || event[0]==='mouse_rel') buttons=event[1];
       return {data};
     });
     channel.release ??= this.controls.acquire(deviceId,'native');

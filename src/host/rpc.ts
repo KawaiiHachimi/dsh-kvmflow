@@ -17,6 +17,7 @@ import type { FlowLayout } from './flow/schema.js';
 import type { Recorder } from './recorder.js';
 import type { Runner } from './runner.js';
 import type { SmartRecorder } from './smart.js';
+import type { KvmCuaRunner } from './kvm-cua.js';
 import type { LinkrWebSession } from './session.js';
 import { describeModel, listAvailableModels } from './model.js';
 
@@ -28,6 +29,7 @@ export interface RpcDeps {
   store: Store;
   recorder: Recorder;
   smart: SmartRecorder;
+  cua?: KvmCuaRunner;
   runner: Runner;
   flows: FlowService;
   clientFor: ClientFor;
@@ -88,7 +90,8 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         // so the panel never disables "Run" because of a previous attempt.
         const state = await deps.store.state({ recording: deps.recorder.current(), run: deps.runner.activeRun() });
         const smartSession = deps.smart.view();
-        return { ok: true, value: { ...state, nativePlanner: deps.panel?.nativeAvailable() ?? false, drafts: deps.panel?.draftStatus(), ...(smartSession === undefined ? {} : { smartSession }) } };
+        const cuaSession = deps.cua?.view() ?? null;
+        return { ok: true, value: { ...state, nativePlanner: deps.panel?.nativeAvailable() ?? false, drafts: deps.panel?.draftStatus(), ...(smartSession === undefined ? {} : { smartSession }), cuaSession } };
       }
       case 'device.certificate': {
         return { ok: true, value: { fingerprint: await inspectCertificate(args.baseUrl) } };
@@ -277,6 +280,27 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
           return { ok: true, value: { session: deps.smart.view(), recording: result.recording } };
         }
         return { ok: true, value: result };
+      }
+      case 'cua.start': {
+        if (!deps.cua) return fail('kvmflow/UNAVAILABLE', 'Background KVM CUA unavailable');
+        const view = await deps.cua.start({
+          deviceId: str(args.deviceId),
+          ...(str(args.name) === undefined ? {} : { name: str(args.name) }),
+          goal: str(args.goal) ?? '',
+          ...(str(args.expected) === undefined ? {} : { expected: str(args.expected) }),
+        });
+        return { ok: true, value: { session: view } };
+      }
+      case 'cua.status': {
+        return { ok: true, value: { session: deps.cua?.view() ?? null } };
+      }
+      case 'cua.stop': {
+        if (!deps.cua) return fail('kvmflow/UNAVAILABLE', 'Background KVM CUA unavailable');
+        return { ok: true, value: { session: await deps.cua.stop() ?? null } };
+      }
+      case 'cua.clear': {
+        deps.cua?.clear();
+        return { ok: true, value: { session: null } };
       }
       case 'smart.status': {
         return { ok: true, value: { session: deps.smart.view() ?? null } };
@@ -542,6 +566,17 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
       case 'rtc.keep':
       case 'rtc.close': {
         const device = deps.store.getDevice(str(args.deviceId));
+        if (device.driver==='linkr' && (endpoint==='rtc.keep' || endpoint==='rtc.close')) {
+          const id=str(args.id);
+          if (!id || !str(args.deviceId)) return fail('kvmflow/INVALID_INPUT','Linkr preview ID required.');
+          const session=deps.sessionFor(device);
+          if (endpoint==='rtc.keep') await session.keepVideo(id);
+          else {
+            const channel=session.closeVideo(id);
+            if (channel) await deps.liveInput?.close(channel,device.id);
+          }
+          return {ok:true,value:{}};
+        }
         const client = deps.clientFor(device);
         if (!client.keepVideo || !client.closeVideo) return fail('kvmflow/UNSUPPORTED','Device does not provide video sessions');
         if (endpoint === 'rtc.open' || endpoint === 'rtc.answer') {
@@ -578,6 +613,16 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
           };
         }
       }
+      case 'rtc.rebind': {
+        const deviceId=str(args.deviceId), id=str(args.id), channel=str(args.channel);
+        const input=deps.liveInput;
+        if (!deviceId || !id || !channel || !input) return fail('kvmflow/INVALID_INPUT','Linkr preview and channel required.');
+        const device=deps.store.getDevice(deviceId);
+        if (device.driver!=='linkr') return fail('kvmflow/UNSUPPORTED','Linkr input only.');
+        const next=await deps.sessionFor(device).replaceInput(id,channel,
+          ()=>input.close(channel,deviceId),()=>input.open(device));
+        return {ok:true,value:{channel:next}};
+      }
       case 'rtc.input':
       case 'rtc.release':
       case 'rtc.inputKeep':
@@ -610,11 +655,12 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         if (!device.username || !device.password) {
           return fail('kvmflow/NO_WEB_CREDENTIALS', 'this device has no Linkr web username/password, so real-time video is unavailable');
         }
-        const answer = await deps.sessionFor(device).whep(offer, deps.offerSignal);
+        const session = deps.sessionFor(device);
+        const answer = await session.whep(offer, deps.offerSignal);
         deps.offerSignal?.throwIfAborted();
         const channel = args.input === true && /^m=application [1-9]/m.test(answer.answer)
           ? deps.liveInput?.open(device) : undefined;
-        return { ok: true, value: { ...answer, channel } };
+        return {ok:true, value:{answer:answer.answer, id:session.openVideo(answer.streamId,channel), channel}};
       }
       case 'image.read': {
         const path = str(args.path);

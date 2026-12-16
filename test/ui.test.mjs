@@ -56,6 +56,7 @@ const runRecords = new Map();
 let activeRun = null;
 let recentRuns = [];
 let smartSession = null;
+let cuaSession = null;
 const hidEvents = [];
 const device = { id: 'dev-1', name: 'Linkr', driver: 'linkr', baseUrl: 'http://x', hasToken: true, hasWebCredentials: false, createdAt: 1, updatedAt: 1 };
 const panelDevices = [device];
@@ -67,7 +68,7 @@ let waitingVideo;
 async function handle(method, params) {
   calls.push([method, params]);
   switch (method) {
-    case 'state': return { dataDir, nativePlanner: true, activeRecording, settings: await store.getSettings(), devices: panelDevices, defaultDeviceId: 'dev-1', recordings: await store.listRecordings(), workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}) };
+    case 'state': return { dataDir, nativePlanner: true, activeRecording, settings: await store.getSettings(), devices: panelDevices, defaultDeviceId: 'dev-1', recordings: await store.listRecordings(), workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}), cuaSession };
     case 'flow.fork': return flows.fork(params.id);
     case 'record.get': {
       const recording = await store.getRecording(params.id);
@@ -139,6 +140,9 @@ async function handle(method, params) {
       return { session: smartSession };
     }
     case 'smart.clear': smartSession = null; return { ok: true };
+    case 'cua.start': cuaSession = { id: 'cua-1', recordingId: 'rec-cua', recordingName: params.name ?? '后台 KVM CUA', deviceId: params.deviceId, goal: params.goal, expected: params.expected ?? '', status: 'running', actions: 0, createdAt: Date.now(), updatedAt: Date.now(), log: [{ at: Date.now(), kind: 'action', text: '开始后台 KVM CUA' }], observation: { modelRequests: 1, tokens: 12 } }; return { session: cuaSession };
+    case 'cua.stop': if (cuaSession) cuaSession = { ...cuaSession, status: 'stopped' }; return { session: cuaSession };
+    case 'cua.clear': cuaSession = null; return { session: null };
     case 'device.probe': return { probe: { reachable: false, authenticated: false, video: false } };
     case 'device.capabilities': return { capabilities: hardware };
     case 'rtc.open':
@@ -1423,6 +1427,36 @@ test('Nano uses H.264 without Linkr input, shares MJPEG for recording, and falls
   assert.ok(document.querySelector('.kvmflow-video-settings').textContent.includes('已切换到 MJPEG'));
   assert.equal(seen('screen.snapshot').length,0);
   assert.equal(seen('video.set').length,0);
+});
+
+test('background KVM CUA starts from the AI form and shows its status card without opening a session', async () => {
+  cuaSession = null; smartSession = null; activeRecording = undefined;
+  await click(byText('[role="tab"]', '实时画面'));
+  const cuaSelect = document.querySelector('select[aria-label="选择设备"]');
+  if (cuaSelect.value !== device.id) {
+    await act(async () => { cuaSelect.value = device.id; cuaSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true })); });
+    await settle(150);
+  }
+  if (byText('.kvmflow-mode-tab', 'AI 智能录制')) await click(byText('.kvmflow-mode-tab', 'AI 智能录制'));
+  const goalArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(el => (el.getAttribute('placeholder') ?? '').includes('用一句话描述'));
+  const expectedArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(el => (el.getAttribute('placeholder') ?? '').includes('完成后画面'));
+  const setField = async (el, value) => { await act(async () => { Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set.call(el, value); el.dispatchEvent(new dom.window.Event('input', { bubbles: true })); }); };
+  await setField(goalArea, '卸载测试应用');
+  await setField(expectedArea, '桌面没有该应用');
+  const before = calls.length;
+  await click(byText('.kvmflow-card button', '后台 KVM CUA（实验）'));
+  await settle(500);
+  const start = calls.slice(before).find(([method]) => method === 'cua.start');
+  assert.ok(start, 'cua.start was called');
+  assert.equal(start[1].goal, '卸载测试应用');
+  assert.equal(start[1].expected, '桌面没有该应用');
+  assert.ok(!calls.slice(before).some(([method]) => method === 'smart.start'), 'the panel smart agent is not used');
+  assert.ok(byText('.kvmflow-card', '后台 KVM CUA'), 'status card appears after refresh');
+  const stop = byText('.kvmflow-card button', '停止');
+  assert.ok(stop, 'a stop button is offered while running');
+  await click(stop);
+  await settle(150);
+  assert.ok(calls.slice(before).some(([method]) => method === 'cua.stop'), 'cua.stop was called');
 });
 
 test('no React errors were logged', async () => {

@@ -150,9 +150,25 @@ export class PanelAgent {
                     const { signal, stats } = access;
                     const settings = await store.getSettings();
                     const sleep = (ms) => waitLocally(stats, () => delay(ms, undefined, { signal }));
-                    const capture = (s) => {
-                        access.check();
-                        return captureFrame(stats, () => clientFor(access.device).snapshot(s));
+                    // A capture failure is often a transient transport hiccup. Retry it
+                    // a bounded number of times before asking the model to re-plan, and
+                    // keep the real error text for the blocked reason instead of hiding
+                    // it behind a generic message.
+                    const capture = async (s) => {
+                        let lastError;
+                        for (let attempt = 0; attempt < 3; attempt++) {
+                            access.check();
+                            try {
+                                return await captureFrame(stats, () => clientFor(access.device).snapshot(s));
+                            }
+                            catch (error) {
+                                lastError = error;
+                                if (s.aborted || attempt === 2)
+                                    break;
+                                await delay(250 * 2 ** attempt, undefined, { signal: s }).catch(() => undefined);
+                            }
+                        }
+                        throw lastError;
                     };
                     let frameHash;
                     const invoke = (tool, args, candidate, surface) => this.call(tool, { ...args, ...scope }, {
@@ -226,7 +242,17 @@ export class PanelAgent {
                     const kind = clean(plan?.action);
                     if (!plan || !kind) {
                         useTool = false;
-                        await recover('连续两次未取得有效决策，未发送输入。 / Invalid model output. No input sent.', '请根据新画面返回一条有效 JSON 决策。 / Return a single valid action object.');
+                        if (native) {
+                            // The native Agent Loop produced no usable proposal. Do not keep
+                            // re-asking it in the same session: fall back to the single-frame
+                            // planner on the next observation, exactly as for a failed call.
+                            await planner?.close().catch(() => { });
+                            native = false;
+                            if (state.observation)
+                                state.observation.plannerFallbacks++;
+                        }
+                        const excerpt = typeof response === 'string' ? response.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+                        await recover('连续两次未取得有效决策，未发送输入。 / Invalid model output. No input sent.' + (excerpt === '' ? '' : ` (${excerpt})`), '请根据新画面返回一条有效 JSON 决策。 / Return a single valid action object.');
                         continue;
                     }
                     freshGuidance = [];
@@ -256,14 +282,19 @@ export class PanelAgent {
                             await block(reason);
                         continue;
                     }
-                    if (plan.outcome === 'uncertain' && last && !last.attempt.navigation) {
-                        await block('上次输入结果未确认，请先核对。 / Previous input unconfirmed.');
-                        continue;
-                    }
-                    const input = inputPlan(plan, [goal, routeHint, ...guidance]);
+                    const input = inputPlan(plan);
                     if (!input) {
-                        if (kind === 'text') {
-                            await block('请提供需要输入的非敏感原文，密码请使用隐私接管。 / Supply literal text or use private takeover.');
+                        if (kind === 'text' && plan.sensitive === true) {
+                            await block('这段文本包含密码或敏感信息，请人工接管后输入。 / Sensitive text needs a private takeover.');
+                        }
+                        else if (kind === 'text' && typeof plan.text === 'string' && plan.text !== '') {
+                            // An invalid text proposal (usually non-ASCII app names) is a
+                            // planning mistake, not a stuck task: show the proposed text,
+                            // ask for an ASCII route, and let the model try once more. Only
+                            // an explicit sensitive declaration goes straight to takeover.
+                            const proposed = plan.text.length > 80 ? plan.text.slice(0, 80) + '…' : plan.text;
+                            const reason = '无法输入这段文本 ' + JSON.stringify(proposed) + '：文字通道仅支持 1–240 个可打印 ASCII 字符。 / Cannot type this text: only 1–240 printable ASCII characters are supported. Use an ASCII identifier or take over.';
+                            await recover(reason, '这段文本无法通过文字通道发送（只支持 printable ASCII）。不要重复它：改用 ASCII 应用 ID / 英文关键词，或用键盘快捷键；确需中文或隐私输入请说明并等待人工接管。 / The text channel accepts printable ASCII only. Choose an ASCII identifier, English keyword or keyboard shortcut; if unavailable, explain what the user must type. / Prior proposal: ' + JSON.stringify(proposed));
                         }
                         else if (kind === 'click' || kind === 'key') {
                             await recover('操作目标仍不明确，未发送输入。 / Incomplete action. No input sent.', '请提供确切控件和所属窗口、行或弹窗，或有效按键。 / Include the exact target and context or valid keys.');
@@ -286,7 +317,9 @@ export class PanelAgent {
                         });
                         access.check();
                         if (!verdict.passed || !/^\s*PASS\b/i.test(verdict.raw)) {
-                            await block('输入内容不匹配，未按回车。 / Text mismatch. Enter withheld.');
+                            // Keep the Enter withheld, but let the model repair an IME-composed
+                            // text (switch to English, clear the line, retype) on its own.
+                            await recover('输入内容不匹配，未按回车。 / Text mismatch. Enter withheld.', 'Do not press Enter. The visible text does not match the intended ASCII input; the IME may have composed or garbled it. Switch the input method to English, clear the current line (Esc or Ctrl+C, or select all), retype the exact ASCII text, confirm it is visible, then submit again. / 不要按回车。先切到英文输入法并清空当前行，再重新输入并确认画面文字正确后提交。');
                             continue;
                         }
                     }
@@ -372,7 +405,8 @@ export class PanelAgent {
                         }
                         if (stage === 'plan')
                             useTool = false;
-                        const reason = failureReason(stage);
+                        const detail = (error instanceof Error ? error.message : String(error ?? '')).replace(/\s+/g, ' ').trim().slice(0, 180);
+                        const reason = failureReason(stage) + (detail === '' || !['observe', 'wait'].includes(stage) ? '' : ` (${detail})`);
                         await recover(reason, reason);
                     }
                 }

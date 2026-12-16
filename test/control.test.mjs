@@ -818,6 +818,8 @@ test('panel does not submit text when the independently checked input differs', 
     '{"action":"text","text":"demo","name":"Type","expect":"demo visible"}',
     '{"action":"key","key":"Enter","name":"Submit","expect":"page visible"}',
     'FAIL\nComposition still active',
+    '{"action":"key","key":"Enter","name":"Submit again","expect":"page visible"}',
+    'FAIL\nComposition still active',
   ];
   services.llm.stream=async function* () {yield {type:'text-delta',text:replies.shift()};};
   await rpc('smart.start',{deviceId:device.id,mode:'panel',goal:'Enter demo'});
@@ -869,7 +871,8 @@ async function panelFixture(t, script, opts={}) {
   const images=await Promise.all([0,35,70,105].map(button=>desktop(87,{button})));
   let screen=0;
   const plans=[], phases=[], prompts=[], tools=[];
-  client.snapshot=async()=>({data:images[screen],capturedAt:Date.now()});
+  let snapshotFailures=opts.snapshotFailures??0;
+  client.snapshot=async()=>{ if(snapshotFailures>0){snapshotFailures--;throw new Error('temporary transport reset');} return {data:images[screen],capturedAt:Date.now()}; };
   const send=client.control;
   client.control=async(events,check)=>{
     await send(events,check);
@@ -888,7 +891,7 @@ async function panelFixture(t, script, opts={}) {
     if(Array.isArray(reply)) { yield* reply; return; }
     yield {type:'text-delta',text: typeof reply==='string'?reply:JSON.stringify(reply)};
   };
-  const start=await rpc('smart.start',{mode:'panel',deviceId:device.id,goal:'Remove Example',expected:opts.expected??'Finished',
+  const start=await rpc('smart.start',{mode:'panel',deviceId:device.id,goal:opts.goal??'Remove Example',expected:opts.expected??'Finished',
     ...(opts.autoArrange?{autoArrange:true}:{}),
     ...(opts.planner?{planner:opts.planner}:{}),
     ...(opts.limit!==undefined?{maxInputs:opts.limit}:{})});
@@ -1055,6 +1058,16 @@ test('private takeover cancels a native agent, drops stale actions and starts a 
   assert.equal(f.trace.filter(Array.isArray).length,0);
 });
 
+test('a native planner that returns an unusable proposal falls back to single-frame planning instead of blocking',async t=>{
+  const native=recordingAgent([{}]);
+  const f=await panelFixture(t,[{action:'done',outcome:'met',observed:'Desktop visible'},'PASS\nVerified'],{native});
+  await f.until('completed');
+  assert.equal(f.smart.view().observation.plannerFallbacks,1);
+  assert.ok(native.trace.disposed>=1,'the failed native planner session is closed');
+  assert.ok(f.prompts.some(p=>p.includes('Drive a real computer')),'the single-frame planner took over after the invalid native proposal');
+  assert.equal(f.trace.filter(Array.isArray).length,0);
+});
+
 test('multiple native proposals are discarded before falling back to a new single-frame observation',async t=>{
   const native=recordingAgent([[more,menu]]);
   const f=await panelFixture(t,[{action:'done'},'PASS\nVerified'],{native});
@@ -1092,6 +1105,104 @@ test('a panel draft uses the observed foreground state, not the predicted later 
   assert.equal(doc.nodes.step1.verify.prompt,rec.steps[0].observed.text);
   assert.equal(doc.nodes.step2.verify.prompt,'Editor is visible');
   assert.deepEqual(f.phases,['plan','confirm','plan','confirm','plan','verify']);
+});
+
+test('a panel plan may type non-sensitive command text that was not in the goal, while sensitive text blocks for takeover',async t=>{
+  const {inputPlan}=await import('../dist/host/panel-plan.js');
+  assert.equal(inputPlan({action:'text',text:'winget list'})?.args.text,'winget list');
+  assert.equal(inputPlan({action:'text',text:'winget uninstall --id Tencent.Meeting'})?.args.text,'winget uninstall --id Tencent.Meeting');
+  assert.equal(inputPlan({action:'text',text:'winget 卸载'}),undefined,'the text channel stays printable ASCII');
+  assert.equal(inputPlan({action:'text',text:'hunter2',sensitive:true}),undefined,'declared sensitive text is never typed');
+
+  const ok=await panelFixture(t,[
+    {action:'text',text:'winget list',name:'List installed apps',expect:'WinGet list is visible',outcome:'none'},
+    {action:'done',outcome:'met',observed:'Application list shown'},'PASS\nVerified',
+  ],{goal:'Use the command line to list installed applications'});
+  await ok.until('completed');
+  assert.ok(ok.prompts.some(prompt=>prompt.includes('Package managers')),'the planner is told traditional apps may need their own uninstaller');
+  assert.ok(ok.trace.some(entry=>Array.isArray(entry)&&entry[0]?.[0]==='text'&&entry[0][1]==='winget list'),'command text was sent without pre-approval');
+  assert.equal(ok.smart.view().status,'completed');
+
+  const blocked=await panelFixture(t,[{action:'text',text:'hunter2',sensitive:true,outcome:'none'}],{goal:'Sign in'});
+  await blocked.until('blocked');
+  assert.match(blocked.smart.view().blockedReason,/Sensitive text|private takeover/i);
+  assert.ok(!blocked.trace.some(entry=>Array.isArray(entry)&&entry[0]?.[0]==='text'),'a sensitive literal never reaches the device');
+});
+
+test('an invalid non-ASCII text proposal gets one guided re-plan and never blocks a workable ASCII route',async t=>{
+  const recovered=await panelFixture(t,[
+    {action:'text',text:'腾讯会议',name:'Type the app name',expect:'Search shows the app',outcome:'none'},
+    {action:'text',text:'TencentMeeting',name:'Type the ASCII identifier',expect:'Search shows the app',outcome:'none'},
+    {action:'done',outcome:'met',observed:'Matching app shown'},'PASS\nVerified',
+  ],{goal:'用命令行卸载腾讯会议'});
+  await recovered.until('completed');
+  assert.ok(recovered.prompts.some(p=>p.includes('这段文本无法通过文字通道发送')),'the model receives an actionable ASCII hint');
+  assert.ok(recovered.trace.some(entry=>Array.isArray(entry)&&entry[0]?.[0]==='text'&&entry[0][1]==='TencentMeeting'),'the ASCII command was sent after the guided retry');
+  assert.ok(!recovered.trace.some(entry=>Array.isArray(entry)&&entry[0]?.[0]==='text'&&/腾讯/.test(String(entry[0][1]))),'the non-ASCII literal never reaches the device');
+
+  const stuck=await panelFixture(t,[
+    {action:'text',text:'腾讯会议',outcome:'none'},
+    {action:'text',text:'腾讯会议',outcome:'none'},
+  ],{goal:'用命令行卸载腾讯会议'});
+  await stuck.until('blocked');
+  assert.match(stuck.smart.view().blockedReason,/腾讯会议/,'a repeated invalid proposal names the rejected text for the user');
+  assert.ok(!stuck.trace.some(entry=>Array.isArray(entry)&&entry[0]?.[0]==='text'),'neither invalid literal is sent');
+});
+
+test('a new distinct action after an uncertain previous result is allowed; only repeats stay blocked',async t=>{
+  const handled=await panelFixture(t,[
+    {action:'key',keys:['Tab'],name:'Move focus',expect:'Next field focused',outcome:'none'},
+    {action:'key',keys:['Enter'],name:'Accept the prompt',expect:'Prompt dismissed',outcome:'uncertain'},
+    {action:'done',outcome:'met',observed:'Prompt is gone'},'PASS\nVerified',
+  ],{goal:'Answer the prompt'});
+  await handled.until('completed');
+  assert.ok(handled.trace.some(entry=>Array.isArray(entry)&&entry[0]?.[0]==='keyboard'&&entry[0]?.[1]==='Enter'),'a distinct next key is sent even when the previous outcome is uncertain');
+});
+
+test('a garbled IME text input withholds Enter, gives the model a repair hint and lets it clear and retry',async t=>{
+  const f=await panelFixture(t,[
+    {action:'text',text:'wmic product get name',name:'Type the command',expect:'Prompt shows the command',outcome:'none'},
+    {action:'key',keys:['Enter'],name:'Run the command',expect:'Output visible',outcome:'met'},
+    'FAIL\nThe visible text is garbled, not wmic product get name',
+    {action:'key',keys:['Escape'],name:'Clear the garbled line',expect:'Prompt is empty',outcome:'none'},
+    {action:'done',outcome:'met',observed:'Cleared'},'PASS\nVerified',
+  ],{goal:'List installed apps from a terminal'});
+  await f.until('completed');
+  assert.ok(f.prompts.some(prompt=>prompt.includes('IME may have composed')),'the model gets the IME repair hint after the withheld Enter');
+  const batches=f.trace.filter(entry=>Array.isArray(entry));
+  assert.ok(batches.some(batch=>batch[0]?.[0]==='text'&&batch[0][1]==='wmic product get name'));
+  assert.ok(batches.some(batch=>batch[0]?.[0]==='keyboard'&&batch[0][1]==='Escape'),'the model cleared the line instead of blocking');
+  assert.ok(!batches.some(batch=>batch[0]?.[0]==='keyboard'&&batch[0][1]==='Enter'),'the mismatched Enter was never sent');
+});
+
+test('a transient screen-capture failure is retried locally before the model or user is disturbed',async t=>{
+  const f=await panelFixture(t,[{action:'done',outcome:'met',observed:'Desktop visible'},'PASS\nVerified'],{snapshotFailures:2});
+  await f.until('completed');
+  assert.equal(f.planCount??f.plans.length,1,'the model was asked only once after the capture recovered');
+  assert.equal(f.prompts.filter(p=>p.includes('Drive a real computer')).length,1);
+  assert.equal(f.smart.view().status,'completed');
+});
+
+test('a persistent capture failure blocks with the real error message instead of a generic reason',async t=>{
+  const f=await panelFixture(t,[{action:'done'}],{snapshotFailures:100});
+  await f.until('blocked');
+  assert.match(f.smart.view().blockedReason,/Could not capture the screen/);
+  assert.match(f.smart.view().blockedReason,/temporary transport reset/,'the underlying error text is kept for diagnosis');
+});
+
+test('interactive panel text is sent in short chunks with pauses so long commands stay intact',async t=>{
+  const command='abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789';
+  const f=await panelFixture(t,[
+    {action:'text',text:command,name:'Type a long command',expect:'Prompt shows the command',outcome:'none'},
+    {action:'done',outcome:'met',observed:'Command shown'},'PASS\nVerified',
+  ],{goal:'Type a command in the terminal'});
+  await f.until('completed');
+  const batch=f.trace.filter(entry=>Array.isArray(entry)&&entry[0]?.[0]==='text')[0];
+  const chunks=batch.filter(e=>e[0]==='text');
+  assert.ok(chunks.length>=3,'long text is split into multiple text events');
+  assert.ok(chunks.every(e=>e[1].length<=24),'each interactive chunk is at most 24 characters');
+  assert.equal(chunks.map(e=>e[1]).join(''),command,'chunks concatenate to the exact command');
+  assert.ok(batch.some(e=>e[0]==='delay'&&e[1]>=45),'pauses separate the chunks');
 });
 
 test('panel generation branches around already satisfied input modes without changing the recording',async t=>{

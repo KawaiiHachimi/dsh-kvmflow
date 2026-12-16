@@ -13,7 +13,7 @@
  * peer to peer. Only the JSON signaling crosses HTTP, and the device sends no
  * CORS headers, which is why the Host relays it.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { linkrSettings, validateSetting } from './video-settings.js';
 import { LinkrError } from './linkr.js';
@@ -37,6 +37,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const WHEP = '/api/rtc/whep';
+const HEALTH = '/api/rtc/health';
 const OFFER_GAP_MS = 1100;
 
 // Some firmware reports a fractional Go duration inside a JSON error with
@@ -56,8 +57,12 @@ export class LinkrWebSession {
   private readonly password: string;
   private session: WebSession | undefined;
   private pending: Promise<WebSession> | undefined;
+  private readonly lifetime = new AbortController();
   private offerQueue = Promise.resolve();
   private nextOfferAt = 0;
+  private readonly videos = new Map<string, {
+    streamId?: number; channel?: string; expires: number; stop: AbortController; pending?: Promise<void>;
+  }>();
 
   constructor(baseUrl: string, username: string, password: string) {
     this.baseUrl = String(baseUrl ?? '').trim().replace(/\/+$/, '');
@@ -151,12 +156,13 @@ export class LinkrWebSession {
       });
     };
     let response = await call(session.token);
-    if ((response.status === 401 || response.status === 403) && (init.method === 'GET' || path === WHEP)) {
+    if ((response.status === 401 || response.status === 403) && (init.method === 'GET' || path === WHEP || path === HEALTH)) {
       // The web token expired: one silent re-login, then report the failure.
       this.invalidate();
       const renewed = await this.ensure();
       response = await call(renewed.token);
     }
+    if (path === HEALTH && response.status === 204) return;
     let body: unknown;
     try {
       body = await response.json();
@@ -182,13 +188,17 @@ export class LinkrWebSession {
    */
   whep(offer: string, cancelled?: AbortSignal): Promise<{ answer: string; streamId?: string }> {
     const timeout = AbortSignal.timeout(11500);
-    const signal = cancelled ? AbortSignal.any([timeout,cancelled]) : timeout;
+    const signal = AbortSignal.any([this.lifetime.signal,timeout,...(cancelled ? [cancelled] : [])]);
     // Each peer needs its own SDP. Serialize per device, independently of
     // snapshots, stream configuration and HID. Only retry explicit rejections.
     const job = this.offerQueue.then(async () => {
       for (let attempt = 0; ; attempt++) {
         signal.throwIfAborted();
-        try { return await this.exchange(offer, signal); }
+        try {
+          const answer=await this.exchange(offer, signal);
+          signal.throwIfAborted();
+          return answer;
+        }
         catch (error) {
           if (error.code !== 'WHEP_RATE_LIMITED' || attempt >= 2 || this.nextOfferAt-Date.now() > 5000) throw error;
         }
@@ -208,10 +218,63 @@ export class LinkrWebSession {
     if (answer === '') {
       throw new LinkrError('WEB_WHEP_FAILED', 'Linkr returned no SDP answer', undefined, data);
     }
-    return {
-      answer,
-      ...(isRecord(data) && typeof data.stream_id === 'number' ? { streamId: String(data.stream_id) } : {}),
-    };
+    const id = isRecord(data) ? data.stream_id : undefined;
+    const streamId = typeof id === 'string' && /^\d+$/.test(id) ? Number(id) : id;
+    return {answer, ...(typeof streamId==='number' && Number.isSafeInteger(streamId) && streamId>=0 ? {streamId:String(streamId)} : {})};
+  }
+
+  // Only a locally negotiated peer can keep its device stream alive. A
+  // crashed viewer cannot create a permanent heartbeat in the Host.
+  openVideo(streamId?:string, channel?:string) {
+    const now=Date.now();
+    for (const [id,v] of this.videos) if (v.expires<=now) this.closeVideo(id);
+    const id=randomUUID();
+    this.videos.set(id,{streamId:streamId===undefined ? undefined : Number(streamId),channel,
+      expires:now+180000,stop:new AbortController()});
+    return id;
+  }
+
+  private video(id:string) {
+    const video=this.videos.get(id);
+    if (!video || video.expires<=Date.now()) {
+      this.closeVideo(id);
+      throw new LinkrError('STALE_VIDEO','Linkr preview expired.');
+    }
+    return video;
+  }
+
+  async keepVideo(id:string) {
+    const video=this.video(id);
+    video.expires=Date.now()+180000;
+    if (video.streamId===undefined) return;
+    return video.pending ??= this.request(HEALTH,{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({stream_id:video.streamId}),
+      signal:AbortSignal.any([video.stop.signal,AbortSignal.timeout(8000)]),
+    }).then(()=>{}).finally(()=>{video.pending=undefined;});
+  }
+
+  // Issuing a replacement is conditional on the original, interactive
+  // negotiation still being current after release of any held input.
+  async replaceInput(id:string, previous:string, release:()=>Promise<void>, open:()=>string) {
+    const video=this.video(id);
+    if (!previous || video.channel!==previous) throw new LinkrError('STALE_CHANNEL','Linkr input has changed.');
+    await release();
+    if (this.video(id)!==video || video.channel!==previous) throw new LinkrError('STALE_CHANNEL','Linkr input has changed.');
+    return video.channel=open();
+  }
+
+  closeVideo(id:string) {
+    const video=this.videos.get(id);
+    this.videos.delete(id);
+    video?.stop.abort();
+    return video?.channel;
+  }
+
+  dispose() {
+    this.lifetime.abort();
+    for (const id of this.videos.keys()) this.closeVideo(id);
+    this.invalidate();
   }
 
   /** Read the negotiated codec and bitrate mode for display. */

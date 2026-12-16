@@ -1313,7 +1313,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           }
         }, [deviceId, setDeviceId]);
         const smartBusy = Object.values(state?.drafts ?? {}).some(arranging) ||
-          (state?.smartSession !== undefined && ['running', 'blocked', 'human'].includes(state.smartSession.status));
+          (state?.smartSession !== undefined && ['running', 'blocked', 'human'].includes(state.smartSession.status)) ||
+          state?.cuaSession?.status === 'running';
         useEffect(() => {
           void refresh();
           const timer = setInterval(() => { void refresh(); }, smartBusy ? 1000 : 4000);
@@ -1875,6 +1876,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const [previewWidth, setPreviewWidth] = useState(0);
         const [still, setStill] = useState('');
         const smartSession = state?.smartSession !== undefined && state.smartSession.deviceId === deviceId ? state.smartSession : undefined;
+        const cuaSession = state?.cuaSession?.deviceId === deviceId ? state.cuaSession : undefined;
         const smartLocked = smartSession !== undefined && (smartSession.status === 'running' || smartSession.status === 'blocked');
         const smartHuman = smartSession?.status === 'human';
         const [takeoverMode, setTakeoverMode] = useState('demo');
@@ -1918,9 +1920,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const videoLocked = !!deviceId && (runningHere || state.activeRecording?.deviceId === deviceId || smartLocked || smartHuman);
         const {
           features, active: previewActive, screenRef, videoRef, videoLive, videoStream, mjpeg, videoFps, interrupted, videoError, retry, protocol, canChoose, chooseMode,
-          frame, frameError, capture, polling, frameIntervalMs, chooseFrameInterval, beginInput, sendLive, inputState, streamStats, nanoRtc, chooseNano, fallback,
+          frame, frameError, capture, polling, frameIntervalMs, chooseFrameInterval, beginInput, sendLive, inputState, retryInput, inputActive, streamStats, nanoRtc, chooseNano, fallback,
         } = useDevicePreview(device, live, rpc, t, shared.reportDeviceHealth, {
           interactive: true,
+          log,
           evidence: videoLocked,
           foreground: activeTab,
           ...(panelRef === undefined ? {} : { panelRef }),
@@ -1960,8 +1963,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           } finally { setMouseBusy(false); }
         };
         const hardwareTitle = isLinkr ? 'Linkr' : isGl ? 'GL.iNet · ' + (hardware?.model || 'GLKVM') : 'Sipeed · NanoKVM Pro';
-        const keyboardLocked = smartLocked || interrupted || videoBusy || mouseBusy || hardware?.keyboard === false;
-        const pointerLocked = smartLocked || interrupted || videoBusy || mouseBusy || (isNano && videoLive && !videoSize) || deviceInfo?.mouse === false ||
+        const hiddenPeer = isLinkr && previewActive && !inputActive;
+        const keyboardLocked = hiddenPeer || smartLocked || interrupted || videoBusy || mouseBusy || hardware?.keyboard === false;
+        const pointerLocked = hiddenPeer || smartLocked || interrupted || videoBusy || mouseBusy || (isNano && videoLive && !videoSize) || deviceInfo?.mouse === false ||
           (relative && (videoLocked || !canChangeMouse)) ||
           (!videoLive && (!frame || !!frameError || !polling));
         const recordingElsewhere = state.activeRecording?.deviceId && state.activeRecording.deviceId !== deviceId;
@@ -2497,6 +2501,30 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           setSmartExpected('');
           await refresh();
         };
+        const startBackgroundCua = async (): Promise<void> => {
+          if (smartGoal.trim() === '') {
+            shared.notify(t('请先填写 CUA 要完成的任务目标。', 'Describe the goal for CUA first.'), 'warn');
+            return;
+          }
+          const value = await runRpc(t('启动后台 KVM CUA', 'Start background KVM CUA'), 'cua.start', {
+            deviceId,
+            ...(smartName.trim() === '' ? {} : { name: smartName.trim() }),
+            goal: smartGoal.trim(),
+            ...(smartExpected.trim() === '' ? {} : { expected: smartExpected.trim() }),
+          });
+          if (value !== undefined) {
+            shared.notify(t('后台 KVM CUA 已开始：模型直接在 Host 侧观察原始画面并操作，不占用窗口。', 'Background KVM CUA started: it reads full-resolution frames and drives the target from the Host, without a window.'), 'ok');
+            await refresh();
+          }
+        };
+        const stopBackgroundCua = async (): Promise<void> => {
+          const value = await runRpc(t('停止后台 KVM CUA', 'Stop background KVM CUA'), 'cua.stop');
+          if (value !== undefined) await refresh();
+        };
+        const dismissBackgroundCua = async (): Promise<void> => {
+          const value = await runRpc(t('关闭后台 CUA 记录', 'Dismiss background CUA session'), 'cua.clear');
+          if (value !== undefined) await refresh();
+        };
         const sendSmartGuidance = async (): Promise<void> => {
           const text = smartInput.trim();
           if (text === '') return;
@@ -2788,6 +2816,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     disabled: deviceId === '' || busy !== '' || smartGoal.trim() === '',
                     onClick: () => { void startSmartRecording(); },
                   }, sessionMode ? t('打开录制会话', 'Open recording session') : t('开始 AI 智能录制', 'Start AI smart recording')),
+                  h(Btn, {
+                    icon: 'monitor',
+                    disabled: deviceId === '' || busy !== '' || smartGoal.trim() === '' || !!state.activeRecording,
+                    onClick: () => { void startBackgroundCua(); },
+                    title: t('Host 在后台读取原始分辨率画面并操作目标机；不打开新会话、不占用窗口', 'The Host reads full-resolution frames and drives the target in the background; no window or new session'),
+                  }, t('后台 KVM CUA（实验）', 'Background KVM CUA (experimental)')),
                   h('p', { className: 'kvmflow-hint' }, t('AI 会操作设备并标记步骤。你可以随时补充要求、接管或停止。', 'AI operates the device and marks steps. Guide, take over or stop at any time.')),
                 ),
             )
@@ -2832,6 +2866,45 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 },
               }, t('停止录制', 'Stop recording')),
             );
+        const cuaStatus = (() => {
+          switch (cuaSession?.status) {
+            case 'running': return { label: t('运行中', 'running'), tone: 'brand' };
+            case 'completed': return { label: t('已完成', 'completed'), tone: 'ok' };
+            case 'blocked': return { label: t('需要人工处理', 'needs help'), tone: 'warn' };
+            case 'failed': return { label: t('失败', 'failed'), tone: 'err' };
+            case 'stopped': return { label: t('已停止', 'stopped'), tone: '' };
+            default: return { label: cuaSession?.status ?? '', tone: '' };
+          }
+        })();
+        const cuaCard = cuaSession ? h(Card, {
+          icon: 'monitor',
+          title: t('后台 KVM CUA', 'Background KVM CUA'),
+          subtitle: cuaStatus.label,
+        },
+          h('div', { className: 'kvmflow-col' },
+            h(StatusPill, { tone: cuaStatus.tone }, cuaStatus.label),
+            h('div', { className: 'kvmflow-kv' },
+              h('dt', null, t('目标', 'Goal')), h('dd', null, cuaSession.goal),
+              ...(cuaSession.expected ? [h('dt', { key: 'exp-k' }, t('预期结果', 'Expected')), h('dd', { key: 'exp-v' }, cuaSession.expected)] : []),
+              h('dt', null, t('操作次数', 'Actions')), h('dd', null, String(cuaSession.actions ?? 0)),
+              h('dt', null, t('模型请求', 'Model requests')), h('dd', null, String(cuaSession.observation?.modelRequests ?? 0)),
+              ...(cuaSession.observation?.tokens ? [h('dt', { key: 'tok-k' }, t('用量 Token', 'Tokens')), h('dd', { key: 'tok-v' }, String(cuaSession.observation.tokens))] : []),
+              h('dt', null, t('录制', 'Recording')), h('dd', { className: 'kvmflow-mono' }, cuaSession.recordingId),
+            ),
+            cuaSession.status === 'blocked' || cuaSession.status === 'failed' ? h('div', { className: cn('kvmflow-smart-banner', cuaSession.status === 'blocked' ? 'warn' : 'err') },
+              h('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, cuaSession.blockedReason ?? cuaSession.error ?? ''),
+            ) : null,
+            Array.isArray(cuaSession.log) && cuaSession.log.length > 0 ? h('div', { className: 'kvmflow-smart-log' }, cuaSession.log.slice(-8).map((entry: any, index: number) => h('div', { key: `${entry.at}-${index}`, className: cn('kvmflow-smart-entry', entry.kind) },
+              h('span', { className: 'kvmflow-smart-entry-kind' }, formatTime(entry.at)),
+              h('span', { className: 'kvmflow-smart-entry-text' }, entry.text),
+            ))) : null,
+            h('div', { className: 'kvmflow-actions' },
+              cuaSession.status === 'running'
+                ? h(Btn, { small: true, kind: 'danger', icon: 'stop', disabled: busy !== '', onClick: () => { void stopBackgroundCua(); } }, t('停止', 'Stop'))
+                : h(Btn, { small: true, disabled: busy !== '', onClick: () => { void dismissBackgroundCua(); } }, t('关闭', 'Dismiss')),
+            ),
+          ),
+        ) : null;
         const recordingCard = h(Card, {
           icon: 'record',
           title: smartSession === undefined ? t('录制', 'Recording') : t('AI 智能录制', 'AI smart recording'),
@@ -3305,6 +3378,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             ),
           ),
           h('div', null,
+            cuaCard,
             recordingCard,
             device ? h(Card, { className:'kvmflow-hardware', icon:'monitor', title:hardwareTitle, subtitle:deviceInfo?.firmware || '—' },
               videoSettings,
@@ -3321,8 +3395,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                       }}),
                     t('优先实时键鼠','Prefer live input')),
                   nativeEnabled && !videoLocked && videoLive && !liveInputAvailable && !interrupted && inputState !== 'connecting' && inputState !== 'recovering'
-                    ? h(Btn,{small:true,icon:'refresh',onClick:sendLive ? ()=>setVideoRevision(v=>v+1) : retry},
-                      sendLive ? t('刷新状态','Refresh status') : t('重连键鼠','Reconnect input')) : null),
+                    ? h(Btn,{small:true,icon:'refresh',onClick:sendLive ? ()=>setVideoRevision(v=>v+1) : retryInput ?? retry},
+                      sendLive ? t('刷新状态','Refresh status') : retryInput ? t('重连键鼠','Reconnect input') : t('重新协商视频','Renegotiate video')) : null),
                 h('div',{className:'kvmflow-hint'},inputHint),
               ) : null,
               isNano ? h(React.Fragment,null,
@@ -4097,6 +4171,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const [live, setLive] = useState(shared.running === true);
         const { screenRef, videoRef, videoLive, mjpeg, videoError, retry, frame, frameError, capture, polling } =
           useDevicePreview(device, live, rpc, t, shared.reportDeviceHealth, {
+            log:shared.log,
             sharedVideo: device?.driver === 'linkr' && shared.linkPreview?.deviceId === id ? shared.linkPreview : undefined,
           });
         const openLive = () => { setDeviceId(id); setTab('live'); };

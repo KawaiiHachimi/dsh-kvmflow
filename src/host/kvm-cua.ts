@@ -1,0 +1,514 @@
+/**
+ * Background KVM "virtual window" driven by a CUA-style model loop.
+ *
+ * The model never sees or operates the host desktop. It receives a full-resolution
+ * screenshot of the remote target as tool-result content and sends only window
+ * operations (click/drag/move/scroll/press_key/type_text) in screenshot pixels.
+ * Every input goes through the same Recorder and device-control path as recorded
+ * manual input, so the session is directly reviewable as a normal recording.
+ */
+import { setTimeout as delay } from 'node:timers/promises';
+import { message, recordingData } from './agent-sdk.js';
+import { recordUsage, visionImage, visionRoute, type ModelChoice, type VisionTool } from './model.js';
+import { observe, observationStats, type ObservationStats } from './observation.js';
+import { StoreError, type Store } from './store.js';
+import type { Recorder } from './recorder.js';
+import type { ClientFor } from './device.js';
+import type { DeviceRecord } from './types.js';
+import { normalizeKey, validateEvent, type LinkrEvent } from './linkr.js';
+import { jpegSize } from './image.js';
+import { frameToTarget } from './view.js';
+import { stageRoute } from '../shared/models.js';
+
+export type KvmCuaStatus = 'running' | 'completed' | 'blocked' | 'failed' | 'stopped';
+
+export interface KvmCuaLogEntry { at: number; kind: 'start' | 'action' | 'done' | 'blocked' | 'failed' | 'stopped'; text: string }
+
+export interface KvmCuaSessionView {
+  id: string;
+  recordingId: string;
+  recordingName: string;
+  deviceId: string;
+  goal: string;
+  expected: string;
+  status: KvmCuaStatus;
+  createdAt: number;
+  updatedAt: number;
+  blockedReason?: string;
+  error?: string;
+  log: KvmCuaLogEntry[];
+  observation?: ObservationStats;
+  actions: number;
+}
+
+interface KvmCuaSession {
+  view: KvmCuaSessionView;
+  stopped: boolean;
+  actions: number;
+  last?: { data: Uint8Array; width: number; height: number };
+  finish?: () => void;
+  handle?: { agent: any; dispose(): Promise<void> };
+}
+
+export interface KvmCuaDeps {
+  ctx: any;
+  store: Store;
+  recorder: Recorder;
+  clientFor: ClientFor;
+}
+
+const MAX_ACTIONS = 80;
+const BUTTONS: Record<string, number> = { left: 1, right: 2, middle: 4 };
+const MODIFIER_KEYS = new Set(['ctrl', 'control', 'shift', 'alt', 'option', 'meta', 'win', 'windows', 'cmd', 'command']);
+
+const TOOL: VisionTool = {
+  name: 'kvm_window',
+  description: 'Operate the remote KVM screen as one virtual window. One call performs one action and returns a fresh full-resolution screenshot. Coordinates are pixels in the most recent screenshot.',
+  parameters: {
+    type: 'object', additionalProperties: false, required: ['action'],
+    properties: {
+      action: { type: 'string', enum: ['screenshot', 'click', 'drag', 'move', 'scroll', 'press_key', 'type_text', 'wait', 'done', 'blocked'] },
+      x: { type: 'number', description: 'Screenshot pixel X for click/move/scroll, or drag start X.' },
+      y: { type: 'number', description: 'Screenshot pixel Y for click/move/scroll, or drag start Y.' },
+      toX: { type: 'number', description: 'Drag end X in screenshot pixels.' },
+      toY: { type: 'number', description: 'Drag end Y in screenshot pixels.' },
+      button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button, default left.' },
+      count: { type: 'integer', minimum: 1, maximum: 3, description: 'Click count, default 1.' },
+      deltaX: { type: 'number', description: 'Horizontal wheel steps for scroll (-20..20).' },
+      deltaY: { type: 'number', description: 'Vertical wheel steps for scroll (positive scrolls down).' },
+      key: { type: 'string', description: 'Named key or shortcut, e.g. Enter, Escape, Tab, Backspace, ArrowDown, or a chord such as ctrl+c / alt+tab. Do NOT use press_key for letters, digits or spaces: use type_text instead.' },
+      modifiers: { type: 'array', items: { type: 'string' }, description: 'Held keys for press_key, e.g. ["ctrl","shift"].' },
+      text: { type: 'string', description: 'Printable ASCII (1-240 chars) sent through the KVM text channel. This is the ONLY way to enter text. Never put passwords or secrets here.' },
+      ms: { type: 'number', description: 'Milliseconds for wait (max 5000).' },
+      reason: { type: 'string', description: 'Why human help is needed (blocked).' },
+      summary: { type: 'string', description: 'Final result summary (done).' },
+      description: { type: 'string', description: 'Short note about this step for the recording log.' },
+    },
+  },
+};
+
+function policy(deviceName: string): string {
+  return [
+    'You operate a real remote computer through one virtual KVM window. The actual host desktop is not your target; never try to control it. Your only tool is kvm_window.',
+    `Target device: ${deviceName}. The screenshot returned by the tool is the full-resolution remote screen. Interact with it only through kvm_window.`,
+    'Call kvm_window with one action at a time. Each call returns the result of that action and a fresh screenshot of the screen. Always base your next action on the latest screenshot. Coordinates are pixels in that screenshot (origin top-left).',
+    'For click/drag/move/scroll use the returned screenshot size. Keyboard: press_key is only for named keys (Enter, Escape, Tab, ArrowDown, Backspace, ...), modifier chords (ctrl+c, alt+tab, or key + modifiers) and navigation. Never use press_key for letters, digits or spaces: type_text is the only supported text entry and sends through the KVM text channel.',
+    'INPUT METHOD CHECK (before every type_text): look at the taskbar input indicator in the latest screenshot (bottom-right on Windows). It must show 英 or ENG. If it shows 中, a Chinese punctuation/IME badge, or you cannot tell, switch to English first (Win+Space, or click the indicator and choose English) and take a screenshot to confirm it shows 英/ENG. Never type_text while the indicator is 中/Chinese.',
+    'After type_text, read the returned screenshot carefully: the field must contain exactly the intended ASCII text and the input indicator must still show 英/ENG. If characters are missing, garbled, converted to Chinese or reordered, do not submit: switch to English input, clear the whole line (Ctrl+C at a console, Escape, or select-all + Backspace), re-observe, then retry type_text once. If it is still wrong, return blocked.',
+    'Use normal commands, paths, URLs and names you judge non-sensitive. For passwords, verification codes, tokens or other secrets never put them in type_text: return action blocked with a short reason.',
+    'If a command or tool is not found or an action does not work, change approach (another installed mechanism, a shorter command, or the system UI) instead of retrying blindly.',
+    'Call action done only when the expected result is visibly demonstrated in a fresh screenshot. Call action blocked when you are genuinely stuck, need the user to decide, or action is not allowed.',
+  ].join('\n');
+}
+
+function describe(args: any): string {
+  const a = String(args?.action ?? '');
+  if (a === 'click') return `click ${args.x},${args.y}${args.count > 1 ? ` ×${args.count}` : ''}`;
+  if (a === 'drag') return `drag ${args.x},${args.y} → ${args.toX},${args.toY}`;
+  if (a === 'move') return `move ${args.x},${args.y}`;
+  if (a === 'scroll') return `scroll ${args.deltaY ?? 0},${args.deltaX ?? 0} at ${args.x},${args.y}`;
+  if (a === 'press_key') return `key ${[...(Array.isArray(args.modifiers) ? args.modifiers : []), args.key].join('+')}`;
+  if (a === 'type_text') return `type ${JSON.stringify(String(args.text ?? '').slice(0, 60))}`;
+  if (a === 'wait') return `wait ${args.ms ?? 500}ms`;
+  return a;
+}
+
+export class KvmCuaRunner {
+  private session: KvmCuaSession | undefined;
+  private readonly deps: KvmCuaDeps;
+  private runPromise: Promise<void> | undefined;
+
+  constructor(deps: KvmCuaDeps) { this.deps = deps; }
+
+  view(): KvmCuaSessionView | undefined {
+    const s = this.session;
+    if (s === undefined) return undefined;
+    return { ...s.view, log: s.view.log.map(e => ({ ...e })), ...(s.view.observation ? { observation: { ...s.view.observation } } : {}) };
+  }
+
+  async start(args: { deviceId?: string; name?: string; goal?: string; expected?: string }): Promise<KvmCuaSessionView> {
+    if (this.session?.view.status === 'running') throw new StoreError('CUA_ACTIVE', 'a background KVM CUA session is already running');
+    if (this.deps.recorder.current() !== undefined) throw new StoreError('RECORDING_ACTIVE', 'another recording is already active');
+    const device = this.deps.store.getDevice(args.deviceId);
+    const goal = String(args.goal ?? '').trim();
+    if (goal === '') throw new StoreError('INVALID_INPUT', 'goal is required');
+    const expected = String(args.expected ?? '').trim();
+    const name = String(args.name ?? '').trim() || '后台 KVM CUA';
+    let route: { provider: string; model: string; reasoningEffort?: string };
+    try {
+      const settings = await this.deps.store.getSettings();
+      const pref = stageRoute(settings, 'execution');
+      const choice: ModelChoice | undefined = pref.model === undefined ? undefined : { provider: pref.model.provider, model: pref.model.model };
+      const resolved = await visionRoute(this.deps.ctx, choice, pref.reasoningEffort ?? settings.reasoningEffort, AbortSignal.timeout(8000));
+      route = resolved;
+    } catch (error) {
+      throw new StoreError('MODEL_REQUIRED', error instanceof Error ? error.message : String(error));
+    }
+    const recording = await this.deps.recorder.start(device, name, goal);
+    const now = Date.now();
+    const view: KvmCuaSessionView = {
+      id: `cua-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      recordingId: recording.id,
+      recordingName: recording.name,
+      deviceId: device.id,
+      goal,
+      expected,
+      status: 'running',
+      createdAt: now,
+      updatedAt: now,
+      log: [],
+      observation: observationStats(),
+      actions: 0,
+    };
+    const session: KvmCuaSession = { view, stopped: false, actions: 0 };
+    this.session = session;
+    this.log(session, 'action', `开始后台 KVM CUA · ${device.name} · 目标：${goal}${expected === '' ? '' : ` · 预期：${expected}`}`);
+    this.runPromise = this.run(session, device, route).catch(() => undefined);
+    return this.view()!;
+  }
+
+  async stop(): Promise<KvmCuaSessionView | undefined> {
+    const session = this.session;
+    if (session === undefined) return undefined;
+    if (session.view.status === 'running') this.finish(session, 'stopped', '用户停止了后台 KVM CUA');
+    session.stopped = true;
+    session.finish?.();
+    await this.runPromise?.catch(() => undefined);
+    return this.view();
+  }
+
+  clear(): void {
+    if (this.session?.view.status === 'running') throw new StoreError('CUA_ACTIVE', 'cannot clear a running background KVM CUA session');
+    this.session = undefined;
+  }
+
+  dispose(): void {
+    const session = this.session;
+    if (session !== undefined && session.view.status === 'running') {
+      this.finish(session, 'stopped', '插件停止');
+      session.finish?.();
+    }
+    this.session = undefined;
+  }
+
+  private log(session: KvmCuaSession, kind: KvmCuaLogEntry['kind'], text: string): void {
+    session.view.log.push({ at: Date.now(), kind, text: text.length > 300 ? text.slice(0, 300) + '…' : text });
+    if (session.view.log.length > 120) session.view.log = session.view.log.slice(-120);
+    session.view.updatedAt = Date.now();
+  }
+
+  private finish(session: KvmCuaSession, status: KvmCuaStatus, text: string): void {
+    if (session.view.status !== 'running') return;
+    session.view.status = status;
+    if (status === 'blocked') session.view.blockedReason = text;
+    if (status === 'failed') session.view.error = text;
+    if (status === 'completed' || status === 'blocked') session.view.observation = session.view.observation;
+    this.log(session, status === 'completed' ? 'done' : status === 'blocked' ? 'blocked' : status === 'failed' ? 'failed' : 'stopped', text);
+    session.finish?.();
+  }
+
+  private async capture(session: KvmCuaSession, device: DeviceRecord, signal: AbortSignal): Promise<{ data: Uint8Array; width: number; height: number }> {
+    const stats = session.view.observation;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (signal.aborted || session.stopped) throw new StoreError('CUA_STOPPED', 'Background KVM CUA stopped');
+      const start = Date.now();
+      try {
+        const snap = await this.deps.clientFor(device).snapshot(signal);
+        const data: Uint8Array = snap.data;
+        const { width, height } = jpegSize(data);
+        if (stats) { stats.snapshots++; stats.captureMs += Date.now() - start; }
+        const frame = { data, width, height };
+        session.last = frame;
+        return frame;
+      } catch (error) {
+        lastError = error;
+        if (signal.aborted || attempt === 2) break;
+        await delay(250 * 2 ** attempt, undefined, { signal }).catch(() => undefined);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+
+  /** Wait locally for a stable frame, then return it. */
+  private async stable(session: KvmCuaSession, device: DeviceRecord, signal: AbortSignal, settleMs = 220): Promise<{ data: Uint8Array; width: number; height: number }> {
+    const stats = session.view.observation;
+    if (settleMs > 0) await delay(settleMs, undefined, { signal }).catch(() => undefined);
+    try {
+      const sample = await observe({
+        signal, stats, waitFor: 'stable', timeoutMs: 1800, intervalMs: 250,
+        snapshot: async s => {
+          const frame = await this.capture(session, device, s ?? signal);
+          return { data: frame.data };
+        },
+        sleep: ms => delay(ms, undefined, { signal }).catch(() => undefined),
+      });
+      const data = sample.frame.data as Uint8Array;
+      const { width, height } = jpegSize(data);
+      const frame = { data, width, height };
+      session.last = frame;
+      return frame;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return this.capture(session, device, signal);
+    }
+  }
+
+  /** Translate screenshot pixel coordinates into target-space HID coordinates. */
+  private point(device: DeviceRecord, last: { width: number; height: number }, x: unknown, y: unknown): { x: number; y: number } {
+    if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) throw new Error('x and y (screenshot pixels) are required');
+    const px = Math.round(x), py = Math.round(y);
+    if (px < 0 || py < 0 || px >= last.width || py >= last.height) throw new Error(`point ${px},${py} is outside the screenshot ${last.width}×${last.height}`);
+    const mapped = frameToTarget(device.viewMapping, px / last.width, py / last.height);
+    return { x: mapped.x, y: mapped.y };
+  }
+
+  private eventsFor(session: KvmCuaSession, device: DeviceRecord, args: any): { events: LinkrEvent[]; note: string } {
+    const last = session.last!;
+    const action = String(args?.action ?? '');
+    const delayNote = (events: LinkrEvent[]) => events;
+    if (action === 'click') {
+      const p = this.point(device, last, args.x, args.y);
+      const button = BUTTONS[String(args.button ?? 'left')] ?? 1;
+      const count = Math.min(3, Math.max(1, Math.trunc(Number(args.count ?? 1) || 1)));
+      const events: LinkrEvent[] = [['mouse_abs', 0, p.x, p.y, 0, 0]];
+      for (let i = 0; i < count; i++) {
+        events.push(['mouse_abs', button, p.x, p.y, 0, 0], ['delay', 50], ['mouse_abs', 0, p.x, p.y, 0, 0]);
+        if (i + 1 < count) events.push(['delay', 80]);
+      }
+      return { events, note: describe(args) };
+    }
+    if (action === 'move') {
+      const p = this.point(device, last, args.x, args.y);
+      return { events: [['mouse_abs', 0, p.x, p.y, 0, 0]], note: describe(args) };
+    }
+    if (action === 'drag') {
+      const a = this.point(device, last, args.x, args.y);
+      const b = this.point(device, last, args.toX, args.toY);
+      const events: LinkrEvent[] = [['mouse_abs', 0, a.x, a.y, 0, 0], ['delay', 50], ['mouse_abs', 1, a.x, a.y, 0, 0], ['delay', 60]];
+      const steps = 10;
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        events.push(['mouse_abs', 0, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, 0, 0], ['delay', 30]);
+      }
+      events.push(['mouse_abs', 0, b.x, b.y, 0, 0]);
+      return { events, note: describe(args) };
+    }
+    if (action === 'scroll') {
+      const p = this.point(device, last, args.x, args.y);
+      const dy = Math.max(-20, Math.min(20, Math.trunc(Number(args.deltaY ?? 0) || 0)));
+      const dx = Math.max(-20, Math.min(20, Math.trunc(Number(args.deltaX ?? 0) || 0)));
+      if (dy === 0 && dx === 0) throw new Error('deltaX or deltaY must be non-zero');
+      return { events: [['mouse_abs', 0, p.x, p.y, dy, dx]], note: describe(args) };
+    }
+    if (action === 'press_key') {
+      const raw = String(args?.key ?? '').trim();
+      if (raw === '') throw new Error('key is required');
+      const modifiers: string[] = Array.isArray(args?.modifiers) ? args.modifiers.map((m: unknown) => normalizeKey(String(m))) : [];
+      // Accept shortcut chords written as "ctrl+c" or "win+space" as well as
+      // explicit modifiers; the model often writes them either way.
+      let keyName = raw;
+      if (raw.includes('+')) {
+        const parts = raw.split('+').map(part => part.trim()).filter(part => part !== '');
+        keyName = parts.pop() ?? '';
+        for (const part of parts) modifiers.push(normalizeKey(part));
+      }
+      if (modifiers.length === 0 && keyName.length === 1 && /[ -~]/.test(keyName)) {
+        throw new Error(`press_key is only for named keys and shortcuts; use type_text for the text ${JSON.stringify(keyName)} (the KVM text channel).`);
+      }
+      const main = normalizeKey(keyName);
+      const events: LinkrEvent[] = [];
+      for (const m of modifiers) events.push(['keyboard', m, true]);
+      if (modifiers.length > 0) events.push(['delay', 40]);
+      events.push(['keyboard', main, true], ['delay', 70], ['keyboard', main, false]);
+      for (const m of [...modifiers].reverse()) events.push(['keyboard', m, false]);
+      return { events, note: describe(args) };
+    }
+    if (action === 'type_text') {
+      const text = typeof args?.text === 'string' ? args.text : '';
+      if (text === '' || text.length > 400 || !/^[ -~\t\r\n]+$/.test(text)) throw new Error('text must be 1-400 printable ASCII characters');
+      const events: LinkrEvent[] = [];
+      for (let i = 0; i < text.length; i += 24) {
+        if (i > 0) events.push(['delay', 45]);
+        events.push(['text', text.slice(i, i + 24)]);
+      }
+      return { events, note: describe(args) };
+    }
+    throw new Error(`unsupported action ${JSON.stringify(action)}`);
+  }
+
+  private async run(session: KvmCuaSession, device: DeviceRecord, route: { provider: string; model: string; reasoningEffort?: string }): Promise<void> {
+    const { ctx, recorder } = this.deps;
+    const stats = session.view.observation;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    let resolveDone: () => void = () => {};
+    const done = { promise: new Promise<void>(resolve => { resolveDone = resolve; }) };
+    session.finish = () => {
+      controller.abort();
+      try { session.handle?.agent?.cancel?.({ kind: 'user' }); } catch { /* ignore */ }
+      resolveDone();
+    };
+    const finishTool = async (status: KvmCuaStatus, text: string, image?: { type: 'image'; attachment: any }): Promise<{ content: unknown[] }> => {
+      this.finish(session, status, text);
+      return { content: [{ type: 'text', text }, ...(image ? [image] : [])] };
+    };
+    try {
+      const agents = ctx.get('agents');
+      const toolsApi = ctx.get('tools');
+      if (typeof agents?.createFromData !== 'function' || typeof ctx.get('sessionData') === 'undefined' || typeof toolsApi?.restrict !== 'function') {
+        throw new Error('DSH Agent Loop unavailable');
+      }
+      const data = recordingData(ctx.get('sessionData'));
+      let agentRef: any;
+      const handle = await agents.createFromData(data, {
+        mode: 'create', signal, agentOptions: route,
+        setup: (scope: any, agent: any) => {
+          agentRef = agent;
+          scope.tools.restrict({ allow: [] });
+          scope.systemPrompt.suppressRuntimeContext();
+          scope.systemPrompt.section({ name: 'kvmflow.kvm-cua', order: 60, complete: true, text: policy(device.name) });
+          scope.tools.guard((exec: any) => exec.agent?.id === agent.id && exec.name === TOOL.name && !session.stopped && session.view.status === 'running'
+            ? undefined : 'Only kvm_window on the active background KVM window is allowed.');
+          let usageStart = 0; let usage: unknown; let toolCount = 0;
+          scope.tools.register({
+            ...TOOL,
+            output: {
+              schema: { type: 'object', properties: { content: { type: 'array', items: { type: 'object' } } }, required: ['content'] },
+              render: (_: unknown, value: { content: unknown[] }) => value.content,
+            },
+            execute: async (args: any, exec: any) => {
+              if (session.view.status !== 'running' || session.stopped) throw new Error('Background KVM CUA is not running');
+              exec.signal?.throwIfAborted?.();
+              const action = String(args?.action ?? '');
+              if (toolCount >= MAX_ACTIONS) {
+                return finishTool('failed', `已达到最大操作次数 ${MAX_ACTIONS}，停止执行。 / Action limit reached.`);
+              }
+              toolCount++;
+              session.actions = toolCount;
+              session.view.actions = toolCount;
+              const fresh = async (settle?: number) => {
+                const frame = await this.stable(session, device, signal, settle);
+                const image = await visionImage(ctx, route, frame.data, stats, signal) as { type: 'image'; attachment: any };
+                return { frame, image };
+              };
+              try {
+                if (action === 'done') {
+                  const summary = String(args?.summary ?? '').trim() || '模型声明目标已完成';
+                  let image: { type: 'image'; attachment: any } | undefined;
+                  try { image = (await fresh(250)).image; } catch { /* final image is optional */ }
+                  this.log(session, 'action', `完成：${summary}`);
+                  return finishTool('completed', summary, image);
+                }
+                if (action === 'blocked') {
+                  const reason = String(args?.reason ?? '').trim() || '模型需要人工帮助';
+                  let image: { type: 'image'; attachment: any } | undefined;
+                  try { image = (await fresh(150)).image; } catch { /* optional */ }
+                  this.log(session, 'action', `阻塞：${reason}`);
+                  return finishTool('blocked', reason, image);
+                }
+                if (action === 'wait') {
+                  const ms = Math.max(50, Math.min(5000, Number(args?.ms ?? 500) || 500));
+                  this.log(session, 'action', `等待 ${ms}ms`);
+                  const { image } = await fresh(ms);
+                  return { content: [{ type: 'text', text: `Waited ${Math.round(ms)} ms. Fresh screenshot attached (${session.last!.width}×${session.last!.height} px).` }, image] };
+                }
+                if (action === 'screenshot') {
+                  const { image } = await fresh(0);
+                  return { content: [{ type: 'text', text: `Fresh screenshot attached (${session.last!.width}×${session.last!.height} px). Coordinates are pixels in this image.` }, image] };
+                }
+                const { events, note } = this.eventsFor(session, device, args);
+                for (const event of events) validateEvent(event, 0);
+                this.log(session, 'action', note || String(args?.description ?? action));
+                await recorder.send(device, events, 'agent', () => {
+                  if (signal.aborted || session.stopped || session.view.status !== 'running') throw new StoreError('CONTROL_EXPIRED', 'Background KVM CUA stopped');
+                });
+                const settle = action === 'type_text' ? 380 : action === 'press_key' ? 300 : 260;
+                const { image } = await fresh(settle);
+                const extra = typeof args?.description === 'string' && args.description.trim() !== '' ? ` (${args.description.trim()})` : '';
+                const reminder = action === 'type_text'
+                  ? ' The text was sent through the KVM text channel. Check the screenshot: the field must show exactly the intended ASCII text and the taskbar input indicator must show 英/ENG. If not, do not press Enter: switch to English, clear the line and retry type_text once.'
+                  : ' Verify the result in this image before the next action.';
+                return {
+                  content: [
+                    { type: 'text', text: `Action ${note}${extra} done. Fresh screenshot attached (${session.last!.width}×${session.last!.height} px).${reminder}` },
+                    image,
+                  ],
+                };
+              } catch (error) {
+                if (signal.aborted || session.stopped) throw error;
+                const message = error instanceof Error ? error.message : String(error);
+                this.log(session, 'action', `无效操作：${message.slice(0, 160)}`);
+                let image: { type: 'image'; attachment: any } | undefined;
+                try { image = (await this.stable(session, device, signal, 0)).data ? ((await visionImage(ctx, route, session.last!.data, stats, signal)) as { type: 'image'; attachment: any }) : undefined; } catch { /* optional */ }
+                return { content: [{ type: 'text', text: `Action rejected without sending input: ${message}. Fresh screenshot attached (${session.last?.width ?? '?'}×${session.last?.height ?? '?'} px).` }, ...(image ? [image] : [])] };
+              }
+            },
+          });
+          // restrict() covers inherited tools only. Expose just our pinned window tool.
+          const proposal = scope.tools.get(TOOL.name, agent);
+          if (!proposal) throw new Error('KVM window tool not available');
+          let root: any;
+          const get = (name: string, viewer: unknown) => name === proposal.name && root?.get(name, viewer) === proposal ? proposal : undefined;
+          scope.tools.setHosts({
+            include(source: unknown) { root = source; return () => { root = undefined; }; },
+            get, getAll: (viewer: unknown) => get(proposal.name, viewer) ? [proposal] : [],
+          });
+          scope.on('agent/pre-step', async (_event: any, next: () => Promise<unknown>) => {
+            const tools = scope.tools.getAll(agent);
+            if (tools.length !== 1 || tools[0].name !== TOOL.name) {
+              this.finish(session, 'blocked', 'KVM window tool scope unavailable');
+              return { kind: 'reject' };
+            }
+            return next();
+          });
+          scope.on('agent/assistant-stream', ({ frame }: any) => {
+            if (frame.type === 'start') { usageStart = Date.now(); usage = undefined; stats.nativeRequests++; stats.modelRequests++; stats.pendingSince = usageStart; }
+            else if (frame.type === 'chunk' && frame.chunk?.usage) usage = frame.chunk.usage;
+            else if (frame.type === 'end') {
+              recordUsage(stats, usage);
+              stats.modelMs += Date.now() - usageStart;
+              if (stats.pendingSince === usageStart) delete stats.pendingSince;
+            }
+          });
+          scope.on('agent/error', (event: any) => {
+            const detail = event?.error instanceof Error ? event.error.message : String(event?.error ?? '');
+            console.error('[kvmflow] background CUA agent error:', event?.error);
+            this.finish(session, 'failed', '模型调用失败或会话出错 / Agent request failed' + (detail === '' ? '' : `: ${detail.slice(0, 200)}`));
+          });
+        },
+      });
+      session.handle = handle;
+      if (session.stopped || session.view.status !== 'running') { await handle.dispose().catch(() => undefined); return; }
+      // Initial observation is delivered directly to the model together with the task.
+      const first = await this.stable(session, device, signal, 0);
+      const firstImage = await visionImage(ctx, route, first.data, stats, signal) as { type: 'image'; attachment: any };
+      const prompt = [
+        `Goal: ${session.view.goal}`,
+        ...(session.view.expected === '' ? [] : [`Expected result: ${session.view.expected}`]),
+        'The first screenshot is attached. Its pixel size is ' + `${first.width}×${first.height}.`,
+        'Use kvm_window to perform one action at a time. Screenshots returned by the tool are fresh; coordinates are pixels in the latest screenshot.',
+      ].join('\n');
+      agentRef.followup(message([{ type: 'text', text: prompt }, firstImage]));
+      void agentRef.whenIdle().then(() => {
+        if (session.view.status === 'running') this.finish(session, 'blocked', '模型结束了回合但没有声明完成。 / Model ended without done.');
+      }, () => {
+        if (session.view.status === 'running') this.finish(session, 'failed', '模型会话被中断 / Agent interrupted');
+      });
+      await done.promise;
+    } catch (error) {
+      if (session.view.status === 'running') {
+        console.error('[kvmflow] background CUA failed:', error);
+        const text = error instanceof Error ? error.message : String(error);
+        this.finish(session, session.stopped ? 'stopped' : 'failed', text);
+      }
+    } finally {
+      try { controller.abort(); } catch { /* ignore */ }
+      await session.handle?.dispose?.().catch((e:any) => console.error('CUADBG dispose err', e));
+      if (this.deps.recorder.current()?.id === session.view.recordingId) {
+        try { await this.deps.recorder.stop(); } catch (error) { console.error('[kvmflow] background CUA recording stop failed:', error); }
+      }
+      session.view.updatedAt = Date.now();
+    }
+  }
+}

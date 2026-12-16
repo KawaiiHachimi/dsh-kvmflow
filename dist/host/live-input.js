@@ -60,7 +60,7 @@ export class LiveInput {
             else
                 throw new StoreError('INVALID_INPUT', 'Unsupported live event');
             const data = linkrPacket(event, buttons);
-            if (event[0] === 'mouse_abs')
+            if (event[0] === 'mouse_abs' || event[0] === 'mouse_rel')
                 buttons = event[1];
             return { data };
         });
