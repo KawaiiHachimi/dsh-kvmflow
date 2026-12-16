@@ -16,6 +16,7 @@ import { applyPatch, PatchError } from '../dist/host/flow/patch.js';
 import { Interpreter } from '../dist/host/flow/interp.js';
 import { DeviceControl } from '../dist/host/control.js';
 import { Store } from '../dist/host/store.js';
+import { executionRoute, stageRoute } from '../dist/shared/models.js';
 import { FlowService } from '../dist/host/flow/service.js';
 import { composeFlows } from '../dist/host/flow/compose.js';
 import { askVision, listAvailableModels } from '../dist/host/model.js';
@@ -922,6 +923,33 @@ test('store: settings default aiAutoRepair on and persist edits', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('stage model settings persist independently and retain legacy and per-workflow defaults',async()=>{
+  const dataDir=mkdtempSync(join(tmpdir(),'kvmflow-routes-'));
+  try {
+    const store=new Store({dataDir});
+    const model=name=>({provider:'fixture',model:name});
+    const base=await store.saveSettings({defaultModel:model('record'),reasoningEffort:'fast'});
+    for(const stage of ['execution','repair','orchestration'])
+      assert.deepEqual(stageRoute(base,stage),{model:model('record'),reasoningEffort:'fast'});
+    const pinned=executionRoute(base,model('pinned'));
+    assert.deepEqual(stageRoute(base,'repair',pinned),pinned);
+    await store.saveSettings({executionModel:model('run'),executionReasoningEffort:'balanced'});
+    await store.saveSettings({orchestrationModel:'dsh',orchestrationReasoningEffort:'high'});
+    await store.saveSettings({repairReasoningEffort:'deep'});
+    const saved=await new Store({dataDir}).getSettings();
+    assert.deepEqual(executionRoute(saved),{model:model('run'),reasoningEffort:'balanced'});
+    assert.deepEqual(executionRoute(saved,model('pinned')),{model:model('pinned'),reasoningEffort:'balanced'});
+    assert.deepEqual(stageRoute(saved,'repair',pinned),{model:model('pinned'),reasoningEffort:'deep'});
+    assert.deepEqual(stageRoute(saved,'orchestration'),{model:undefined,reasoningEffort:'high'});
+    const reset=await store.saveSettings({repairModel:model('repair')});
+    assert.deepEqual(stageRoute(reset,'repair',pinned),{model:model('repair'),reasoningEffort:undefined});
+    const inherit=await store.saveSettings({repairModel:null,repairReasoningEffort:null});
+    assert.deepEqual(stageRoute(inherit,'repair',pinned),{model:model('pinned'),reasoningEffort:undefined});
+    assert.deepEqual(stageRoute(await store.saveSettings({repairReasoningEffort:''}),'repair',pinned),pinned);
+    assert.equal((await store.getSettings()).orchestrationReasoningEffort,'high');
+  } finally { rmSync(dataDir,{recursive:true,force:true}); }
 });
 
 test('layout saves retain manual positions and fill missing coordinates on legacy workflows', async () => {

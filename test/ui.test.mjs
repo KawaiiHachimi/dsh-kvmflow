@@ -82,10 +82,11 @@ async function handle(method, params) {
     case 'flow.layout': return flows.saveLayout(params.id, params.layout);
     case 'flow.check': return flows.check(params);
     case 'flow.compose': return flows.compose(params);
-    case 'model.describe': return {supportsImage:true, efforts:[{ id:'fast', name:'Fast' }]};
+    case 'model.describe': return {supportsImage:true, efforts:params.model==='planner'?[{id:'deep',name:'Deep'}]:[{ id:'fast', name:'Fast' }]};
     case 'model.list': return {
       models: [
         { provider: 'openai', providerName: 'OpenAI', id: 'gpt-4o', name: 'GPT-4o', supportsImage: true },
+        { provider: 'demo', providerName: 'Demo', id: 'planner', name: 'Planner Vision', supportsImage: true },
         { provider: 'deepseek', providerName: 'DeepSeek', id: 'deepseek-chat', name: 'DeepSeek Chat', supportsImage: false },
       ],
       defaultModel: { provider: 'deepseek', model: 'deepseek-chat' },
@@ -366,6 +367,29 @@ test('settings persist and a node can open the run form with the correct start',
   });
   await settle();
   assert.equal((await store.getSettings()).aiDecideAfterSec, 25);
+  const select=async(label,option)=>{
+    const field=settings.querySelector('select[aria-label="'+label+'"]');
+    const item=[...field.options].find(o=>o.textContent===option);
+    assert.ok(item,label+' '+option);
+    await act(async()=>{field.value=item.value;field.dispatchEvent(new dom.window.Event('change',{bubbles:true}));});
+    await settle(90);
+  };
+  await select('执行工作流','GPT-4o');
+  await select('执行工作流 · 思考强度','Fast');
+  await select('AI 热修复','Planner Vision');
+  await select('AI 热修复 · 思考强度','Deep');
+  await select('智能编排','Planner Vision');
+  await select('智能编排 · 思考强度','Deep');
+  const saved=await store.getSettings();
+  assert.equal(saved.executionModel.model,'gpt-4o');
+  assert.equal(saved.executionReasoningEffort,'fast');
+  assert.equal(saved.repairModel.model,'planner');
+  assert.equal(saved.repairReasoningEffort,'deep');
+  assert.equal(saved.orchestrationReasoningEffort,'deep');
+  assert.equal(saved.defaultModel,undefined);
+  await select('智能编排','跟随默认模型');
+  assert.equal((await store.getSettings()).orchestrationReasoningEffort,undefined);
+  assert.equal((await store.getSettings()).repairReasoningEffort,'deep');
   await click(byText('[role="tab"]', '工作流'));
   await click(byText('.kvmflow-wf-item', 'OOBE graph'));
   const card = byText('.kf-card', 'begin');
@@ -375,6 +399,7 @@ test('settings persist and a node can open the run form with the correct start',
   assert.equal(document.querySelector('.kf-run-form select').value, 'begin');
   assert.ok(byText('.kf-run-form .kf-hint', '视觉模型 · GPT-4o'), 'run form shows the selected model as text');
   const auto=byText('.kf-run-form label','本次允许 AI 热修复并继续').querySelector('input');
+  assert.ok(byText('.kf-run-form label','Planner Vision'));
   assert.equal(auto.checked,true);
   assert.ok(byText('.kf-run-form','视觉模型会查看当前画面'));
   await click(auto);

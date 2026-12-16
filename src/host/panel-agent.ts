@@ -1,6 +1,7 @@
 /** A panel recording owns one smart session. The model never receives tool names,
  * device identifiers, raw HID, or the ability to change the replay graph. */
 import { randomUUID } from 'node:crypto';
+import { stageRoute } from '../shared/models.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stillCurrent, TargetUnavailable, type Location } from './flow/target.js';
 import { sha256 } from './image.js';
@@ -364,10 +365,12 @@ export class PanelAgent {
       const rec = forAuthoring(automatic ? reviewConfirmedSteps(source) : source);
       if (!rec.review || rec.status !== 'stopped') throw new StoreError('REVIEW_REQUIRED','请先审阅 / Review first');
       const settings = await store.getSettings();
+      const modelOptions = mode === 'smart' ? stageRoute(settings,'orchestration')
+        : {model:settings.defaultModel, reasoningEffort:settings.reasoningEffort};
       const steps = [];
       const inputs: Record<string, unknown> = {};
       const ask = async (data: Uint8Array, prompt: string) => parseJsonObject(await askVision(ctx, {
-        data, prompt, model: settings.defaultModel, reasoningEffort: settings.reasoningEffort,
+        data, prompt, ...modelOptions,
         signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(60000)]),
       }));
       const reviewed = summarizeSteps(rec);
@@ -435,7 +438,7 @@ export class PanelAgent {
       this.lifetime.signal.throwIfAborted();
       progress.completed = reviewed.length;
       const result = await this.call('workflow_generate', {recordingId:id, name:rec.name + ' · draft',deviceId:rec.deviceId,inputs,steps}, {
-        draft: { source:rec, mode, signal:this.lifetime.signal, progress, model:settings.defaultModel, reasoningEffort:settings.reasoningEffort },
+        draft: { source:rec, mode, signal:this.lifetime.signal, progress, ...modelOptions },
       });
       Object.assign(progress, { phase:'ready', workflowId:result.id, checks:result.checks, steps:progress.steps ?? reviewed.length, parameters:result.parameters });
       const saved = await store.getRecording(id);

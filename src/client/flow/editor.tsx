@@ -524,6 +524,8 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   }
   const runValue = (name: string, spec: FlowDoc['inputs'][string]): string => runInputs[name] ?? (spec.default === undefined ? '' : String(spec.default));
   const runModel = visionModelName(models, doc.visionModel ?? props.settingsModel ?? defaultModel);
+  const repairModel = props.repairModel === 'dsh' ? visionModelName(models,defaultModel) ?? 'DSH'
+    : visionModelName(models,props.repairModel) ?? runModel ?? 'DSH';
   const missingInputs = Object.entries(doc.inputs)
     .filter(([name, spec]) => spec.required && String(runValue(name, spec)).trim() === '')
     .map(([name]) => name);
@@ -575,6 +577,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
           {allowAutoHot ? <label className="kf-hint">
             <input type="checkbox" checked={autoHot} onChange={event => setAutoHot(event.target.checked)} />
             {t('本次允许 AI 热修复并继续', 'Allow AI hot repair and continuation for this run')}
+            {autoHot && <span> · {repairModel}</span>}
           </label> : null}
           {allowAutoHot && autoHot ? <span className="kf-hint">{t('遇阻时，视觉模型会查看当前画面，可纠正定位、核验导航结果，按需最大化当前窗口或展开导航。应用后转为调试，其他新路线需确认。', 'When blocked, the vision model sees the current screen and may refine targeting or navigation checks, maximize the active window or expand navigation. Applying switches to debug. Other routes require approval.')}</span> : null}
           {trial && !fixed ? <input className="kf-input" aria-label={t('最终画面条件', 'Final screen condition')} placeholder={t('最终画面必须满足什么？可用 {{inputs.name}} 引用非敏感输入', 'Required final screen state. Use {{inputs.name}} for non-secret inputs.')} value={expected} onChange={event => setExpected(event.target.value)} /> : null}

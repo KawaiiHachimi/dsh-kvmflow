@@ -1,8 +1,9 @@
 // Script the public agent lifecycle without a model, hardware or persistent session.
 export function recordingAgent(script) {
-  const trace={inputs:[],screens:[],scopes:[],guarded:[],canceled:0,disposed:0,steered:0};
+  const trace={inputs:[],screens:[],scopes:[],guarded:[],routes:[],canceled:0,disposed:0,steered:0};
   const agents={
-    async createFromData(data,{setup,mode}) {
+    async createFromData(data,{setup,mode,agentOptions}) {
+      trace.routes.push(agentOptions);
       if(mode!=='create'||!data.isEmpty)throw new Error('Expected fresh in-memory session data');
       const events={},abort=new AbortController();
       const idle=Promise.withResolvers();

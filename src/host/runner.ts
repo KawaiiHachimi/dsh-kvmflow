@@ -27,7 +27,8 @@ import { DeviceControl } from './control.js';
 import { applyPatch, type PatchOp } from './flow/patch.js';
 import { Interpreter, releaseEvents, type Decision, type DecisionRequest, type GraphRunState, type InterpreterHost, type RunOutcome } from './flow/interp.js';
 import type { FlowDocument, FlowNode } from './flow/schema.js';
-import type { DeviceRecord, RunAwaiting, RunRecord, RunStepState, RunTraceEntry } from './types.js';
+import type { DeviceRecord, FlowSettings, RunAwaiting, RunRecord, RunStepState, RunTraceEntry } from './types.js';
+import { executionRoute, stageRoute } from '../shared/models.js';
 
 export interface RunnerDeps {
   controls: DeviceControl;
@@ -45,7 +46,7 @@ interface Runtime {
   document: FlowDocument;
   device: DeviceRecord;
   visionModel?: ModelChoice;
-  /** Global reasoning effort from settings; overrides the model default when set. */
+  /** Execution effort for this run, independent of repair planning. */
   reasoningEffort?: string;
   controller: AbortController;
   reviewing?: boolean;
@@ -272,8 +273,7 @@ export class Runner {
       run.phase = 'bios: waiting for power';
     }
     const settings = await this.store.getSettings();
-    const visionModel: ModelChoice | undefined = options.visionModel ?? (document.visionModel === undefined ? undefined : { ...document.visionModel }) ?? (settings.defaultModel === undefined ? undefined : { ...settings.defaultModel });
-    const reasoningEffort = settings.reasoningEffort !== undefined && settings.reasoningEffort !== '' ? settings.reasoningEffort : undefined;
+    const {model:visionModel,reasoningEffort} = executionRoute(settings,options.visionModel ?? document.visionModel);
     const runtime: Runtime = {
       route, finalCondition,
       run,
@@ -763,7 +763,9 @@ export class Runner {
       delete runtime.run.awaiting.analysis;
       delete runtime.run.awaiting.analysisMessage;
     }
-    return this.repairs.preview(runId,hint);
+    return this.repairs.preview(runId,hint,runtime && !runtime.finished ? {
+      source:'manual', signal:runtime.controller.signal, execution:{model:runtime.visionModel,reasoningEffort:runtime.reasoningEffort},
+    } : undefined);
   }
 
   /** Diagnosis is draft-only unless this live pause was explicitly delegated. */
@@ -783,10 +785,10 @@ export class Runner {
       if (auto) (runtime.aiAttempts ??= new Set()).add(repairAttemptKey(runtime.document, pause));
       pause.analysis = 'analyzing';
       pause.analysisAt = Date.now();
-      const preview = await this.repairs.preview(run.id, hint, { signal, live: auto ? {
-        mode: auto, capture: runtime.captureRepair!, observation: run.observation,
-        model: runtime.visionModel, reasoningEffort: runtime.reasoningEffort,
-      } : undefined });
+      const preview = await this.repairs.preview(run.id, hint, {
+        source:'automatic', signal, execution:{model:runtime.visionModel,reasoningEffort:runtime.reasoningEffort},
+        live: auto ? {mode:auto,capture:runtime.captureRepair!,observation:run.observation} : undefined,
+      });
       if (!valid()) return;
       if (!('ticket' in preview) || !preview.ticket) {
         pause.analysis = 'none';
@@ -899,7 +901,7 @@ export class Runner {
     runtime: Runtime,
     request: DecisionRequest,
     document: FlowDocument,
-    settings: { aiAutoDecide: boolean; aiAutoRepair: boolean },
+    settings: FlowSettings,
   ): Promise<{ picked?: { decision: Decision; summary: string }; repair?: { ops: PatchOp[]; reason: string } } | undefined> {
     const current = document.nodes[request.nodeId];
     let snapshot: { data: Uint8Array };
@@ -1003,8 +1005,7 @@ export class Runner {
           data: snapshot.data,
           prompt,
           maxTokens: 1200,
-          ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
-          ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
+          ...stageRoute(settings,'repair',{model:runtime.visionModel,reasoningEffort:runtime.reasoningEffort}),
           signal: runtime.controller.signal,
           observation: runtime.run.observation,
         });
@@ -1330,8 +1331,7 @@ export class Runner {
     };
     const controller = new AbortController();
     const testSettings = await this.store.getSettings();
-    const testModel: ModelChoice | undefined = document.visionModel === undefined ? (testSettings.defaultModel === undefined ? undefined : { ...testSettings.defaultModel }) : { ...document.visionModel };
-    const testEffort = testSettings.reasoningEffort !== undefined && testSettings.reasoningEffort !== '' ? testSettings.reasoningEffort : undefined;
+    const {model:testModel,reasoningEffort:testEffort} = executionRoute(testSettings,document.visionModel);
     const runtime: Runtime = {
       run: {
         id: testId,

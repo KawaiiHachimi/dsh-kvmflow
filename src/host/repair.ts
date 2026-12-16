@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ObservationStats } from './observation.js';
-import type { ModelChoice } from './model.js';
+import { executionRoute, stageRoute, type ModelRoute } from '../shared/models.js';
 import type { ViewAdjustment } from './flow/repair-path.js';
 import { askModel, ToolReplyError, VisionServiceBlocked } from './model.js';
 import { compileRepair, failureOf, RepairIssue, repairRequest, sourceDigest, type RepairChange } from './flow/repair.js';
@@ -58,21 +58,23 @@ export class RunRepairs {
   }
 
   async preview(runId: string, hint: string, diagnosis?: {
+    source: 'manual' | 'automatic';
     signal: AbortSignal;
+    execution?: ModelRoute;
     live?: {
       mode: 'context' | 'verify'; capture: (signal: AbortSignal) => Promise<Uint8Array>;
-      observation?: ObservationStats; model?: ModelChoice; reasoningEffort?: string;
+      observation?: ObservationStats;
     };
   }) {
     const live = diagnosis?.live, cancel = diagnosis?.signal;
     if (hint.length>1000) throw new StoreError('INVALID_INPUT','补充说明限 1000 字。 / Limit guidance to 1000 characters.');
     const { document, failure, stamp, digest, run } = await this.source(runId);
     const settings = await this.store.getSettings();
+    const repairModel = stageRoute(settings,'repair',diagnosis?.execution ?? executionRoute(settings,document.visionModel));
     const { prompt, tool, ids, viewTarget } = repairRequest(document, failure, hint, run.trace, live?.mode);
     if (!ids.size) return {reason:'阻塞附近没有可安全调整的校验或控件。 / No eligible check or control near this failure.',changes:[],workflow:document.name};
     const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(90000),...(cancel ? [cancel] : [])]);
-    // An active, delegated pause supplies one fresh observation through the
-    // same vision model as the run. Offline/history analysis has no frame.
+    // Only an active, delegated pause supplies a fresh observation.
     signal.throwIfAborted();
     const data = await live?.capture(signal);
     signal.throwIfAborted();
@@ -84,8 +86,7 @@ export class RunRepairs {
         : prompt;
       let raw: string;
       try {
-        raw = await askModel(this.ctx,{ prompt:instruction, tool, signal, data, observation:live?.observation,
-          model:live?.model ?? document.visionModel ?? settings.defaultModel, reasoningEffort:live?.reasoningEffort ?? settings.reasoningEffort });
+        raw = await askModel(this.ctx,{ prompt:instruction, tool, signal, data, observation:live?.observation, ...repairModel });
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof VisionServiceBlocked) throw error;
@@ -105,7 +106,7 @@ export class RunRepairs {
     }
     // Never let an unattended diagnosis undo a previously approved prerequisite.
     // A user can still request a different route through explicit guidance.
-    if (diagnosis && !result.view && !hint.trim() && result.changes.some(c => c.kind === 'prepare' && c.previous?.length &&
+    if (diagnosis?.source === 'automatic' && !result.view && !hint.trim() && result.changes.some(c => c.kind === 'prepare' && c.previous?.length &&
         (c.previous.length !== c.stages?.length || c.previous.some((stage, i) =>
           stage.target !== c.stages?.[i]?.target || stage.readyNext !== c.stages?.[i]?.readyNext)))) {
       return { reason:'已保留确认过的前置步骤。请核对当前画面，或补充说明后调整路径。 / Kept the approved prerequisites. Check the screen or specify a route change.',

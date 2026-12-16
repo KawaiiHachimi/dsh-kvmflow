@@ -7,6 +7,8 @@
  */
 import type { FlowUi } from './flow/types';
 import { useDevicePreview } from './preview';
+import { ModelSettings } from './model-settings';
+import { executionRoute } from '../shared/models';
 import { VideoSettings } from './video-settings';
 import { useRelativeMouse } from './relative-mouse';
 import { hardwareNames } from '../shared/hardware';
@@ -358,7 +360,9 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-settings label.kvmflow-checkline { cursor: pointer; align-items: flex-start; line-height: 1.45; }
 .kvmflow-settings label.kvmflow-checkline input { margin-top: 2px; }
 .kvmflow-settings-field { display: flex; flex-direction: column; gap: 4px; max-width: 340px; }
-.kvmflow-settings-field-wide { max-width: 480px; }
+.kvmflow-model-row { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 8px 12px; margin-bottom: 4px; }
+.kvmflow-model-row .kvmflow-settings-field { max-width: none; min-width: 0; }
+@container (max-width: 460px) { .kvmflow-model-row { grid-template-columns: minmax(0, 1fr); } }
 .kvmflow-settings-field > span { font-size: 11px; color: var(--dsw-alias-label-secondary); }
 .kvmflow-trace-focus { border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; padding: 9px 11px; background: var(--dsw-alias-bg-layer-2); display: flex; flex-direction: column; gap: 6px; }
 .kvmflow-pre { margin: 0; font-size: 11px; font-family: var(--ds-font-family-code, ui-monospace, monospace); white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow: auto; }
@@ -1559,36 +1563,13 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const [settings, setSettings] = useState(state.settings ?? {
           aiAutoDecide: false, aiAutoRepair: true, aiDecideAfterSec: 10, reasoningEffort: '',
         });
-        const [models, setModels] = useState([]);
-        const [capability, setCapability] = useState(undefined);
         const [saveStatus, setSaveStatus] = useState('idle');
         useEffect(() => {
           if (state.settings !== undefined && state.settings !== null) setSettings(state.settings);
         }, [state.settings]);
-        useEffect(() => {
-          let live = true;
-          void rpc('model.list').then((value: any) => {
-            if (live && Array.isArray(value?.models)) setModels(value.models);
-          }).catch(() => undefined);
-          return () => { live = false; };
-        }, [rpc]);
-        useEffect(() => {
-          let live = true;
-          setCapability(undefined);
-          void rpc('model.describe', settings.defaultModel ?? {}).then((value: any) => {
-            if (live) setCapability(value);
-          }).catch(() => undefined);
-          return () => { live = false; };
-        }, [rpc, settings.defaultModel?.provider, settings.defaultModel?.model]);
         const save = async (patch: any): Promise<void> => {
           if (saveStatus === 'saving') return;
           setSaveStatus('saving');
-          setSettings((current: any) => {
-            const next = { ...current, ...patch };
-            if ('defaultModel' in patch && patch.defaultModel === null) delete next.defaultModel;
-            if (typeof next.reasoningEffort !== 'string') next.reasoningEffort = '';
-            return next;
-          });
           const value = await runRpc(t('保存设置', 'Save settings'), 'settings.set', { settings: patch });
           if (value === undefined) {
             setSettings(state.settings ?? settings);
@@ -1608,27 +1589,6 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               { kind: 'checkbox', key: 'aiAutoDecide', label: t('暂停等待人工时，超时后由 AI 自主判断下一步', 'After a pause times out, let the AI pick the next step from the screen') },
               { kind: 'checkbox', key: 'aiAutoRepair', label: t('遇阻时自动分析并另存草稿。自动应用需在执行时单独开启 AI 热修复。', 'Analyze blocks and save drafts. Applying them automatically requires enabling AI hot repair for the run.') },
               { kind: 'number', key: 'aiDecideAfterSec', label: t('AI 等待时间（秒）', 'AI delay (s)'), min: 3, max: 600 },
-            ],
-          },
-          {
-            id: 'model',
-            title: t('视觉模型', 'Vision model'),
-            items: [
-              { kind: 'model', key: 'defaultModel', label: t('默认模型', 'Default model'), hint: t('工作流单独指定了模型时以工作流为准；这里作为所有屏幕判断、定位和自动修复的默认模型。', 'A workflow-level model overrides this; otherwise this is used for checks, locate and AI repair.') },
-              {
-                kind: 'select', key: 'reasoningEffort', label: t('思考强度', 'Reasoning effort'),
-                options: [['', t('跟随模型默认', 'Model default')],
-                  ...(capability?.efforts ?? []).map((item: any) => [item.id, item.id === 'off' ? t('关闭思考（最快）', 'Off (fastest)') : item.name || item.id]),
-                  ...(settings.reasoningEffort && !capability?.efforts ? [[settings.reasoningEffort, settings.reasoningEffort]] : [])],
-                hint: (() => {
-                  const efforts: Array<{ id: string; name: string }> = Array.isArray(capability?.efforts) ? capability.efforts : [];
-                  if (efforts.length === 0) return capability?.defaultEffort ? t(`模型默认 ${capability.defaultEffort}。`, `Model default: ${capability.defaultEffort}.`) : undefined;
-                  const ids = efforts.map(item => item.id).join(' / ');
-                  return efforts.some(item => item.id === 'off')
-                    ? t(`可选：${ids}。关闭思考响应更快、输出 token 更少，适合逐屏确认。`, `Available: ${ids}. Off is fastest and uses fewer output tokens; good for per-screen checks.`)
-                    : t(`当前模型只提供 ${ids}，不支持关闭思考；选择最低档位或换用非思考视觉模型可缩短等待。`, `This model only offers ${ids} and cannot turn thinking off; pick the lowest level or use a non-thinking vision model for faster checks.`);
-                })(),
-              },
             ],
           },
         ];
@@ -1664,51 +1624,6 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               }),
             );
           }
-          if (item.kind === 'select') {
-            return h('label', { key: item.key, className: 'kvmflow-settings-field' },
-              h('span', null, item.label),
-              h('select', {
-                className: 'kvmflow-input',
-                value: item.options.some(([id]: string[]) => id === settings[item.key]) ? settings[item.key] : '',
-                onChange: (event: any) => { void save({ [item.key]: event.target.value }); },
-              }, item.options.map(([value, label]: [string, string]) => h('option', { key: value, value }, label))),
-              item.hint ? h('span', { className: 'kvmflow-hint' }, item.hint) : null,
-            );
-          }
-          if (item.kind === 'model') {
-            const current = settings.defaultModel;
-            const currentKey = current === undefined || current === null ? '' : `${current.provider}\u0000${current.model}`;
-            const known = current === undefined || current === null || models.some((model: any) => `${model.provider}\u0000${model.id}` === currentKey);
-            const byProvider = new Map();
-            for (const model of models as any[]) {
-              const list = byProvider.get(model.providerName ?? model.provider) ?? [];
-              list.push(model);
-              byProvider.set(model.providerName ?? model.provider, list);
-            }
-            return h('label', { key: item.key, className: 'kvmflow-settings-field kvmflow-settings-field-wide' },
-              h('span', null, item.label),
-              h('select', {
-                className: 'kvmflow-input',
-                value: currentKey,
-                onChange: (event: any) => {
-                  const raw = event.target.value;
-                  if (raw === '') { void save({ defaultModel: null, reasoningEffort: '' }); return; }
-                  const split = raw.indexOf('\u0000');
-                  if (split <= 0) return;
-                  void save({ defaultModel: { provider: raw.slice(0, split), model: raw.slice(split + 1) }, reasoningEffort: '' });
-                },
-              },
-                h('option', { value: '' }, t('跟随 DSH 默认模型', 'Follow the DSH default model')),
-                !known && currentKey !== '' ? h('option', { value: currentKey }, `${current.provider}/${current.model}`) : null,
-                [...byProvider.entries()].map(([providerName, list]: [string, any[]]) => h('optgroup', { key: providerName, label: providerName },
-                  list.map((model: any) => h('option', { key: `${model.provider}\u0000${model.id}`, value: `${model.provider}\u0000${model.id}`, disabled: model.supportsImage === false },
-                    model.name + (model.supportsImage ? '' : model.supportsImage === false ? t('（仅文本）', ' (text only)') : t('（视觉能力未知）', ' (vision unknown)')))),
-                )),
-              ),
-              capability?.supportsImage === false ? h('span', { role: 'alert' }, t('所选模型仅支持文本，请切换到视觉模型。', 'The selected model is text-only. Choose a vision model.')) : null,
-              item.hint ? h('span', { className: 'kvmflow-hint' }, item.hint) : null,
-            );
-          }
           return null;
         };
         return h(Card, { icon: 'gear', title: t('设置', 'Settings'), subtitle: saveStatus === 'saving' ? t('正在保存…', 'Saving…') : saveStatus === 'error' ? t('保存失败', 'Save failed') : saveStatus === 'saved' ? t('已保存', 'Saved') : undefined },
@@ -1717,6 +1632,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               h('div', { className: 'kvmflow-settings-group-title' }, section.title),
               section.items.map(renderItem),
             )),
+            h(ModelSettings, {settings,rpc,t,save}),
           ),
         );
       }
@@ -4012,7 +3928,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             selectedId === ''
               ? h(Empty, null, t('从左侧选择或新建工作流。', 'Select or create a workflow on the left.'))
               : h(Editor, {
-                key: selectedId, settingsModel: state.settings?.defaultModel,
+                key: selectedId, settingsModel: executionRoute(state.settings ?? {}).model, repairModel: state.settings?.repairModel,
                 leading: listOpen ? undefined : h('button', {
                   type: 'button',
                   className: 'kvmflow-icon-btn kvmflow-icon-btn-sm',

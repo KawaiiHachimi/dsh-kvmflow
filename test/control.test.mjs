@@ -862,6 +862,7 @@ const located = {status:'unique',x:.75,y:.4,reason:'only one menu entry'};
 
 async function panelFixture(t, script, opts={}) {
   const env=await setup(t);
+  if (opts.settings) await env.store.saveSettings(opts.settings);
   const { client, device, services, rpc, smart }=env;
   if (opts.native) Object.assign(services,opts.native.services);
   const {desktop}=await import('./support/jpeg.mjs');
@@ -1163,7 +1164,10 @@ test('opt-in automatic arrangement runs a distinct isolated agent after evidence
     {action:'done',outcome:'met',observed:'任务栏输入法已由“中”变为“英”'},
     {steps:[{index:1,mode:'ensure',title:'检查英文输入',ready:'输入模式为英文',needed:'输入模式为中文，可用 Shift 切换'}]},
   ]);
-  const f=await panelFixture(t,['PASS\nVerified'],{native,autoArrange:true});
+  const f=await panelFixture(t,['PASS\nVerified'],{native,autoArrange:true,settings:{
+    defaultModel:{provider:'fixture',model:'record'},reasoningEffort:'fast',
+    orchestrationModel:{provider:'fixture',model:'arrange'},orchestrationReasoningEffort:'deep',
+  }});
   await f.until('completed');
   let status;
   for(let i=0;i<80;i++){
@@ -1180,6 +1184,10 @@ test('opt-in automatic arrangement runs a distinct isolated agent after evidence
   assert.equal(doc.nodes.step1.config.key,'ShiftLeft');
   assert.equal((await f.store.getRecording(f.id)).review,undefined,'no general approval granted');
   assert.deepEqual(native.trace.scopes,[['next_action'],['next_action'],['propose_workflow']]);
+  assert.deepEqual(native.trace.routes,[
+    {provider:'fixture',model:'record',reasoningEffort:'fast'},
+    {provider:'fixture',model:'arrange',reasoningEffort:'deep'},
+  ]);
   assert.equal(native.trace.screens.length,2);
   assert.equal(native.trace.disposed,2);
   assert.equal(f.trace.filter(Array.isArray).length,1);
@@ -1199,6 +1207,7 @@ test('an unconfirmed step requires manual review even when auto arrangement is o
 
 test('manual recording can use smart or sequential generation, bad proposals cannot insert HID or save a draft',async t=>{
   const {device,smart,recorder,services,trace,rpc,store}=await setup(t);
+  await store.saveSettings({orchestrationModel:{provider:'fixture',model:'planner'},orchestrationReasoningEffort:'deep'});
   const rec=await recorder.start(device,'Fixture');
   await recorder.markStep(device,'切换输入法到英文','由中文变为英文');
   await smart.humanInput(device,[['keyboard','ShiftLeft',true],['delay',80],['keyboard','ShiftLeft',false]]);
@@ -1218,6 +1227,7 @@ test('manual recording can use smart or sequential generation, bad proposals can
   assert.equal((await store.listWorkflows()).length,0);
   const generated=await rpc('record.draft',{id,mode:'smart'});
   assert.ok(generated.ok,JSON.stringify(generated.error));
+  assert.ok(requests.length && requests.every(r=>r.model==='planner' && r.provider==='fixture' && r.reasoningEffort==='deep'));
   assert.equal(generated.value.checks,1);
   const quick=await rpc('record.draft',{id,mode:'sequence'});
   assert.equal(quick.value.checks,0);
@@ -1700,9 +1710,10 @@ async function aiHotFixture(t, document = layoutDraft) {
   const data = await (await import('./support/jpeg.mjs')).desktop(87);
   f.client.snapshot = async () => ({ data, capturedAt: Date.now() });
   await f.flows.save({id:'ai-hot', document, strict:true});
-  const prompts = [];
+  const prompts = [], routes = [];
   const reply = { plan: {reason:'Navigation ready',edits:[{id:'open',verify:'Preferences window is open'}]} };
   f.services.llm.stream = async function*(req) {
+    routes.push({tool:req.tools?.[0]?.name,provider:req.provider,model:req.model,effort:req.reasoningEffort});
     const prompt = req.messages[0].content[0].text;
     prompts.push(prompt);
     const text = req.tools?.[0]?.name === 'propose_repair' ? JSON.stringify(await (reply.repair?.() ?? reply.plan)) :
@@ -1718,12 +1729,15 @@ async function aiHotFixture(t, document = layoutDraft) {
   };
   const clicks = () => f.trace.filter(Array.isArray).flat().filter(e=>e[0]==='mouse_abs' && e[1]>0).length;
   const stop = async r => { await f.runner.control(r.id,'abort'); await waitFor(()=>!f.runner.activeRun()); };
-  return {...f, prompts, reply, start, clicks, stop};
+  return {...f, prompts, routes, reply, start, clicks, stop};
 }
 
 test('AI hot repair is opt-in per run, rechecks the already sent shortcut once, then finishes independently', async t => {
-  const {runner, flows, store, prompts, reply, trace, clicks, start, rpc} = await aiHotFixture(t);
-  await store.saveSettings({aiAutoRepair:false,aiDecideAfterSec:600});
+  const {runner, flows, store, prompts, routes, reply, trace, clicks, start, rpc} = await aiHotFixture(t);
+  await store.saveSettings({aiAutoRepair:false,aiDecideAfterSec:600,
+    defaultModel:{provider:'fixture',model:'record'},reasoningEffort:'normal',
+    executionModel:{provider:'fixture',model:'run'},executionReasoningEffort:'fast',
+    repairModel:{provider:'other',model:'repair'},repairReasoningEffort:'deep'});
   const original = await store.readWorkflowYaml('ai-hot');
   // Reproduce a verifier which fails if the old sidebar requirement is
   // included anywhere, even as background context for the new check.
@@ -1742,6 +1756,10 @@ test('AI hot repair is opt-in per run, rechecks the already sent shortcut once, 
   assert.equal(clicks(),1);
   assert.equal(r.hotChanges[0].automatic,true);
   assert.equal(r.hotChanges[0].mode,'verify');
+  assert.ok(routes.some(r=>r.tool==='propose_repair'));
+  assert.ok(routes.every(r=>r.tool==='propose_repair'
+    ? r.provider==='other' && r.model==='repair' && r.effort==='deep'
+    : r.provider==='fixture' && r.model==='run' && r.effort==='fast'),JSON.stringify(routes));
   assert.equal(r.route.verification.passed,true);
   assert.equal(r.workflowId,r.repairs[0].candidateId);
   assert.equal(await store.readWorkflowYaml('ai-hot'),original);

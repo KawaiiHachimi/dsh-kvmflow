@@ -21,6 +21,7 @@ import { FlowService } from './flow/service.js';
 import { fingerprint, isFixed, routeImage, snapshotGraph, snapshotRoute, strictDocument } from './flow/route.js';
 import { applyPatch } from './flow/patch.js';
 import { Interpreter, releaseEvents } from './flow/interp.js';
+import { executionRoute, stageRoute } from '../shared/models.js';
 function sleep(ms, signal) {
     return new Promise((resolve, reject) => {
         if (signal?.aborted === true) {
@@ -195,8 +196,7 @@ export class Runner {
             run.phase = 'bios: waiting for power';
         }
         const settings = await this.store.getSettings();
-        const visionModel = options.visionModel ?? (document.visionModel === undefined ? undefined : { ...document.visionModel }) ?? (settings.defaultModel === undefined ? undefined : { ...settings.defaultModel });
-        const reasoningEffort = settings.reasoningEffort !== undefined && settings.reasoningEffort !== '' ? settings.reasoningEffort : undefined;
+        const { model: visionModel, reasoningEffort } = executionRoute(settings, options.visionModel ?? document.visionModel);
         const runtime = {
             route, finalCondition,
             run,
@@ -703,7 +703,9 @@ export class Runner {
             delete runtime.run.awaiting.analysis;
             delete runtime.run.awaiting.analysisMessage;
         }
-        return this.repairs.preview(runId, hint);
+        return this.repairs.preview(runId, hint, runtime && !runtime.finished ? {
+            source: 'manual', signal: runtime.controller.signal, execution: { model: runtime.visionModel, reasoningEffort: runtime.reasoningEffort },
+        } : undefined);
     }
     /** Diagnosis is draft-only unless this live pause was explicitly delegated. */
     async diagnose(runtime, waiter, hint = '') {
@@ -726,10 +728,10 @@ export class Runner {
                 (runtime.aiAttempts ??= new Set()).add(repairAttemptKey(runtime.document, pause));
             pause.analysis = 'analyzing';
             pause.analysisAt = Date.now();
-            const preview = await this.repairs.preview(run.id, hint, { signal, live: auto ? {
-                    mode: auto, capture: runtime.captureRepair, observation: run.observation,
-                    model: runtime.visionModel, reasoningEffort: runtime.reasoningEffort,
-                } : undefined });
+            const preview = await this.repairs.preview(run.id, hint, {
+                source: 'automatic', signal, execution: { model: runtime.visionModel, reasoningEffort: runtime.reasoningEffort },
+                live: auto ? { mode: auto, capture: runtime.captureRepair, observation: run.observation } : undefined,
+            });
             if (!valid())
                 return;
             if (!('ticket' in preview) || !preview.ticket) {
@@ -961,8 +963,7 @@ export class Runner {
                     data: snapshot.data,
                     prompt,
                     maxTokens: 1200,
-                    ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
-                    ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
+                    ...stageRoute(settings, 'repair', { model: runtime.visionModel, reasoningEffort: runtime.reasoningEffort }),
                     signal: runtime.controller.signal,
                     observation: runtime.run.observation,
                 });
@@ -1296,8 +1297,7 @@ export class Runner {
         };
         const controller = new AbortController();
         const testSettings = await this.store.getSettings();
-        const testModel = document.visionModel === undefined ? (testSettings.defaultModel === undefined ? undefined : { ...testSettings.defaultModel }) : { ...document.visionModel };
-        const testEffort = testSettings.reasoningEffort !== undefined && testSettings.reasoningEffort !== '' ? testSettings.reasoningEffort : undefined;
+        const { model: testModel, reasoningEffort: testEffort } = executionRoute(testSettings, document.visionModel);
         const runtime = {
             run: {
                 id: testId,

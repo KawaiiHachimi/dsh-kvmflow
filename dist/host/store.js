@@ -13,6 +13,27 @@ import { secureOrigin, normalizeFingerprint } from './device.js';
 import { validateEvent } from './linkr.js';
 import { normalizeViewMapping } from './view.js';
 import { DEFAULT_SETTINGS } from './types.js';
+import { modelFields } from '../shared/models.js';
+function modelPreferences(raw, current = {}) {
+    const result = {};
+    const fields = [['defaultModel', 'reasoningEffort'], ...Object.values(modelFields)];
+    for (const [key, effortKey] of fields) {
+        const value = raw[key] === undefined ? current[key] : raw[key];
+        if (value === 'dsh' && key !== 'defaultModel')
+            result[key] = 'dsh';
+        else if (isRecord(value) && typeof value.provider === 'string' && value.provider.trim() &&
+            typeof value.model === 'string' && value.model.trim()) {
+            result[key] = { provider: value.provider.trim(), model: value.model.trim() };
+        }
+        const changed = JSON.stringify(result[key]) !== JSON.stringify(current[key]);
+        const effort = raw[effortKey] === undefined && !changed ? current[effortKey] : raw[effortKey];
+        if (typeof effort === 'string' && effort.trim())
+            result[effortKey] = effort.trim().slice(0, 32);
+        else if (effort === null && effortKey !== 'reasoningEffort')
+            result[effortKey] = null;
+    }
+    return result;
+}
 function recordingSummaryOf(recording) {
     return {
         id: recording.id,
@@ -1062,17 +1083,12 @@ export class Store {
         try {
             const raw = JSON.parse(await readFile(this.settingsPath, 'utf8'));
             if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
-                const defaultModel = raw.defaultModel !== null && typeof raw.defaultModel === 'object' && typeof raw.defaultModel?.provider === 'string' && typeof raw.defaultModel?.model === 'string' && raw.defaultModel.provider !== '' && raw.defaultModel.model !== ''
-                    ? { provider: raw.defaultModel.provider, model: raw.defaultModel.model }
-                    : undefined;
-                const effort = typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.trim() !== '' ? raw.reasoningEffort.trim().slice(0, 32) : '';
                 return {
                     aiAutoDecide: raw.aiAutoDecide === true,
                     aiAutoRepair: raw.aiAutoRepair !== false,
                     aiDecideAfterSec: clampNumber(raw.aiDecideAfterSec, DEFAULT_SETTINGS.aiDecideAfterSec, 3, 600),
                     ...(raw.nodeStyle === 'tint' || raw.nodeStyle === 'border' ? { nodeStyle: raw.nodeStyle } : {}),
-                    ...(defaultModel === undefined ? {} : { defaultModel }),
-                    ...(effort === '' ? {} : { reasoningEffort: effort }),
+                    ...modelPreferences(raw),
                 };
             }
         }
@@ -1085,26 +1101,12 @@ export class Store {
     async saveSettings(input) {
         const raw = input !== null && typeof input === 'object' && !Array.isArray(input) ? input : {};
         const current = await this.getSettings();
-        let defaultModel = current.defaultModel;
-        if (raw.defaultModel === null)
-            defaultModel = undefined;
-        else if (raw.defaultModel !== undefined && raw.defaultModel !== null && typeof raw.defaultModel === 'object' && !Array.isArray(raw.defaultModel)) {
-            const dm = raw.defaultModel;
-            if (typeof dm.provider === 'string' && typeof dm.model === 'string' && dm.provider.trim() !== '' && dm.model.trim() !== '') {
-                defaultModel = { provider: dm.provider.trim(), model: dm.model.trim() };
-            }
-            else {
-                defaultModel = undefined;
-            }
-        }
-        const effortRaw = raw.reasoningEffort === undefined ? current.reasoningEffort ?? '' : typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim().slice(0, 32) : '';
         const next = {
             aiAutoDecide: typeof raw.aiAutoDecide === 'boolean' ? raw.aiAutoDecide : current.aiAutoDecide,
             aiAutoRepair: typeof raw.aiAutoRepair === 'boolean' ? raw.aiAutoRepair : current.aiAutoRepair,
             aiDecideAfterSec: raw.aiDecideAfterSec === undefined ? current.aiDecideAfterSec : clampNumber(raw.aiDecideAfterSec, current.aiDecideAfterSec, 3, 600),
             ...(current.nodeStyle ? { nodeStyle: current.nodeStyle } : {}),
-            ...(defaultModel === undefined ? {} : { defaultModel }),
-            ...(effortRaw === '' ? {} : { reasoningEffort: effortRaw }),
+            ...modelPreferences(raw, current),
         };
         await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
         await writeStateFile(this.settingsPath, JSON.stringify(next, null, 2) + '\n');

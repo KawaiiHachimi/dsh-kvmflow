@@ -149,6 +149,7 @@ export interface RunRecordLike {
 export interface FlowEditorProps {
   hotEdit?: { nodeId: string; back: () => void };
   settingsModel?: FlowDoc["visionModel"];
+  repairModel?: FlowDoc["visionModel"] | 'dsh';
   rpc: Rpc;
   t: Translate;
   workflowId: string;

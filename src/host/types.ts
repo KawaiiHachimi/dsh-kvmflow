@@ -1,4 +1,5 @@
 import type { ObservationStats } from './observation.js';
+import type { ModelPreferences } from '../shared/models.js';
 /** Shared KVMFlow Host vocabulary. */
 import type { LinkrEvent } from './linkr.js';
 import type { ViewMapping } from './view.js';
@@ -410,7 +411,7 @@ export interface RunSummary {
 }
 
 /** Panel-wide preferences stored in settings.json. */
-export interface FlowSettings {
+export interface FlowSettings extends ModelPreferences {
   /** When a run waits for a human and nobody answers in time, let the vision model pick the next step. */
   aiAutoDecide: boolean;
   /** When a run pauses, let the model patch the workflow so the next run does not hit the same problem. */
@@ -419,10 +420,6 @@ export interface FlowSettings {
   aiDecideAfterSec: number;
   /** Preserve the preference of older installations when unrelated settings are saved. */
   nodeStyle?: 'border' | 'tint';
-  /** Optional global vision model for runs that do not pin one on the workflow. */
-  defaultModel?: { provider: string; model: string };
-  /** Optional reasoning effort for vision calls (empty = follow the model's default). */
-  reasoningEffort?: string;
 }
 
 export const DEFAULT_SETTINGS: FlowSettings = { aiAutoDecide: false, aiAutoRepair: true, aiDecideAfterSec: 10 };
