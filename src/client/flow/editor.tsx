@@ -7,24 +7,16 @@ import { ReactFlowProvider } from '@xyflow/react';
 import { DRAG_MIME, FlowCanvas } from './canvas';
 import { Icon } from './icons';
 import { DocumentInspector, NodeInspector } from './inspector';
-import { clone, defaultConfig, forwardPort, freshId, portsFor, removeNode, renameNode, runOverlay } from './model';
+import { clone, defaultConfig, forwardPort, freshId, portsFor, removeNode, renameNode, runOverlay, visionModelName } from './model';
 import type { AvailableModel, FlowDoc, FlowEditorProps, FlowIssue, FlowNodeDoc, FlowView, NodeTypeSpec, Point, RunGraphProps } from './types';
 
 type SaveState = 'saved' | 'dirty' | 'saving' | 'invalid' | 'error';
 
-const CATEGORY_ORDER: Array<NodeTypeSpec['category']> = ['sense', 'flow', 'action', 'data'];
-const CATEGORY_LABEL: Record<string, [string, string]> = {
-  sense: ['感知', 'Perceive'],
-  flow: ['流程', 'Control flow'],
-  action: ['操作', 'Act'],
-  data: ['数据', 'Data'],
-};
-const CATEGORY_ICON: Record<string, 'target' | 'workflow' | 'play' | 'hash'> = {
-  sense: 'target',
-  flow: 'workflow',
-  action: 'play',
-  data: 'hash',
-};
+const PALETTE = [
+  { name: ['常用', 'Essentials'], types: ['task', 'vision_classify', 'click', 'text', 'key', 'vision_extract'] },
+  { name: ['流程', 'Flow'], types: ['if', 'switch', 'wait_until', 'loop', 'human', 'subflow', 'end'] },
+  { name: ['高级', 'Advanced'], types: ['locate', 'scroll', 'move', 'delay', 'image_match', 'screen_change', 'set', 'sequence'] },
+];
 
 /** The catalog is the same for every editor instance; fetch it once per page. */
 let catalogPromise: Promise<NodeTypeSpec[]> | undefined;
@@ -106,6 +98,9 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   const [runInputs, setRunInputs] = useState<Record<string, string>>({});
   const [fixed, setFixed] = useState<FlowView['fixed']>();
   const [trial, setTrial] = useState(false);
+  const [autoHot, setAutoHot] = useState(true);
+  const allowAutoHot = doc && !fixed && !Object.values(doc.inputs).some(spec => spec.type === 'secret') &&
+    !Object.values(doc.nodes).some(node => node.type === 'subflow');
   const [expected, setExpected] = useState('');
   const strict = !!fixed || trial;
   const [startNode, setStartNode] = useState('');
@@ -142,6 +137,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   }, [workflowId, props.runPrefill?.token, rpc]);
   useEffect(() => {
     if (props.runPrefill === undefined) return;
+    setAutoHot(true);
     setTrial(!!props.runPrefill.expected);
     setExpected(props.runPrefill.expected ?? '');
     setRunInputs(asStrings(props.runPrefill.inputs));
@@ -165,6 +161,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   useEffect(() => {
     let live = true;
     setDoc(undefined);
+    setAutoHot(true);
     setLoadError('');
     setSaveState('saved');
     setTestResults({});
@@ -172,6 +169,10 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     void rpc('flow.get', { id: workflowId }).then((value: FlowView) => {
       if (!live) return;
       applyView(value, false);
+      if (props.hotEdit && value.document.nodes[props.hotEdit.nodeId]) {
+        setSelected(props.hotEdit.nodeId);
+        setInspectorOpen(true);
+      }
       if (!props.runPrefill && value.trialExpected !== undefined) {
         setTrial(true);
         setExpected(value.trialExpected);
@@ -301,7 +302,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
       next: {},
       retry: { times: 0, delayMs: 0 },
       maxVisits: 100,
-      ...(spec?.action ? { verify: { mode: 'none' } } : {}),
+      ...(spec?.action ? { verify: ['task', 'click', 'text'].includes(type) ? { mode: 'vision', prompt: '' } : { mode: 'none' } } : {}),
     };
     const nodes = { ...current.nodes, [id]: node };
     // Clicking a palette item while a node is selected continues from it:
@@ -482,11 +483,12 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     }
     if (trial && !fixed && !expected.trim()) return;
     const options = strict ? { strictReplay: true, expected: fixed?.expected ?? expected.trim() } : start ? { startNode: start } : undefined;
-    if (await props.onRun(inputs, options) === false) return;
+    if (await props.onRun(inputs, autoHot && allowAutoHot ? { ...options, autoHot: true } : options) === false) return;
+    setAutoHot(true);
     setShowRunForm(false);
     // Secrets do not linger in the form after use.
     setRunInputs(values => Object.fromEntries(Object.entries(values).filter(([name]) => current.inputs[name]?.type !== 'secret')));
-  }, [persist, props.onRun, props.runDisabledReason, runInputs, saveState, startNode, strict, trial, fixed, expected]);
+  }, [persist, props.onRun, props.runDisabledReason, runInputs, saveState, startNode, strict, trial, fixed, expected, autoHot, allowAutoHot]);
 
   if (loadError !== '') return <div className="kf-empty">{loadError}</div>;
   if (doc === undefined || catalog === undefined) return <div className="kf-empty">{t('正在加载工作流…', 'Loading workflow…')}</div>;
@@ -495,10 +497,11 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   const warningCount = issues.length - errorCount;
   const selectedNode = selected === undefined ? undefined : doc.nodes[selected];
   const filter = paletteFilter.trim().toLowerCase();
-  const palette = CATEGORY_ORDER.map(category => ({
-    category,
-    items: [...catalog.values()].filter(spec => spec.category === category && spec.type !== 'sequence')
-      .filter(spec => filter === '' || `${spec.type} ${spec.label[0]} ${spec.label[1]}`.toLowerCase().includes(filter)),
+  const palette = PALETTE.map(({ name, types }, group) => ({
+    name, group,
+    items: (filter && group === 2 ? [...types, 'shortcut', 'vision_check'] : types)
+      .map(type => catalog.get(type)).filter((spec): spec is NodeTypeSpec => !!spec)
+      .filter(spec => !filter || `${spec.type} ${spec.label.join(' ')}`.toLowerCase().includes(filter)),
   })).filter(group => group.items.length > 0);
   const stateLabel: Record<SaveState, string> = {
     saved: t('已保存', 'Saved'),
@@ -520,6 +523,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     group.items.push([id, node]);
   }
   const runValue = (name: string, spec: FlowDoc['inputs'][string]): string => runInputs[name] ?? (spec.default === undefined ? '' : String(spec.default));
+  const runModel = visionModelName(models, doc.visionModel ?? props.settingsModel ?? defaultModel);
   const missingInputs = Object.entries(doc.inputs)
     .filter(([name, spec]) => spec.required && String(runValue(name, spec)).trim() === '')
     .map(([name]) => name);
@@ -533,7 +537,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
           <span className={`kf-save kf-save-${saveState}`} title={saveError || undefined}>{fixed ? t('固定版本 · 只读', 'Fixed · read only') : stateLabel[saveState]}</span>
           {errorCount > 0 ? <span className="kf-chip err">{t(`${errorCount} 个错误`, `${errorCount} error${errorCount > 1 ? 's' : ''}`)}</span> : null}
           {warningCount > 0 ? <span className="kf-chip warn">{t(`${warningCount} 个提醒`, `${warningCount} warning${warningCount > 1 ? 's' : ''}`)}</span> : null}
-          {running ? <span className="kf-chip run">{t('执行中', 'Running')} · {props.run?.phase}</span> : null}
+          {running ? <span className="kf-chip run">{t('执行中', 'Running')} · {props.run?.phase}{props.run?.observation?.pendingSince ? ' · ' + t('等待视觉模型', 'Waiting for vision') + ' ' + Math.max(0, Math.floor((Date.now() - props.run.observation.pendingSince) / 1000)) + 's' : ''}</span> : null}
         </div>
         <div className="kf-toolbar-actions">
           <div className="kf-seg" role="tablist" aria-label={t('视图', 'View')}>
@@ -547,9 +551,17 @@ function EditorInner(props: FlowEditorProps): ReactNode {
           <button type="button" className="kf-btn" onClick={() => { void exportYaml(); }} title={t('导出为本地 YAML 文件', 'Export workflow as a local YAML file')}><Icon name="upload" />{t('导出', 'Export')}</button>
           <button type="button" className="kf-btn" onClick={() => props.onAskAi(doc)}><Icon name="sparkles" />{t('AI 编辑', 'Edit with AI')}</button>
           </>}
+          {props.hotEdit ? <button type="button" className="kf-btn kf-btn-primary"
+            disabled={yamlDraft !== undefined || saveState === 'saving' || errorCount > 0}
+            onClick={async () => {
+              if (saveTimer.current !== undefined) clearTimeout(saveTimer.current);
+              const seq = editSeq.current;
+              if (saveState !== 'saved' && !await persist()) return;
+              if (seq === editSeq.current) props.hotEdit?.back();
+            }}>{t('保存并返回暂停点', 'Save and return to pause')}</button> :
           <button type="button" className="kf-btn kf-btn-primary" onClick={() => setShowRunForm(true)} disabled={props.runDisabledReason !== undefined || errorCount > 0} title={props.runDisabledReason ?? (errorCount > 0 ? t('先修正错误', 'Fix the errors first') : undefined)}>
             <Icon name="play" />{t('执行', 'Run')}
-          </button>
+          </button>}
           {fixed ? null : <button type="button" className="kf-btn kf-btn-icon" aria-pressed={inspectorOpen} onClick={() => setInspectorOpen(open => !open)} title={t('显示/隐藏属性面板', 'Toggle the inspector')} aria-label={t('属性面板', 'Inspector')}><Icon name="panel" /></button>}
         </div>
       </div>
@@ -557,8 +569,14 @@ function EditorInner(props: FlowEditorProps): ReactNode {
       {showRunForm ? (
         <div className="kf-run-form">
           <div className="kf-run-form-title">{t('运行设置', 'Run settings')}</div>
+          <div className="kf-hint">{t('视觉模型', 'Vision model')} · {runModel ?? t('DSH 默认模型', 'DSH default model')}</div>
           {fixed ? <div className="kf-hint">{t('固定路线 · 最终核验', 'Fixed route · final check')} · {fixed.expected}</div> :
-            <label className="kf-hint"><input type="checkbox" checked={trial} onChange={event => { setTrial(event.target.checked); setStartNode(''); }} /> {t('严格试跑 · 从起点执行，关闭自动重试、跳步与改图', 'Strict trial · from start, no automatic retries, jumps or repairs')}</label>}
+            <label className="kf-hint"><input type="checkbox" checked={trial} onChange={event => { setTrial(event.target.checked); setStartNode(''); }} /> {t('严格试跑 · 从起点执行，固定路线并核验最终画面', 'Strict trial · run the approved route from the start and verify the final screen')}</label>}
+          {allowAutoHot ? <label className="kf-hint">
+            <input type="checkbox" checked={autoHot} onChange={event => setAutoHot(event.target.checked)} />
+            {t('本次允许 AI 热修复并继续', 'Allow AI hot repair and continuation for this run')}
+          </label> : null}
+          {allowAutoHot && autoHot ? <span className="kf-hint">{t('遇阻时，视觉模型会查看当前画面，可纠正定位、核验导航结果，按需最大化当前窗口或展开导航。应用后转为调试，其他新路线需确认。', 'When blocked, the vision model sees the current screen and may refine targeting or navigation checks, maximize the active window or expand navigation. Applying switches to debug. Other routes require approval.')}</span> : null}
           {trial && !fixed ? <input className="kf-input" aria-label={t('最终画面条件', 'Final screen condition')} placeholder={t('最终画面必须满足什么？可用 {{inputs.name}} 引用非敏感输入', 'Required final screen state. Use {{inputs.name}} for non-secret inputs.')} value={expected} onChange={event => setExpected(event.target.value)} /> : null}
           {strict ? <span className="kf-hint">{t('会实际操作设备并在结束时另行截图核验。', 'Controls the device and checks a fresh screenshot at the end.')}</span> : null}
           <div className="kf-run-form-grid">
@@ -631,8 +649,9 @@ function EditorInner(props: FlowEditorProps): ReactNode {
             <div className="kf-palette-search-wrap"><Icon name="search" size={13} /><input className="kf-input kf-palette-search" placeholder={t('搜索节点…', 'Search nodes…')} value={paletteFilter} onChange={event => setPaletteFilter(event.target.value)} /></div>
             <div className="kf-palette-hint">{selected === undefined ? t('拖到画布，或点击添加', 'Drag onto the canvas or click to add') : t('点击：接在选中节点之后', 'Click: continue after the selected node')}</div>
             {palette.map(group => (
-              <div key={group.category} className="kf-palette-group">
-                <div className={`kf-palette-head kf-cat-${group.category}`}><Icon name={CATEGORY_ICON[group.category]} size={13} />{t(CATEGORY_LABEL[group.category][0], CATEGORY_LABEL[group.category][1])}</div>
+              <details key={group.group} className="kf-section" open={group.group !== 2 || !!filter}>
+                <summary><Icon name="right" size={12} className="kf-section-caret" /><span className="kf-section-title">{t(group.name[0], group.name[1])}</span></summary>
+                <div className="kf-palette-group">
                 {group.items.map(spec => (
                   <button
                     key={spec.type}
@@ -643,16 +662,17 @@ function EditorInner(props: FlowEditorProps): ReactNode {
                     onClick={() => addNode(spec.type)}
                     title={t(spec.description[0], spec.description[1])}
                   >
-                    <span className="kf-palette-name">{t(spec.label[0], spec.label[1])}</span>
+                    <span className="kf-palette-name">{spec.type === 'key' ? t('按键 / 快捷键', 'Key / shortcut') : t(spec.label[0], spec.label[1])}</span>
                     <span className="kf-palette-type">{spec.type}</span>
                   </button>
                 ))}
-              </div>
+                </div>
+              </details>
             ))}
           </aside>
           <div className="kf-stage">
             {Object.keys(doc.nodes).length === 0 ? (
-              <div className="kf-stage-empty">{t('从左侧拖入第一个节点。建议从“画面分类”开始：先认出当前画面，再分支处理。', 'Drag in a first node. A good start is Vision classify: recognize the screen, then branch.')}</div>
+              <div className="kf-stage-empty">{t('从左侧添加任务步骤，或用状态判断选择分支。', 'Add a task step or branch on the current screen.')}</div>
             ) : null}
             <FlowCanvas
               doc={doc}
@@ -713,7 +733,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
                 <DocumentInspector
                   doc={doc}
                   issues={issues}
-                  models={models}
+                  models={models} settingsModel={props.settingsModel}
                   {...(defaultModel === undefined ? {} : { defaultModel })}
                   t={t}
                   onChange={edit}
@@ -736,30 +756,28 @@ export function RunGraph(props: RunGraphProps): ReactNode {
   );
 }
 
-const viewCache = new Map<string, { at: number; view: FlowView }>();
-
 function RunGraphInner(props: RunGraphProps): ReactNode {
   const { rpc, t, workflowId, run } = props;
   const catalog = useCatalog(rpc);
-  const [view, setView] = useState<FlowView | undefined>(viewCache.get(workflowId)?.view);
+  const [loaded, setView] = useState<Pick<FlowView, 'document' | 'graph'>>();
   const [error, setError] = useState('');
-  const [fitToken, setFitToken] = useState(1);
+  const view = props.preview?.view ?? loaded;
+  const runId = props.preview ? undefined : run.id;
+  const revision = run.hotChanges?.length ?? 0;
+  // Fetch once per execution revision. Never show a mutable draft from a
+  // previous run or project a live trace onto an unapproved preview.
   useEffect(() => {
+    if (!runId) return;
     let live = true;
-    const cached = viewCache.get(workflowId);
-    if (cached !== undefined && Date.now() - cached.at < 15_000) {
-      setView(cached.view);
-      return undefined;
-    }
-    void rpc('flow.get', { id: workflowId }).then((value: FlowView) => {
-      if (!live) return;
-      viewCache.set(workflowId, { at: Date.now(), view: value });
-      setView(value);
-      setFitToken(token => token + 1);
+    setError('');
+    void rpc('flow.get', { id: workflowId, runId }).then((value: FlowView) => {
+      if (live) setView(value);
     }).catch((failure: any) => { if (live) setError(failure?.message ?? String(failure)); });
     return () => { live = false; };
-  }, [rpc, workflowId]);
-  const overlay = useMemo(() => runOverlay(run, workflowId), [run, workflowId]);
+  }, [rpc, workflowId, runId, revision]);
+  const overlay = useMemo(() => props.preview
+    ? { visits: {}, status: {}, taken: new Set<string>(), changedNodes: new Set(props.preview.changedNodes) }
+    : runOverlay(run, workflowId), [run, workflowId, props.preview]);
   if (error !== '') return <div className="kf-empty">{t('无法加载工作流图：', 'Cannot load the workflow graph: ')}{error}</div>;
   if (view === undefined || catalog === undefined) return <div className="kf-empty">{t('正在加载流程图…', 'Loading the graph…')}</div>;
   return (
@@ -772,9 +790,8 @@ function RunGraphInner(props: RunGraphProps): ReactNode {
         {...(overlay === undefined ? {} : { overlay })}
         {...(props.selectedNodeId === undefined ? {} : { selectedId: props.selectedNodeId })}
         readOnly
-        followable
+        followable={!props.preview}
         t={t}
-        fitToken={fitToken}
         onSelect={id => props.onSelectNode?.(id)}
       />
     </div>

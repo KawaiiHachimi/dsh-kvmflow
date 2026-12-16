@@ -1,5 +1,10 @@
 /** Pure helpers for editing a graph document in the browser. */
-import type { FlowDoc, FlowNodeDoc, NodeTypeSpec, PortSpec, RunRecordLike, Translate } from './types';
+import type { AvailableModel, FlowDoc, FlowNodeDoc, NodeTypeSpec, PortSpec, RunRecordLike, Translate } from './types';
+
+export function visionModelName(models: AvailableModel[], choice?: FlowDoc['visionModel']): string | undefined {
+  if (!choice) return undefined;
+  return models.find(m => m.provider === choice.provider && m.id === choice.model)?.name ?? choice.model;
+}
 
 const ERROR_PORT: PortSpec = { name: 'error', kind: 'error', label: 'Error', optional: true };
 
@@ -15,7 +20,7 @@ export function portsFor(spec: NodeTypeSpec | undefined, config: Record<string, 
       .filter((name: unknown): name is string => typeof name === 'string' && name !== '')
       .map((name: string) => ({ name, kind: 'branch', label: name, optional: true }));
   }
-  if (spec.dynamicPorts === 'labels') {
+  if (spec.dynamicPorts === 'labels' && (spec.type !== 'task' || config.labels)) {
     const labels = config.labels !== null && typeof config.labels === 'object' ? Object.keys(config.labels) : [];
     return [
       ...labels.map(name => ({ name, kind: 'branch' as const, label: name, optional: true })),
@@ -41,15 +46,16 @@ export function forwardPort(ports: PortSpec[]): string | undefined {
   return FORWARD.find(name => names.includes(name)) ?? names.find(name => name !== 'error');
 }
 
-/** A valid starting config for each node type, so a dropped node saves immediately. */
+/** Named actions remain incomplete until the operator fills in the target and outcome. */
 export function defaultConfig(type: string, t: Translate, workflows: Array<{ id: string }>, currentId: string): Record<string, any> {
   switch (type) {
+    case 'task': return { actions: [{ type: 'click', target: '' }] };
     case 'key': return { key: 'Enter' };
     case 'shortcut': return { keys: ['ControlLeft', 'AltLeft', 'Delete'] };
-    case 'text': return { text: t('要输入的文字', 'text to type'), submit: false };
-    case 'click': return { x: 0.5, y: 0.5, button: 'left', count: 1 };
+    case 'text': return { target: '', text: '', submit: false };
+    case 'click': return { target: '', button: 'left', count: 1 };
     case 'move': return { x: 0.5, y: 0.5 };
-    case 'scroll': return { x: 0.5, y: 0.5, wheelY: 3 };
+    case 'scroll': return { until: '', area: '', maxScrolls: 4, wheelY: 3 };
     case 'delay': return { ms: 1000 };
     case 'if': return { condition: { vision: t('画面上出现了……', 'The screen shows …') } };
     case 'switch': return { cases: { first: { vision: t('第一种画面', 'The first screen') }, second: { vision: t('第二种画面', 'The second screen') } } };
@@ -61,7 +67,7 @@ export function defaultConfig(type: string, t: Translate, workflows: Array<{ id:
     case 'set': return { assign: { counter: '{{coalesce(vars.counter, 0) + 1}}' } };
     case 'vision_check': return { prompt: t('画面上出现了……', 'The screen shows …') };
     case 'vision_classify': return {
-      prompt: t('当前是哪个画面？', 'Which screen is this?'),
+      share: true, prompt: t('当前是哪个画面？', 'Which screen is this?'),
       labels: { first: t('第一种画面', 'The first screen'), second: t('第二种画面', 'The second screen') },
     };
     case 'vision_extract': return { prompt: t('读出画面上的值', 'Read the value shown on screen'), fields: ['value'] };
@@ -87,12 +93,15 @@ export function summarize(node: FlowNodeDoc, t: Translate): string {
     return '';
   };
   switch (node.type) {
+    case 'task': return (c.actions ?? []).map((action: any) => action.target || action.key || action.keys?.join('+') || t('待配置', 'Unset')).join(' → ');
     case 'key': return `${c.key}${(c.repeat ?? 1) > 1 ? ` ×${c.repeat}` : ''}`;
     case 'shortcut': return Array.isArray(c.keys) ? c.keys.join(' + ') : '';
-    case 'text': return `“${String(c.text ?? '').slice(0, 48)}”${c.submit ? ' ⏎' : ''}`;
-    case 'click': return `${c.button ?? 'left'} @ ${fmt(c.x)}, ${fmt(c.y)}${(c.count ?? 1) > 1 ? ` ×${c.count}` : ''}`;
+    case 'text': return c.target !== undefined ? `${c.target || t('指定输入框', 'Specify a field')} ← ${String(c.text ?? '').slice(0, 40)}` : `“${String(c.text ?? '').slice(0, 48)}”${c.submit ? ' ⏎' : ''}`;
+    case 'click': return c.target !== undefined
+      ? [c.target || t('请指定目标控件', 'Specify a control'), c.context].filter(Boolean).join(' · ')
+      : `${c.button ?? 'left'} @ ${fmt(c.x)}, ${fmt(c.y)}${(c.count ?? 1) > 1 ? ` ×${c.count}` : ''}`;
     case 'move': return `@ ${fmt(c.x)}, ${fmt(c.y)}`;
-    case 'scroll': return `wheel ${c.wheelY ?? 0}`;
+    case 'scroll': return c.until !== undefined ? [c.area, c.until].join(' → ') : `wheel ${c.wheelY ?? 0}`;
     case 'delay': return `${c.ms} ms`;
     case 'sequence': return t(`${(c.events ?? []).length} 个录制事件`, `${(c.events ?? []).length} recorded events`);
     case 'if': return cond(c.condition);
@@ -101,7 +110,7 @@ export function summarize(node: FlowNodeDoc, t: Translate): string {
     case 'loop': return c.count !== undefined ? t(`重复 ${c.count} 次`, `repeat ${c.count}×`) : `${cond(c.while)} · ≤${c.maxIterations ?? 10}`;
     case 'human': return String(c.message ?? '');
     case 'subflow': return `→ ${c.workflow ?? ''}`;
-    case 'end': return c.result === 'failure' ? `✗ ${c.reason ?? t('失败', 'failure')}` : `✓ ${c.reason ?? t('成功', 'success')}`;
+    case 'end': return c.result === 'noop' ? t('无需操作', 'No action needed') : c.result === 'uncertain' ? t('结果不确定', 'Uncertain') : c.result === 'failure' ? `✗ ${c.reason ?? t('失败', 'failure')}` : `✓ ${c.reason ?? t('成功', 'success')}`;
     case 'set': return Object.keys(c.assign ?? {}).map(key => `${key} =`).join(', ');
     case 'vision_check': return String(c.prompt ?? '');
     case 'vision_classify': return Object.keys(c.labels ?? {}).join(' / ');
@@ -158,6 +167,7 @@ export function pruneEdges(node: FlowNodeDoc, ports: PortSpec[]): FlowNodeDoc {
 }
 
 export interface RunOverlay {
+  changedNodes?: Set<string>;
   current?: string;
   visits: Record<string, number>;
   status: Record<string, string>;
@@ -184,11 +194,13 @@ export function runOverlay(run: RunRecordLike | undefined, workflowId: string): 
       taken.add(lastEdge);
     }
   }
+  const change = run.hotChanges?.at(-1);
   const terminal = ['succeeded', 'failed', 'aborted'].includes(run.status);
   const current = terminal ? undefined : run.currentNodeId;
   if (current !== undefined) status[current] = run.status === 'paused' ? 'paused' : 'running';
   return {
     ...(current === undefined ? {} : { current }),
+    ...(change?.to === workflowId ? { changedNodes: new Set(change.changedNodes ?? [change.nodeId]) } : {}),
     visits,
     status,
     taken,

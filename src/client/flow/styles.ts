@@ -138,6 +138,7 @@ export const FLOW_CSS = `
 .kf-port-missing .kf-port-label::after { content: ' ·'; color: var(--dsw-alias-state-warn-primary); font-weight: 700; }
 .kf-badge { font-size: 9.5px; font-weight: 700; letter-spacing: 0.03em; border-radius: 4px; padding: 0 4px; line-height: 15px; flex: none; }
 .kf-badge-start { background: var(--kf-flow); color: var(--dsw-alias-bg-base); }
+.kf-badge-change { color: var(--kf-flow); background: color-mix(in srgb, var(--kf-flow) 10%, transparent); }
 .kf-badge-visits { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l1); }
 .kf-handle { width: 9px !important; height: 9px !important; border: 2px solid var(--dsw-alias-bg-layer-1) !important; background: var(--kf-line) !important; }
 .kf-handle-in { background: var(--dsw-alias-label-secondary) !important; }

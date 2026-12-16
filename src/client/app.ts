@@ -1514,6 +1514,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           aiAutoDecide: false, aiAutoRepair: true, aiDecideAfterSec: 10, reasoningEffort: '',
         });
         const [models, setModels] = useState([]);
+        const [capability, setCapability] = useState(undefined);
         const [saveStatus, setSaveStatus] = useState('idle');
         useEffect(() => {
           if (state.settings !== undefined && state.settings !== null) setSettings(state.settings);
@@ -1525,6 +1526,14 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           }).catch(() => undefined);
           return () => { live = false; };
         }, [rpc]);
+        useEffect(() => {
+          let live = true;
+          setCapability(undefined);
+          void rpc('model.describe', settings.defaultModel ?? {}).then((value: any) => {
+            if (live) setCapability(value);
+          }).catch(() => undefined);
+          return () => { live = false; };
+        }, [rpc, settings.defaultModel?.provider, settings.defaultModel?.model]);
         const save = async (patch: any): Promise<void> => {
           if (saveStatus === 'saving') return;
           setSaveStatus('saving');
@@ -1551,8 +1560,8 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             title: t('AI 自动化', 'AI automation'),
             items: [
               { kind: 'checkbox', key: 'aiAutoDecide', label: t('暂停等待人工时，超时后由 AI 自主判断下一步', 'After a pause times out, let the AI pick the next step from the screen') },
-              { kind: 'checkbox', key: 'aiAutoRepair', label: t('暂停时允许 AI 自动修复并保存工作流（修正校验、坐标、连线等，下次可完整跑通）', 'When a run pauses, let the AI repair and save the workflow (verify text, coordinates, edges) so the next run passes') },
-              { kind: 'number', key: 'aiDecideAfterSec', label: t('AI 等待时间（秒）', 'AI delay (s)'), min: 3, max: 600, disabled: (s0: any) => s0.aiAutoDecide !== true && s0.aiAutoRepair === false },
+              { kind: 'checkbox', key: 'aiAutoRepair', label: t('遇阻时自动分析并另存草稿。自动应用需在执行时单独开启 AI 热修复。', 'Analyze blocks and save drafts. Applying them automatically requires enabling AI hot repair for the run.') },
+              { kind: 'number', key: 'aiDecideAfterSec', label: t('AI 等待时间（秒）', 'AI delay (s)'), min: 3, max: 600 },
             ],
           },
           {
@@ -1562,7 +1571,17 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               { kind: 'model', key: 'defaultModel', label: t('默认模型', 'Default model'), hint: t('工作流单独指定了模型时以工作流为准；这里作为所有屏幕判断、定位和自动修复的默认模型。', 'A workflow-level model overrides this; otherwise this is used for checks, locate and AI repair.') },
               {
                 kind: 'select', key: 'reasoningEffort', label: t('思考强度', 'Reasoning effort'),
-                options: [['', t('跟随模型默认', 'Model default')], ['off', t('off（关闭思考）', 'off (no thinking)')], ['minimal', 'minimal'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh']],
+                options: [['', t('跟随模型默认', 'Model default')],
+                  ...(capability?.efforts ?? []).map((item: any) => [item.id, item.id === 'off' ? t('关闭思考（最快）', 'Off (fastest)') : item.name || item.id]),
+                  ...(settings.reasoningEffort && !capability?.efforts ? [[settings.reasoningEffort, settings.reasoningEffort]] : [])],
+                hint: (() => {
+                  const efforts: Array<{ id: string; name: string }> = Array.isArray(capability?.efforts) ? capability.efforts : [];
+                  if (efforts.length === 0) return capability?.defaultEffort ? t(`模型默认 ${capability.defaultEffort}。`, `Model default: ${capability.defaultEffort}.`) : undefined;
+                  const ids = efforts.map(item => item.id).join(' / ');
+                  return efforts.some(item => item.id === 'off')
+                    ? t(`可选：${ids}。关闭思考响应更快、输出 token 更少，适合逐屏确认。`, `Available: ${ids}. Off is fastest and uses fewer output tokens; good for per-screen checks.`)
+                    : t(`当前模型只提供 ${ids}，不支持关闭思考；选择最低档位或换用非思考视觉模型可缩短等待。`, `This model only offers ${ids} and cannot turn thinking off; pick the lowest level or use a non-thinking vision model for faster checks.`);
+                })(),
               },
             ],
           },
@@ -1604,9 +1623,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               h('span', null, item.label),
               h('select', {
                 className: 'kvmflow-input',
-                value: String(settings[item.key] ?? ''),
+                value: item.options.some(([id]: string[]) => id === settings[item.key]) ? settings[item.key] : '',
                 onChange: (event: any) => { void save({ [item.key]: event.target.value }); },
               }, item.options.map(([value, label]: [string, string]) => h('option', { key: value, value }, label))),
+              item.hint ? h('span', { className: 'kvmflow-hint' }, item.hint) : null,
             );
           }
           if (item.kind === 'model') {
@@ -1626,19 +1646,20 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 value: currentKey,
                 onChange: (event: any) => {
                   const raw = event.target.value;
-                  if (raw === '') { void save({ defaultModel: null }); return; }
+                  if (raw === '') { void save({ defaultModel: null, reasoningEffort: '' }); return; }
                   const split = raw.indexOf('\u0000');
                   if (split <= 0) return;
-                  void save({ defaultModel: { provider: raw.slice(0, split), model: raw.slice(split + 1) } });
+                  void save({ defaultModel: { provider: raw.slice(0, split), model: raw.slice(split + 1) }, reasoningEffort: '' });
                 },
               },
-                h('option', { value: '' }, t('跟随 DSH 当前模型', 'Follow the DSH default model')),
+                h('option', { value: '' }, t('跟随 DSH 默认模型', 'Follow the DSH default model')),
                 !known && currentKey !== '' ? h('option', { value: currentKey }, `${current.provider}/${current.model}`) : null,
                 [...byProvider.entries()].map(([providerName, list]: [string, any[]]) => h('optgroup', { key: providerName, label: providerName },
-                  list.map((model: any) => h('option', { key: `${model.provider}\u0000${model.id}`, value: `${model.provider}\u0000${model.id}` },
-                    `${model.name}${model.supportsImage ? '' : t('（仅文本）', ' (text only)')}`)),
+                  list.map((model: any) => h('option', { key: `${model.provider}\u0000${model.id}`, value: `${model.provider}\u0000${model.id}`, disabled: model.supportsImage === false },
+                    model.name + (model.supportsImage ? '' : model.supportsImage === false ? t('（仅文本）', ' (text only)') : t('（视觉能力未知）', ' (vision unknown)')))),
                 )),
               ),
+              capability?.supportsImage === false ? h('span', { role: 'alert' }, t('所选模型仅支持文本，请切换到视觉模型。', 'The selected model is text-only. Choose a vision model.')) : null,
               item.hint ? h('span', { className: 'kvmflow-hint' }, item.hint) : null,
             );
           }
@@ -3516,12 +3537,13 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           ? t('先选择 KVM 设备', 'Select a KVM device first')
           : activeRun !== undefined && activeRun !== null
             ? t('已有执行进行中', 'A run is already active')
-            : undefined;
-        const onRun = async (inputs: Record<string, unknown>, options?: { startNode?: string; strictReplay?: boolean; expected?: string }): Promise<boolean> => {
+            : state.activeRecording?.deviceId === shared.deviceId ? t('请先停止此设备的录制', 'Stop recording this device first') : undefined;
+        const onRun = async (inputs: Record<string, unknown>, options?: { startNode?: string; strictReplay?: boolean; expected?: string; autoHot?: boolean }): Promise<boolean> => {
           const value = await runRpc(t('启动执行', 'Start run'), 'run.start', {
             workflowId: selectedId,
             deviceId: shared.deviceId,
             inputs,
+            ...(options?.autoHot ? { autoHot: true } : {}),
             ...(options?.strictReplay ? { strictReplay: true, expected: options.expected } : {}),
             ...(options?.startNode === undefined ? {} : { startNode: options.startNode }),
           });
@@ -3545,13 +3567,13 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             '先调用 kvmflow_flow_catalog 了解节点类型，再用 kvmflow_workflow_get 读取当前图和问题列表。',
             '用 kvmflow_flow_patch 做小步修改（add_node / update_node / connect / remove_node），不要整篇重写；画面不确定的地方用 vision_classify 或 if 分支，等待用 wait_until，视觉轮询可开启 limits.smartWait，失败要有 error 出口或 human 节点，所有路径都要到达 end。',
             '必要时用 kvmflow_node_test 在目标机上单独验证关键节点。完成后总结你改了哪些节点和连线。',
-            '如果最近的运行卡住过，先用 kvmflow_run_status 看 trace 和日志定位原因；为关键结果添加明确的画面核验，结果不明时不重复提交，点击坐标与录制的坐标系一致（frame 或 space: target），可变值改为 inputs。',
+            '如果最近的运行卡住过，先用 kvmflow_run_status 看 trace 和日志定位原因；为关键结果添加明确的画面核验，结果不明时不重复提交，点击用 target 和 context 唯一定位，不要通过调整固定坐标来修复，可变值改为 inputs。',
             '',
             '我的修改目标：',
           ].join('\n');
           await shared.handPrompt(
             prompt,
-            t('已在新会话中启动 AI 编辑。', 'Started a new session for AI editing.'),
+            t('编辑提示已填入新会话，请点击发送。', 'Send the prepared editing prompt in the new session.'),
             t('无法自动创建会话，提示词已显示在下方，请手动复制。', 'Could not open a session automatically; copy the prompt shown below.'),
           );
         };
@@ -3654,7 +3676,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             selectedId === ''
               ? h(Empty, null, t('从左侧选择或新建工作流。', 'Select or create a workflow on the left.'))
               : h(Editor, {
-                key: selectedId,
+                key: selectedId, settingsModel: state.settings?.defaultModel,
                 leading: listOpen ? undefined : h('button', {
                   type: 'button',
                   className: 'kvmflow-icon-btn kvmflow-icon-btn-sm',
@@ -3668,6 +3690,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 workflows: workflows.filter((entry: any) => !entry.error && !entry.fixed).map((entry: any) => ({ id: entry.id, name: entry.name })),
                 deviceId: shared.deviceId,
                 run: activeRun?.workflowId === selectedId ? activeRun : undefined,
+                hotEdit: activeRun?.awaiting?.hot && (activeRun.workflowId === selectedId ||
+                  activeRun.awaiting.hot.candidates.some((c: any) => c.id === selectedId))
+                  ? { nodeId: activeRun.awaiting.nodeId, back: () => {
+                    setDraft((d: any) => ({ ...d, hotChoice: { pause: activeRun.awaiting.hot.id, id: selectedId } }));
+                    setTab('runs');
+                  } } : undefined,
                 compact: shared.compact === true,
                 runDisabledReason,
                 ...(shared.lastRunInputs.has(selectedId) ? { lastInputs: shared.lastRunInputs.get(selectedId).inputs } : {}),

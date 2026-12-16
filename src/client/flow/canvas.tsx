@@ -45,6 +45,7 @@ interface CardData extends Record<string, unknown> {
   runStatus?: string;
   visits?: number;
   awaiting: boolean;
+  changed: boolean;
   connected: Set<string>;
   t: Translate;
 }
@@ -79,6 +80,7 @@ const FlowCard = memo(function FlowCard({ data, selected }: NodeProps<Node<CardD
       </div>
       <div className="kf-card-type">
         {spec ? t(spec.label[0], spec.label[1]) : node.type}
+        {data.changed ? <span className="kf-badge kf-badge-change">{t('有改动', 'Changed')}</span> : null}
         <span className="kf-card-id">{node.id}</span>
       </div>
       {summary !== '' ? <div className="kf-card-summary">{summary}</div> : null}
@@ -115,6 +117,9 @@ const PORT_LABELS: Record<string, [string, string]> = {
   found: ['找到', 'found'],
   not_found: ['未找到', 'not found'],
   unknown: ['无法识别', 'unknown'],
+  ready: ['已满足', 'Ready'],
+  needed: ['需操作', 'Action needed'],
+  recheck: ['重新检查', 'Recheck'],
   default: ['其他', 'default'],
 };
 
@@ -280,6 +285,7 @@ export function FlowCanvas(props: CanvasProps): any {
         ...(overlay?.status[id] === undefined ? {} : { runStatus: overlay.status[id] }),
         ...(overlay?.visits[id] === undefined ? {} : { visits: overlay.visits[id] }),
         awaiting: overlay?.awaitingNode === id,
+        changed: overlay?.changedNodes?.has(id) === true,
         connected: new Set(Object.keys(node.next ?? {})),
         t,
       },
@@ -412,10 +418,14 @@ export function FlowCanvas(props: CanvasProps): any {
     const timer = setTimeout(() => {
       const node = flow.getNode(followId);
       if (node === undefined) return;
-      const width = node.measured?.width ?? 220;
-      const height = node.measured?.height ?? 100;
-      void flow.setCenter(node.position.x + width / 2, node.position.y + height / 2, {
-        zoom: Math.max(flow.getZoom(), 0.85),
+      const host = canvasRef.current;
+      if (!host || !node.measured?.width || !node.measured?.height) return;
+      const { x, y, zoom } = flow.getViewport();
+      const area = { x: -x / zoom, y: -y / zoom, width: host.clientWidth / zoom, height: host.clientHeight / zoom };
+      if (zoom >= 0.85 && flow.isNodeIntersecting({ id: followId }, area, false)) return;
+      const box = flow.getNodesBounds([followId]);
+      void flow.setCenter(box.x + box.width / 2, box.y + box.height / 2, {
+        zoom: Math.max(zoom, 0.85),
         duration: 300,
       });
     }, 60);

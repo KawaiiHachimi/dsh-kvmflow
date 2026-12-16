@@ -72,7 +72,7 @@ export interface AvailableModel {
   providerName: string;
   id: string;
   name: string;
-  supportsImage: boolean;
+  supportsImage?: boolean;
 }
 
 export interface FlowDoc {
@@ -133,6 +133,8 @@ export interface RunTraceEntry {
 }
 
 export interface RunRecordLike {
+  hotChanges?: Array<{ to: string; nodeId: string; changedNodes?: string[] }>;
+  observation?: { pendingSince?: number };
   id: string;
   workflowId: string;
   status: string;
@@ -145,6 +147,8 @@ export interface RunRecordLike {
 
 /** Props the panel passes to the editor. */
 export interface FlowEditorProps {
+  hotEdit?: { nodeId: string; back: () => void };
+  settingsModel?: FlowDoc["visionModel"];
   rpc: Rpc;
   t: Translate;
   workflowId: string;
@@ -156,7 +160,7 @@ export interface FlowEditorProps {
   runDisabledReason?: string;
   notify: (message: string, tone?: string) => void;
   onFork?: () => void;
-  onRun: (inputs: Record<string, unknown>, options?: { startNode?: string; strictReplay?: boolean; expected?: string }) => Promise<boolean | void> | void;
+  onRun: (inputs: Record<string, unknown>, options?: { startNode?: string; strictReplay?: boolean; expected?: string; autoHot?: boolean }) => Promise<boolean | void> | void;
   /** Prefill the run form (used by "rerun" from a previous run). */
   runPrefill?: { expected?: string; token: number; inputs: Record<string, unknown>; startNode?: string };
   /** Last inputs submitted for this workflow, kept in page memory to prefill the form. */
@@ -172,6 +176,8 @@ export interface FlowEditorProps {
 }
 
 export interface RunGraphProps {
+  /** A proposed graph has no execution overlay until it is applied. */
+  preview?: { view: Pick<FlowView, 'document' | 'graph'>; changedNodes: string[] };
   rpc: Rpc;
   t: Translate;
   workflowId: string;

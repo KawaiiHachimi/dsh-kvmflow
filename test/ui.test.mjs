@@ -75,6 +75,7 @@ async function handle(method, params) {
     case 'flow.layout': return flows.saveLayout(params.id, params.layout);
     case 'flow.check': return flows.check(params);
     case 'flow.compose': return flows.compose(params);
+    case 'model.describe': return {supportsImage:true, efforts:[{ id:'fast', name:'Fast' }]};
     case 'model.list': return {
       models: [
         { provider: 'openai', providerName: 'OpenAI', id: 'gpt-4o', name: 'GPT-4o', supportsImage: true },
@@ -173,8 +174,12 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   const smartWait = byText('.kf-inspector .kf-check', '智能等待').querySelector('input');
   assert.equal(smartWait.checked, false);
   await click(smartWait);
+  assert.equal(document.querySelector('.kvmflow-wf-list select'), null, 'no duplicate selector in the workflow list');
   const modelSelect = document.querySelector('select[aria-label="执行视觉模型"]');
   assert.ok(modelSelect, 'vision model selector rendered in workflow settings');
+  assert.equal(modelSelect.value, '');
+  assert.match(modelSelect.options[0].textContent, /跟随设置/);
+  assert.equal([...modelSelect.options].find(o=>o.textContent.includes('仅文本')).disabled,true);
   await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set;
     setter.call(modelSelect, 'openai\u0000gpt-4o');
@@ -183,6 +188,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   await settle(900);
   const withModel = await store.loadFlow(workflowId);
   assert.equal(withModel.limits.smartWait, true);
+
   assert.deepEqual(withModel.visionModel, { provider: 'openai', model: 'gpt-4o' }, 'visionModel persisted to YAML');
 
   // Selecting a node opens the node inspector; renaming it autosaves.
@@ -210,7 +216,55 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   const classify = Object.values(grown.nodes).find(node => node.type === 'vision_classify');
   assert.ok(classify, 'vision_classify node exists');
   assert.ok(Object.values(grown.nodes.begin.next).includes(classify.id) || grown.nodes.begin.next.true === classify.id || grown.nodes.begin.next.false === classify.id, 'connected after the selected node');
-  assert.ok(byText('.kf-inspector-kind', '画面分类'), 'new node selected in inspector');
+  assert.ok(byText('.kf-inspector-kind', '状态判断'), 'new node selected in inspector');
+
+  // Target clicks require a visible control and a result, with no default coordinates.
+  await click(byText('.kf-palette-item', 'click'));
+  assert.equal(document.querySelector('select[aria-label="点击方式"]').value, 'target');
+  const edit = async (selector, value) => {
+    const input = document.querySelector('.kf-inspector ' + selector);
+    assert.ok(input, selector);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, value);
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+      input.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }));
+    });
+  };
+  await edit('input[placeholder*="卸载"]', '详情');
+  await edit('textarea[placeholder*="已安装"]', '示例应用所在行');
+  await edit('textarea[placeholder*="成功时"]', '示例应用详情页可见');
+  await settle(1200);
+  const clickNode = Object.values((await store.loadFlow(workflowId)).nodes).find(node => node.type === 'click');
+  assert.deepEqual(clickNode.config, { target: '详情', context: '示例应用所在行', button: 'left', count: 1 });
+  assert.equal(clickNode.verify.mode, 'vision');
+  assert.equal(clickNode.verify.prompt, '示例应用详情页可见');
+
+  // A task edits its fixed sub-actions in one inspector and retains a single result.
+  const palette = [...document.querySelectorAll('.kf-palette details')];
+  assert.equal(palette.length, 3);
+  assert.equal(palette[2].open, false, 'advanced tools collapsed by default');
+  await click(byText('.kf-palette-item', '任务步骤'));
+  assert.ok(byText('.kf-inspector-kind', '任务步骤'));
+  await edit('input[placeholder*="卸载"]', '应用菜单');
+  await click(byText('.kf-inspector .kf-check', '仅导航').querySelector('input'));
+  await click(byText('.kf-inspector button', '+ 输入'));
+  await edit('input[placeholder*="应用搜索框"]', '搜索应用');
+  await edit('textarea[placeholder*="成功时"]', '看到筛选后的应用列表');
+  const textField = [...document.querySelectorAll('.kf-inspector .kf-field')].find(row => row.querySelector('.kf-field-label')?.textContent === '文本');
+  assert.ok(textField);
+  textField.querySelector('textarea').dataset.taskInput = 'yes';
+  await edit('textarea[data-task-input]', '{{inputs.name}}');
+  await settle(1100);
+  const taskNode = Object.values((await store.loadFlow(workflowId)).nodes).find(node => node.type === 'task');
+  assert.deepEqual(taskNode.config.actions.map(a => a.type), ['click', 'text']);
+  assert.equal(taskNode.config.actions[0].navigation, true);
+  assert.equal(taskNode.config.actions[1].target, '搜索应用');
+  assert.equal(taskNode.verify.prompt, '看到筛选后的应用列表');
+  await click(byText('.kf-inspector .kf-check', '按结果分支').querySelector('input'));
+  await settle(1050);
+  const taskWithBranches = Object.values((await store.loadFlow(workflowId)).nodes).find(node => node.type === 'task');
+  assert.deepEqual(Object.keys(taskWithBranches.config.labels), ['found', 'absent']);
+  assert.equal(taskWithBranches.verify.mode, 'none');
 
   // YAML view round-trips.
   await click(byText('.kf-seg button', 'YAML'));
@@ -264,6 +318,7 @@ test('settings persist and a node can open the run form with the correct start',
   await click(byText('[role="tab"]', '设置'));
   const settings = document.querySelector('.kvmflow-settings');
   assert.ok(settings && settings.textContent.includes('视觉模型'));
+  assert.deepEqual([...byText('.kvmflow-settings-field','思考强度').querySelectorAll('option')].map(o=>o.value),['','fast']);
   assert.ok(!settings.textContent.includes('画布外观'));
   await click(settings.querySelector('input[type=checkbox]'));
   assert.equal((await store.getSettings()).aiAutoDecide, true);
@@ -282,6 +337,13 @@ test('settings persist and a node can open the run form with the correct start',
   await click(card);
   await click(byText('.kf-inspector button', '从此节点开始运行'));
   assert.equal(document.querySelector('.kf-run-form select').value, 'begin');
+  assert.ok(byText('.kf-run-form .kf-hint', '视觉模型 · GPT-4o'), 'run form shows the selected model as text');
+  const auto=byText('.kf-run-form label','本次允许 AI 热修复并继续').querySelector('input');
+  assert.equal(auto.checked,true);
+  assert.ok(byText('.kf-run-form','视觉模型会查看当前画面'));
+  await click(auto);
+  assert.equal(auto.checked,false);
+  assert.equal(byText('.kf-run-form','视觉模型会查看当前画面'),undefined);
   assert.ok(!calls.some(([method]) => method === 'run.start'), 'opening the form does not control a device');
 });
 
@@ -616,6 +678,7 @@ test('strict trials require a final condition, fixed versions open read-only and
   await click(byText('.kf-toolbar-actions button', '执行'));
   assert.equal(document.querySelector('.kf-run-form select').disabled, true);
   assert.ok(byText('.kf-run-form', 'Desktop visible'));
+  assert.equal(byText('.kf-run-form label','本次允许 AI 热修复并继续'),undefined);
   await click(byText('.kf-toolbar-actions button', '复制为草稿'));
   await settle(120);
   assert.ok(calls.some(([method, params]) => method === 'flow.fork' && params.id === id));
