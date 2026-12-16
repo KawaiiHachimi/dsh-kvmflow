@@ -6,7 +6,7 @@ import { StoreError, type Store } from '../store.js';
 import { dumpYaml, type YamlValue } from '../yaml.js';
 import { analyzeFlow, hasErrors, toGraph, type FlowIssue } from './graph.js';
 import { catalogForClient, flowToYaml, normalizeFlow } from './normalize.js';
-import { fingerprint, isFixed, snapshotRoute, routeImage } from './route.js';
+import { collectAssetRefs as routeRefs, fingerprint, isFixed, snapshotRoute, routeImage, type Route } from './route.js';
 import { applyPatch, type PatchOp } from './patch.js';
 import { composeFlows, type ComposeMode, type StageFailurePolicy } from './compose.js';
 import type { FlowDocument, FlowGraph, FlowLayout } from './schema.js';
@@ -70,7 +70,7 @@ export class FlowService {
   async publish(runId: string): Promise<FlowView> {
     if (!/^run-[a-zA-Z0-9_-]+$/.test(runId)) throw new StoreError('INVALID_INPUT', 'Invalid trial ID');
     const run = await this.store.getRun(runId);
-    if (run.id !== runId || run.status !== 'succeeded' || run.startNode || run.route?.fixed || !run.route?.verification?.passed) {
+    if (run.id !== runId || run.status !== 'succeeded' || run.hotChanges?.length || run.startNode || run.route?.fixed || !run.route?.verification?.passed) {
       throw new StoreError('UNVERIFIED_ROUTE', 'Complete a strict trial and verify the final screen first.');
     }
     const route = await snapshotRoute(this.store, run.workflowId, run.route.expected);
@@ -84,23 +84,46 @@ export class FlowService {
   /** A repair candidate has independent IDs, child documents and image files. */
   async fork(id: string): Promise<FlowView> {
     const { route } = await this.store.readFixed(id);
+    return this.copyRoute(route, id);
+  }
+
+  /** Clone the entire validated dependency graph. Never alias a mutable child
+   * or modify the documents retained by an active interpreter. */
+  async copyRoute(route: Route, id: string, repair?: { key: string; document: FlowDocument }): Promise<FlowView> {
+    if (repair && !Object.hasOwn(route.documents, repair.key)) throw new StoreError('INVALID_ROUTE', 'Unknown repair source');
     const ids = new Map(Object.keys(route.documents).map(key => [key, newWorkflowId()]));
-    for (const [key, doc] of Object.entries(route.documents).reverse()) {
-      doc.id = ids.get(key)!;
-      doc.name += ' · draft';
-      doc.createdAt = Date.now();
-      for (const node of Object.values(doc.nodes)) {
-        if (node.type === 'subflow') node.config.workflow = ids.get(String(node.config.workflow))!;
+    const created: string[] = [];
+    try {
+      for (const [key, original] of Object.entries(route.documents).reverse()) {
+        const doc = structuredClone(repair?.key === key ? repair.document : original);
+        doc.id = ids.get(key)!;
+        if (repair) {
+          // Keep repeated repair drafts distinguishable without stacking suffixes.
+          const base = doc.name.replace(/(?: · (?:draft|修复草稿 \/ Repair(?: [a-z0-9]+)?))+$/i, '');
+          doc.name = (base || doc.name) + ' · 修复草稿 / Repair ' + doc.id.slice(-4);
+        } else doc.name += ' · draft';
+        doc.createdAt = Date.now();
+        for (const node of Object.values(doc.nodes)) {
+          if (node.type !== 'subflow') continue;
+          const target = ids.get(String(node.config.workflow));
+          if (!target) throw new StoreError('INVALID_ROUTE', 'Subflow outside original route');
+          node.config.workflow = target;
+        }
+        const issues = analyzeFlow(doc);
+        if (hasErrors(issues)) throw new FlowInvalidError(issues);
+        created.push(doc.id);
+        for (const ref of routeRefs(doc)) {
+          await this.store.copyRouteImage(doc.id, ref, routeImage(route, key, ref));
+        }
+        await this.store.saveFlow(doc);
+        const layout = await this.store.readLayout(key === route.root ? id : key);
+        if (layout) await this.store.saveLayout(doc.id, this.pruneLayout(doc, layout));
       }
-      for (const ref of Object.keys(route.assets[key])) {
-        await this.store.copyRouteImage(doc.id, ref, routeImage(route, key, ref));
-      }
-      await this.store.saveFlow(doc);
+      return await this.view(ids.get(route.root)!);
+    } catch (error) {
+      await Promise.allSettled(created.map(workflowId => this.store.deleteWorkflow(workflowId)));
+      throw error;
     }
-    const root = ids.get(route.root)!;
-    const layout = await this.store.readLayout(id);
-    if (layout) await this.store.saveLayout(root, layout);
-    return this.view(root);
   }
 
   async view(id: string): Promise<FlowView> {
@@ -113,7 +136,7 @@ export class FlowService {
     const recording = document.sourceRecording && /^rec-[a-zA-Z0-9_-]+$/.test(document.sourceRecording)
       ? await this.store.getRecording(document.sourceRecording).catch(() => undefined) : undefined;
     return {
-      ...(recording?.review ? { trialExpected: recording.ai?.expected ?? '' } : {}),
+      ...(recording?.review || recording?.draft?.workflowId === id ? { trialExpected: recording.ai?.expected ?? '' } : {}),
       document,
       graph: toGraph(document, layout),
       yaml: await this.store.readWorkflowYaml(id),

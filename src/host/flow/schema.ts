@@ -74,14 +74,14 @@ export type ActionConfig =
   | { type: 'key'; key: string; holdMs?: number; repeat?: number; intervalMs?: number }
   | { type: 'shortcut'; keys: string[]; holdMs?: number }
   | { type: 'text'; text: string; submit?: boolean; chunkSize?: number }
-  | { type: 'click'; x: number; y: number; button?: 'left' | 'right' | 'middle'; count?: number; space?: CoordinateSpace }
+  | { type: 'click'; target?: string; context?: string; x?: number; y?: number; button?: 'left' | 'right' | 'middle'; count?: number; space?: CoordinateSpace }
   | { type: 'move'; x: number; y: number; space?: CoordinateSpace }
   | { type: 'scroll'; x?: number; y?: number; wheelY: number; wheelX?: number; space?: CoordinateSpace }
   | { type: 'delay'; ms: number }
   | { type: 'sequence'; events: LinkrEvent[] };
 
 export type NodeType =
-  | 'key' | 'shortcut' | 'text' | 'click' | 'move' | 'scroll' | 'delay' | 'sequence'
+  | 'task' | 'key' | 'shortcut' | 'text' | 'click' | 'move' | 'scroll' | 'delay' | 'sequence'
   | 'if' | 'switch' | 'wait_until' | 'loop' | 'subflow' | 'human' | 'set' | 'end'
   | 'vision_check' | 'vision_classify' | 'vision_extract' | 'locate' | 'image_match' | 'screen_change';
 
@@ -246,6 +246,7 @@ export const NODE_CATALOG: readonly NodeTypeSpec[] = [
     ports: [{ name: 'ok', kind: 'next', label: 'OK', optional: false }, { name: 'timeout', kind: 'branch', label: 'Timeout', optional: true }],
     fields: [
       { key: 'condition', label: ['条件', 'Condition'], kind: 'condition', required: true },
+      { key: 'ocrHint', label: ['OCR 等待提示（可选）', 'OCR wait hint (optional)'], kind: 'string', required: false, help: ['视觉等待时可填写就绪后应出现的文字。仅在设备支持时减少等待期间的模型调用。', 'Text expected when ready. Supported devices can defer calls during visual waits.'] },
       { key: 'timeoutSec', label: ['超时（秒）', 'Timeout (s)'], kind: 'number', required: false, min: 1, max: 3600 },
       { key: 'pollMs', label: ['轮询间隔（毫秒）', 'Poll (ms)'], kind: 'number', required: false, min: 200, max: 60_000 },
     ],
@@ -285,16 +286,19 @@ export const NODE_CATALOG: readonly NodeTypeSpec[] = [
     description: ['结束整个流程并给出结果。', 'Finish the run with a result.'],
     ports: [],
     fields: [
-      { key: 'result', label: ['结果', 'Result'], kind: 'select', required: false, options: ['success', 'failure'] },
+      { key: 'result', label: ['结果', 'Result'], kind: 'select', required: false, options: ['success', 'noop', 'failure', 'uncertain'] },
       { key: 'reason', label: ['原因', 'Reason'], kind: 'string', required: false },
       { key: 'outputs', label: ['输出', 'Outputs'], kind: 'map', required: false },
     ],
   },
 
+  { type: 'task', category: 'action', label: ['任务步骤', 'Task step'], action: true,
+    description: ['按固定顺序操作，核验一个关键结果。展开可编辑具体动作。', 'Run reviewed actions in order and check a single outcome. Expand to edit.'],
+    ports: [NEXT, ERROR], dynamicPorts: 'labels', fields: actionFields },
   { type: 'key', category: 'action', label: ['按键', 'Key'], action: true, description: ['按一下某个键。', 'Tap one key.'], ports: [NEXT, ERROR], fields: actionFields },
   { type: 'shortcut', category: 'action', label: ['快捷键', 'Shortcut'], action: true, description: ['同时按下多个键。', 'Press several keys together.'], ports: [NEXT, ERROR], fields: actionFields },
   { type: 'text', category: 'action', label: ['输入文本', 'Type text'], action: true, description: ['输入文本，可自动回车。', 'Type text, optionally submitting it.'], ports: [NEXT, ERROR], fields: actionFields },
-  { type: 'click', category: 'action', label: ['点击', 'Click'], action: true, description: ['在画面相对坐标点击。', 'Click at frame-normalized coordinates.'], ports: [NEXT, ERROR], fields: actionFields },
+  { type: 'click', category: 'action', label: ['点击', 'Click'], action: true, description: ['按控件名称和所在窗口或列表行定位，核对落点后点击。', 'Locate a control by label and context and verify the point before clicking.'], ports: [NEXT, ERROR], fields: actionFields },
   { type: 'move', category: 'action', label: ['移动', 'Move'], action: true, description: ['把指针移到坐标。', 'Move the pointer.'], ports: [NEXT, ERROR], fields: actionFields },
   { type: 'scroll', category: 'action', label: ['滚轮', 'Scroll'], action: true, description: ['在画面上滚动。', 'Scroll on the screen.'], ports: [NEXT, ERROR], fields: actionFields },
   { type: 'delay', category: 'action', label: ['等待', 'Delay'], action: true, description: ['固定等待一段时间。', 'Wait a fixed time.'], ports: [NEXT, ERROR], fields: actionFields },
@@ -311,13 +315,15 @@ export const NODE_CATALOG: readonly NodeTypeSpec[] = [
     ],
   },
   {
-    type: 'vision_classify', category: 'sense', label: ['画面分类', 'Vision classify'], action: false,
+    type: 'vision_classify', category: 'sense', label: ['状态判断', 'Screen state'], action: false,
     description: ['一次模型调用把画面判成 N 类之一，直接分叉。', 'Classify the screen into one of N labels with a single model call.'],
     ports: [],
     dynamicPorts: 'labels',
     fields: [
       { key: 'prompt', label: ['分类提示', 'Prompt'], kind: 'text', required: true },
-      { key: 'labels', label: ['类别', 'Labels'], kind: 'map', required: true, help: ['键名就是出口端口，值描述这一类画面。', 'Each key becomes an output port; its value describes that screen.'] },
+      { key: 'fields', label: ['同时提取字段', 'Read fields too'], kind: 'list', required: false },
+      { key: 'share', label: ['一并定位下一步控件', 'Locate the next control too'], kind: 'boolean', required: false },
+      { key: 'labels', label: ['状态', 'Labels'], kind: 'map', required: true, help: ['键名就是出口端口，值描述这一类画面。', 'Each key becomes an output port; its value describes that screen.'] },
     ],
   },
   {
@@ -331,7 +337,7 @@ export const NODE_CATALOG: readonly NodeTypeSpec[] = [
   },
   {
     type: 'locate', category: 'sense', label: ['定位元素', 'Locate'], action: false,
-    description: ['找出一个元素的位置，输出画面相对坐标。', 'Find an element and output frame-normalized coordinates.'],
+    description: ['定位唯一可用的控件。重名或被遮挡时走错误分支或暂停。', 'Find one actionable control. Ambiguous or blocked matches take the error port or pause.'],
     ports: [{ name: 'found', kind: 'branch', label: 'Found', optional: true }, { name: 'not_found', kind: 'branch', label: 'Not found', optional: true }, ERROR],
     fields: [
       { key: 'target', label: ['目标元素', 'Target'], kind: 'text', required: true },
@@ -374,7 +380,7 @@ export function nodeSpec(type: string): NodeTypeSpec | undefined {
   return BY_TYPE.get(type);
 }
 
-/** True for the eight HID action node types. */
+/** True for action nodes, including reviewed task steps. */
 export function isActionType(type: string): boolean {
   return BY_TYPE.get(type)?.action === true;
 }

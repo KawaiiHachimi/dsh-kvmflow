@@ -46,8 +46,13 @@ function fakeHost(options = {}) {
         visionCalls.push(['extract']);
         return { values: Object.fromEntries(request.fields.map(field => [field, options.extracted?.[field] ?? null])) };
       },
-      async locate() {
+      async confirmPoint(request) {
+        visionCalls.push(['confirm', request.x, request.y]);
+        return options.confirmPoint ? options.confirmPoint(request) : { confirmed: true, reason: 'on control' };
+      },
+      async locate(request) {
         visionCalls.push(['locate']);
+        if (typeof options.locate === 'function') return options.locate(request, screenOf(request));
         return options.locate ?? { found: true, x: 0.4, y: 0.6, reason: 'found the link' };
       },
     },

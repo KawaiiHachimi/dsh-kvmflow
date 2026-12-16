@@ -33,6 +33,11 @@ export function collectAssetRefs(document: FlowDocument): Set<string> {
 
 export async function snapshotRoute(store: Store, workflowId: string, expected: string): Promise<Route> {
   if (!expected.trim()) throw new Error('Strict replay requires a visible final condition.');
+  return snapshotGraph(store, workflowId, expected);
+}
+
+/** Capture a graph for an editable copy. Only snapshotRoute admits a strict trial. */
+export async function snapshotGraph(store: Store, workflowId: string, expected = ''): Promise<Route> {
   const documents = Object.create(null) as Route['documents'];
   const assets = Object.create(null) as Route['assets'];
   const visiting = new Set<string>();

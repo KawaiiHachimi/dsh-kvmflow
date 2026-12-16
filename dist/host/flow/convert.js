@@ -8,6 +8,7 @@
  * for a human as it did before.
  */
 import { normalizeFlow } from './normalize.js';
+import { preparationFor } from './preparation.js';
 /** Node ids must match `[A-Za-z][A-Za-z0-9_-]*`; v1 step ids were free text. */
 function toNodeId(raw, index, taken) {
     const base = typeof raw === 'string' ? raw.trim().replace(/[^A-Za-z0-9_-]/g, '-').replace(/^[^A-Za-z]+/, '') : '';
@@ -104,17 +105,81 @@ export function upgradeV1(input, options = {}) {
     return { document, issues, upgradedFrom: 1 };
 }
 /**
- * Build a linear graph from an ordered list of action nodes, for the recording
- * workflow generator. The generated document is a chain ending in `done`.
+ * Compile only the original actions and host-owned branches.
  * @param options - document identity and the ordered nodes.
  * @returns a normalized document.
  */
 export function linearFlow(options) {
     const taken = new Set(options.nodes.map(node => node.id));
-    const doneId = taken.has('done') ? 'flow-done' : 'done';
+    const allocate = (base) => {
+        let id = base;
+        while (taken.has(id))
+            id += '_';
+        taken.add(id);
+        return id;
+    };
+    const doneId = allocate('done');
     const nodes = {};
+    const checks = options.nodes.map(node => {
+        if (node.precondition || node.verify?.mode !== 'vision')
+            return;
+        const prep = node.guard ?? (options.prepare && !JSON.stringify(node.config).includes('{{')
+            ? preparationFor({ ...node.config, type: node.type }, node.name, node.verify.prompt ?? '') : undefined);
+        if (prep)
+            return { ...prep, id: allocate('check_' + node.id), help: allocate('review_' + node.id) };
+    });
+    const reviews = options.nodes.map(n => n.review ? allocate('confirm_' + n.id) : undefined);
+    const entry = (index) => reviews[index] ?? checks[index]?.id ?? options.nodes[index]?.id ?? doneId;
     options.nodes.forEach((node, index) => {
-        const forward = options.nodes[index + 1]?.id ?? doneId;
+        const forward = entry(index + 1);
+        const check = checks[index];
+        if (reviews[index]) {
+            nodes[reviews[index]] = {
+                type: 'human', name: '审阅步骤 / Review step',
+                config: { operatorOnly: true, message: node.review + ' · ' + node.name,
+                    options: [{ name: 'keep', label: '确认执行原步骤 / Perform recorded step' }] },
+                next: { keep: check?.id ?? node.id },
+            };
+        }
+        if (check) {
+            let ready = forward;
+            if (check.alternative) {
+                const noop = check.alternative === 'noop';
+                const accepted = noop ? allocate('noop_' + node.id) : forward;
+                if (noop)
+                    nodes[accepted] = { type: 'end', name: '无需操作 / No action needed', config: { result: 'noop' }, next: {} };
+                ready = allocate('alternative_' + node.id);
+                nodes[ready] = {
+                    type: 'human', name: '核对候选分支 / Review alternative',
+                    config: { operatorOnly: true, message: check.ready + ' · ' + node.name, options: [
+                            { name: 'accept', label: noop ? '确认无需操作 / Confirm no action needed' : '确认跳过此步 / Confirm skip' },
+                            { name: 'recheck', label: '重新检查 / Recheck' },
+                        ] },
+                    next: { accept: accepted, recheck: check.id },
+                };
+            }
+            nodes[check.id] = {
+                type: 'vision_classify', name: check.title,
+                config: {
+                    prompt: 'Identify the exact active window, object and state. Require positive evidence. Unknown for ambiguity, unrelated overlays, incomplete input or loading. ' + (check.context ?? ''),
+                    labels: { ready: check.ready, needed: check.needed }, share: true,
+                },
+                next: { ready, needed: node.id, unknown: check.help }, maxVisits: 4,
+            };
+            nodes[check.help] = {
+                type: 'human', name: '核对状态 / Check state',
+                config: { operatorOnly: true, message: '无法确定当前状态，请核对后重新检查。 / Check the current state before retrying. ' + node.name,
+                    options: [{ name: 'recheck', label: '重新检查 / Recheck' }] },
+                next: { recheck: check.id },
+            };
+        }
+        const next = checks[index + 1];
+        // An optional dialog may never appear. Permit its *positive* alternate
+        // evidence to reach the classifier, where bypass still requires an operator.
+        const verify = next?.alternative && node.verify?.mode === 'vision'
+            ? { ...node.verify, prompt: 'Require either recorded state (' + node.verify.prompt +
+                    ') or the following explicit alternative (' + next.ready + '). Never infer absence from loading or a missing control.' }
+            : node.verify;
         nodes[node.id] = {
             type: node.type,
             name: node.name,
@@ -122,7 +187,7 @@ export function linearFlow(options) {
             config: node.config,
             next: { next: forward },
             ...(node.precondition === undefined ? {} : { precondition: node.precondition }),
-            ...(node.verify === undefined ? {} : { verify: node.verify }),
+            ...(verify === undefined ? {} : { verify }),
             ...(node.retry === undefined ? {} : { retry: node.retry }),
             ...(node.maxVisits === undefined ? {} : { maxVisits: node.maxVisits }),
         };
@@ -135,8 +200,9 @@ export function linearFlow(options) {
         description: options.description,
         deviceId: options.deviceId,
         sourceRecording: options.sourceRecording,
+        inputs: options.inputs,
         bios: options.bios,
-        start: options.nodes[0]?.id ?? doneId,
+        start: entry(0),
         nodes,
     }, { fallbackId: options.id });
 }

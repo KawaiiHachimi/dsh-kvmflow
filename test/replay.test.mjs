@@ -68,6 +68,8 @@ test('replay: different positions on two simulated machines follow the same appr
     assert.equal((await promise).result, 'success');
     assert.deepEqual(state.trace.map(entry => entry.nodeId), ['inspect', 'approve', 'find', 'submit', 'verify', 'ok']);
     assert.equal(fake.sent.length, 1);
+    assert.equal(fake.visionCalls.filter(([name]) => name === 'locate').length, 1, 'fresh identical frame can reuse the candidate');
+    assert.equal(fake.visionCalls.filter(([name]) => name === 'confirm').length, 1, 'the point must still be inspected');
     const press = fake.sent[0].find(event => event[0] === 'mouse_abs' && event[1] === 1);
     assert.deepEqual(press.slice(2, 4), [x, y]);
   }

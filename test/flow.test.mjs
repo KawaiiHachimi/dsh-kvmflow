@@ -237,6 +237,7 @@ test('patch: update merges config and null removes keys or edges', () => {
 test('interpreter: vision_classify drives an N-way branch with a back edge, locate feeds click', async () => {
   const fake = fakeHost({
     screens: ['region', 'network', 'desktop'],
+    decisions: [{ action: 'choose', option: 'confirmCoordinates' }],
     classify: current => ({ label: current, reason: `looks like ${current}` }),
   });
   const { state, promise } = run(oobe(), fake, { inputs: { username: 'alice', password: 'pw' }, secretInputs: ['password'] });
@@ -756,6 +757,7 @@ function pagedHost(script) {
   let clicks = 0;
   const fake = fakeHost({
     screens: pages,
+    decisions: Array.from({ length: 4 }, () => ({ action: 'choose', option: 'confirmCoordinates' })),
     advanceOnInput: false,
     check: request => ({ passed: request.condition === `shows ${pages[index]}`, reason: `on ${pages[index]}`, raw: '' }),
     classify: (_current, request) => {
@@ -773,14 +775,15 @@ function pagedHost(script) {
   return { fake, clicks: () => clicks, goTo: next => { index = next; fake.setScreen(next); } };
 }
 
-test('self-healing: an action that did not take effect is repeated, not paused', async () => {
+test('self-healing: a repeated fixed click needs a new approval for every dispatch', async () => {
   // The first click lands during an animation and is ignored.
   const { fake, clicks } = pagedHost(n => (n === 1 ? 0 : 1));
   const { state, promise } = run(chain(), fake);
   const outcome = await promise;
   assert.equal(outcome.result, 'success');
-  assert.equal(clicks(), 4, 'one automatic repeat plus the three steps');
-  assert.equal(fake.asked.length, 0, 'the operator was never asked');
+  assert.equal(clicks(), 4, 'one approved repeat plus the three steps');
+  assert.equal(fake.asked.length, 4);
+  assert.ok(fake.asked.every(request => request.operatorOnly));
   assert.equal(state.trace[0].status, 'retried');
 });
 
@@ -792,12 +795,12 @@ test('self-healing: a screen already ahead jumps forward instead of clicking aga
   assert.equal(outcome.result, 'success');
   assert.deepEqual(state.trace.map(entry => entry.nodeId), ['a', 'c', 'done']);
   assert.equal(clicks(), 2, 'b was not clicked again');
-  assert.equal(fake.asked.length, 0);
+  assert.equal(fake.asked.length, 2);
 });
 
 test('self-healing: autoRecover false keeps the old pause, and a retry looks before acting again', async () => {
   const { fake, clicks } = pagedHost(n => (n === 1 ? 0 : 1));
-  fake.host.decide = async () => ({ action: 'abort' });
+  fake.host.decide = async req => req.operatorOnly ? { action: 'choose', option: 'confirmCoordinates' } : { action: 'abort' };
   const { promise } = run(chain({ limits: { autoRecover: false } }), fake);
   await assert.rejects(promise, error => error.name === 'AbortError');
   assert.equal(clicks(), 1);
@@ -828,7 +831,7 @@ test('secret text is not written to the trace', async () => {
 });
 
 test('click space target bypasses the view mapping', async () => {
-  const fake = fakeHost({ viewMapping: { left: 0.05, top: 0, right: 0.95, bottom: 1 } });
+  const fake = fakeHost({ decisions: [{ action: 'choose', option: 'confirmCoordinates' }, { action: 'choose', option: 'confirmCoordinates' }], viewMapping: { left: 0.05, top: 0, right: 0.95, bottom: 1 } });
   const { promise } = run({
     version: 2, name: 'c', start: 'a',
     nodes: {
@@ -846,6 +849,7 @@ test('click space target bypasses the view mapping', async () => {
 test('a failed vision call inside a verify is one failed poll, not a failed node', async () => {
   let calls = 0;
   const fake = fakeHost({
+    decisions: [{ action: 'choose', option: 'confirmCoordinates' }],
     check: () => {
       calls += 1;
       if (calls === 1) throw new Error('vision call failed: model reply hit the token limit');
@@ -861,7 +865,8 @@ test('a failed vision call inside a verify is one failed poll, not a failed node
   }, fake);
   assert.equal((await promise).result, 'success');
   assert.equal(calls, 2);
-  assert.equal(fake.asked.length, 0);
+  assert.equal(fake.asked.length, 1);
+  assert.equal(fake.asked[0].operatorOnly, true);
 });
 
 test('interpreter: run(startNode) begins mid-graph; jump decision moves to any node; human jump output routes', async () => {
@@ -875,7 +880,7 @@ test('interpreter: run(startNode) begins mid-graph; jump decision moves to any n
     },
   };
   // Starting at b skips a.
-  const fake = fakeHost({});
+  const fake = fakeHost({ decisions: [{ action: 'choose', option: 'confirmCoordinates' }, { action: 'choose', option: 'confirmCoordinates' }] });
   const { document } = normalizeFlow(doc, { fallbackId: 'wf-j' });
   const state = freshState();
   const outcome = await new Interpreter(document, fake.host, state).run('b');
@@ -889,7 +894,7 @@ test('interpreter: run(startNode) begins mid-graph; jump decision moves to any n
   // A failed node without an error port accepts jump.
   const failing = fakeHost({
     check: () => ({ passed: false, reason: 'nope', raw: '' }),
-    decisions: [{ action: 'jump', nodeId: 'done' }],
+    decisions: [{ action: 'choose', option: 'confirmCoordinates' }, { action: 'jump', nodeId: 'done' }],
     screens: ['x', 'y', 'z'],
   });
   const st2 = freshState();
@@ -944,7 +949,7 @@ test('layout saves retain manual positions and fill missing coordinates on legac
   }
 });
 
-test('Runner repairs the paused subflow, waits for its operator and jumps within that subflow', async () => {
+test('Runner copies the paused subflow to an independent candidate and waits for its operator', async () => {
   const { Runner } = await import('../dist/host/runner.js');
   const dir = mkdtempSync(join(tmpdir(), 'kvmflow-run-supervisor-'));
   const store = new Store({ dataDir: dir });
@@ -979,7 +984,11 @@ test('Runner repairs the paused subflow, waits for its operator and jumps within
     await until(() => run.repairs?.length === 1);
     assert.equal(run.repairs[0].workflowId, 'child');
     assert.equal(run.status, 'paused');
-    assert.equal((await store.loadFlow('child')).nodes.ask.name, 'Operator review');
+    assert.notEqual((await store.loadFlow('child')).nodes.ask.name, 'Operator review');
+    const candidate=await store.loadFlow(run.repairs[0].candidateId);
+    const copyId=candidate.nodes.call.config.workflow;
+    assert.notEqual(copyId,'child');
+    assert.equal((await store.loadFlow(copyId)).nodes.ask.name,'Operator review');
     assert.equal(await store.readWorkflowYaml('parent'), parentYaml);
     await assert.rejects(runner.control(run.id, 'jump', {nodeId:'parentDone'}), /unavailable at this pause/);
     await runner.control(run.id, 'jump', {nodeId:'childDone'});

@@ -83,7 +83,8 @@ Decisions:
 | | `human` (operator picks an option) | one per option |
 | | `set` (assign variables) | `next` |
 | | `end` (`success` or `failure`, optional outputs) | — |
-| Action | `key`, `shortcut`, `text`, `click`, `move`, `scroll`, `delay`, `sequence` | `next`, `error` |
+| Action | `task` (ordered actions with one outcome) | `next`, `error` or named labels, `unknown`, `error` |
+| | `key`, `shortcut`, `text`, `click`, `move`, `scroll`, `delay`, `sequence` | `next`, `error` |
 | Perception | `vision_check` | `true`, `false`, `error` |
 | | `vision_classify` (one model call for an N-way branch) | one per label, `unknown`, `error` |
 | | `vision_extract` (JSON fields into the output / a variable) | `next`, `error` |
@@ -91,10 +92,23 @@ Decisions:
 | | `image_match` | `true`, `false`, `error` |
 | | `screen_change` | `true`, `false`, `error` |
 
-Action nodes keep v1's guards as fields instead of extra nodes: an optional
-`precondition` and an optional `verify` (both are conditions with timing). A failed guard
-or a failed HID call is a node failure. This keeps a recorded workflow as compact on the
-canvas as it was in v1.
+Action nodes keep `precondition` and `verify` as fields with timing options.
+For `click` with `config.target`, use `config.context` for the window and exact
+row. Require a vision postcondition or an exact reference image. The interpreter
+checks the current target and proposed point before input. An uncertain result
+stops execution without resending the gesture. A legacy pair of `locate`
+output references retains the original selector. Other coordinate clicks and
+raw button sequences require approval in the panel for each dispatch.
+
+A `task` accepts 1–12 reviewed actions under `config.actions`. Specify a
+named target for every click or text entry. Mark intermediate clicks with
+`navigation: true`. A leading key or shortcut needs a visual `expect` when
+followed by more actions. Targeted text can set `selectAll` to `ctrl` or `meta`.
+Use a final `verify` or define `config.prompt` and `config.labels` to branch on
+one fresh state judgment. Uncertain delivery or partial execution halts the
+run. A `scroll` with `area` and `until` stops on visible evidence or after
+`maxScrolls`. A `vision_classify` node can also request `fields` and opt into
+`share` to suggest a point for a named click on the selected branch.
 
 ## Conditions and expressions
 

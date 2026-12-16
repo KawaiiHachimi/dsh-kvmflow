@@ -40,6 +40,8 @@ export type PublicDevice = Omit<DeviceRecord, 'token' | 'password'> & {
 };
 
 export interface RecordingEventRecord {
+  /** Semantic intent attached to the first event of a verified click. */
+  clickTarget?: { target: string; context?: string; navigation?: boolean };
   seq: number;
   at: number;
   event: LinkrEvent;
@@ -59,6 +61,8 @@ export interface RecordingStepRecord {
   source?: 'ai' | 'human';
   before?: string;
   after?: string;
+  /** An observation from the following stable screen, separate from the predicted effect. */
+  observed?: { text: string; shot: string };
   createdAt: number;
 }
 
@@ -272,7 +276,23 @@ export interface RunLogEntry {
   message: string;
 }
 
+export interface HotCheckpoint {
+  ai?: 'available' | 'pending';
+  guided?: boolean;
+  id: string;
+  mode: 'before' | 'verify' | 'edge';
+  port?: string;
+  candidates: Array<{ id: string; name: string; repairDigest?: string }>;
+}
+
 export interface RunAwaiting {
+  hot?: HotCheckpoint;
+  workflowId?: string;
+  analysis?: 'scheduled' | 'analyzing' | 'ready' | 'none' | 'failed';
+  analysisMessage?: string;
+  analysisAt?: number;
+  operatorOnly?: boolean;
+  evidence?: string;
   kind: 'bios_confirm' | 'failure' | 'no_signal' | 'human' | 'paused' | 'unrouted';
   message: string;
   stepIndex?: number;
@@ -317,6 +337,18 @@ export interface RunBiosState {
 }
 
 export interface RunRecord {
+  /** Panel opt-in for this instance only. Never inherited by reruns. */
+  autoHot?: boolean;
+  /** A continued debug run is never evidence of a complete strict trial. */
+  hotChanges?: Array<{
+    at: number; from: string; to: string; nodeId: string; entry: string;
+    changedNodes?: string[];
+    reviewedRepair?: boolean; automatic?: boolean; mode: HotCheckpoint['mode']; digest: string; previousDigest?: string; evidence?: string;
+  }>;
+  pauseRequested?: boolean;
+  /** Digest of the editable root at launch, for detecting stale repair requests. */
+  sourceDigest?: string;
+  disposition?: 'noop' | 'uncertain';
   observation?: ObservationStats;
   route?: {
     digest: string;
@@ -354,8 +386,8 @@ export interface RunRecord {
   visits?: number;
   visionCalls?: number;
   outputs?: Record<string, unknown>;
-  /** Workflow repairs the AI applied while the run was paused. */
-  repairs?: Array<{ at: number; workflowId?: string; nodeId?: string; summary: string; ops: unknown }>;
+  /** New repairs are separate drafts. Legacy in-place entries have no candidateId. */
+  repairs?: Array<{ at: number; workflowId?: string; nodeId?: string; summary: string; ops: unknown; candidateId?: string; changes?: import('./flow/repair.js').RepairChange[] }>;
 }
 
 export interface RunSummary {

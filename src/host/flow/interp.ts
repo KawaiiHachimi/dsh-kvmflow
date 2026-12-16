@@ -7,14 +7,16 @@
  * persistence and the pause protocol arrive through `InterpreterHost`, so the
  * whole engine is testable with a fake device and no DSH context.
  */
+import { groundClick, stillCurrent, hasPointerPress, locatorId, TargetUnavailable, type GroundingVision, type ClickTarget, type Location } from './target.js';
+import { UncertainInput } from '../device.js';
 import type { LinkrEvent } from '../linkr.js';
-import { RECHECK_MS } from '../similarity.js';
+import { RECHECK_MS, visuallySimilar } from '../similarity.js';
 import { observe, type ObservationStats } from '../observation.js';
 import { sha256 } from '../image.js';
-import type { ViewMapping } from '../view.js';
-import type { RunTraceEntry } from '../types.js';
+import { FULL_FRAME, type ViewMapping } from '../view.js';
+import type { HotCheckpoint, RunTraceEntry } from '../types.js';
 import { actionEvents, describeAction, releaseAllEvents } from './actions.js';
-import { deepRender, evaluateExpression, evaluateTruth, parseExpression, type ExprNode, type Scope } from './expr.js';
+import { deepRender, evaluateExpression, evaluateTruth, parseExpression, parseTemplate, type ExprNode, type Scope } from './expr.js';
 import { isActionType, portsForNode, type ActionConfig, type Condition, type FlowDocument, type FlowNode, type VerifySpec } from './schema.js';
 import { normalizeCondition } from './normalize.js';
 
@@ -34,19 +36,32 @@ export interface FlowFrame {
 }
 
 export interface FlowDevicePort {
+  ocrContains?(text: string, signal: AbortSignal): Promise<boolean | undefined>;
   snapshot(signal?: AbortSignal): Promise<{ data: Uint8Array }>;
   control(events: LinkrEvent[]): Promise<void>;
   viewMapping?: ViewMapping;
 }
 
-export interface FlowVisionPort {
-  check(request: { data: Uint8Array; condition: string; context?: string }): Promise<{ passed: boolean; reason: string; raw: string }>;
-  classify(request: { data: Uint8Array; labels: Record<string, string>; prompt?: string }): Promise<{ label: string; reason: string }>;
+interface StateQuery { targets?: Record<string, ClickTarget>; fields?: string[]; strict?: boolean }
+interface NextClick { nodeId: string; intent: ClickTarget }
+interface StateResult { label: string; reason: string; candidate?: Location; values?: Record<string, unknown> }
+
+export interface FlowVisionPort extends GroundingVision {
+  check(request: { data: Uint8Array; condition: string; context?: string; nextTarget?: ClickTarget }): Promise<{ passed: boolean; reason: string; raw: string; candidate?: Location }>;
+  classify(request: { data: Uint8Array; labels: Record<string, string>; prompt?: string } & StateQuery): Promise<StateResult>;
   extract(request: { data: Uint8Array; fields: string[]; prompt: string }): Promise<{ values: Record<string, unknown> }>;
-  locate(request: { data: Uint8Array; target: string; context?: string }): Promise<{ found: boolean; x?: number; y?: number; reason: string }>;
+}
+
+interface HotDecision {
+  automatic?: boolean;
+  action: 'hot';
+  document: FlowDocument;
+  entry: string;
+  mode: HotCheckpoint['mode'];
 }
 
 export type Decision =
+  | HotDecision
   | { action: 'retry' }
   | { action: 'skip' }
   | { action: 'abort' }
@@ -57,6 +72,9 @@ export type Decision =
   | { action: 'resume' };
 
 export interface DecisionRequest {
+  checkpoint?: Pick<HotCheckpoint, 'mode' | 'port'>;
+  operatorOnly?: boolean;
+  evidence?: string;
   nodeId: string;
   kind: 'failure' | 'human' | 'unrouted';
   message: string;
@@ -68,6 +86,9 @@ export interface DecisionRequest {
 }
 
 export interface InterpreterHost {
+  pauseRequested?(): boolean;
+  /** Live draft with a human panel. Never set on node probes or fixed versions. */
+  canRecheck?: boolean;
   observation?: ObservationStats;
   signal: AbortSignal;
   device: FlowDevicePort;
@@ -103,6 +124,7 @@ export interface GraphRunState {
 }
 
 export interface RunOutcome {
+  disposition?: 'noop' | 'uncertain';
   result: 'success' | 'failure';
   reason?: string;
   outputs?: Record<string, unknown>;
@@ -150,15 +172,20 @@ function maskSecrets(values: Record<string, unknown>, secretNames: readonly stri
 }
 
 export class Interpreter {
-  private readonly document: FlowDocument;
+  private document: FlowDocument;
+  private originalStep?: FlowNode;
+  private dispatch: 'none' | 'pending' | 'sent' = 'none';
   private host: InterpreterHost;
   readonly state: GraphRunState;
   private readonly depth: number;
+  private readonly locations = new Map<string, { intent: ClickTarget; candidate: Location; hash: string }>();
   private readonly secretInputs: string[];
   private readonly loops = new Map<string, number>();
   private readonly bodySets = new Map<string, Set<string>>();
   private readonly visionCache = new Map<string, { verdict: boolean; reason: string }>();
-  private readonly classifyCache = new Map<string, { label: string; reason: string }>();
+  private readonly classifyCache = new Map<string, StateResult>();
+  private lastInputAt?: number;
+  private suggested?: { nodeId: string; intent: ClickTarget; candidate: Location; hash: string };
   /** Node whose output `last` refers to: the node that ran before the current one. */
   private lastNodeId?: string;
 
@@ -169,6 +196,11 @@ export class Interpreter {
     this.depth = options.depth ?? 0;
     this.secretInputs = options.secretInputs ?? [];
     if (options.inputs !== undefined) this.state.inputs = { ...options.inputs };
+    this.indexLoops(document);
+  }
+
+  private indexLoops(document: FlowDocument) {
+    this.bodySets.clear();
     for (const node of Object.values(document.nodes)) {
       if (node.type !== 'loop') continue;
       const body: Set<string> = new Set();
@@ -183,6 +215,32 @@ export class Interpreter {
       }
       this.bodySets.set(node.id, body);
     }
+  }
+
+  private clearObservations() {
+    this.visionCache.clear();
+    this.classifyCache.clear();
+    this.suggested = undefined;
+    this.state.lastFrameHash = undefined;
+    this.lastInputAt = undefined;
+    // Preserve the locator's intent, never reuse a previously grounded point.
+    for (const located of this.locations.values()) located.hash = '';
+  }
+
+  private adopt(change: HotDecision) {
+    // The old selector still anchors point confirmation. A superseded
+    // postcondition must not be sent back to the screen verifier.
+    this.originalStep = change.automatic && change.mode === 'before' ? this.document.nodes[change.entry] : undefined;
+    this.document = change.document;
+    this.indexLoops(change.document);
+    this.clearObservations();
+  }
+
+  private async sendInput(events: LinkrEvent[]) {
+    this.dispatch = 'pending';
+    await this.host.device.control(events);
+    this.dispatch = 'sent';
+    this.lastInputAt = Date.now();
   }
 
   /** The document this interpreter walks. */
@@ -202,6 +260,7 @@ export class Interpreter {
     let current: string | undefined = startNode ?? this.document.start;
     let previous: string | undefined;
     let iterations = 0;
+    let verifyOnly = false;
     // Time spent waiting for a human does not count against the budget.
     const deadline = { at: Date.now() + this.document.limits.timeoutSec * 1000 };
     const decide = this.host.decide.bind(this.host);
@@ -225,6 +284,23 @@ export class Interpreter {
       if (node === undefined) {
         throw new Error(`node ${JSON.stringify(current)} does not exist`);
       }
+      if (!verifyOnly && this.host.pauseRequested?.()) {
+        this.state.currentNodeId = current;
+        this.state.phase = node.name || node.type;
+        await this.host.flush();
+        const decision = await this.host.decide({
+          kind: 'human', nodeId: current, operatorOnly: true, actions: ['resume', 'abort'],
+          message: '已在下一步开始前暂停。 / Paused before the next step.',
+          checkpoint: { mode: 'before' },
+        });
+        if (decision.action === 'abort') throw aborted();
+        this.clearObservations();
+        if (decision.action === 'hot') {
+          this.adopt(decision);
+          current = decision.entry;
+          continue;
+        }
+      }
       iterations += 1;
       if (iterations > this.document.limits.maxNodeVisits) {
         throw new Error(`stopped after ${this.document.limits.maxNodeVisits} node visits; raise limits.maxNodeVisits for a longer flow`);
@@ -247,7 +323,20 @@ export class Interpreter {
       await this.host.flush();
 
       const started = Date.now();
-      const outcome = await this.runWithRetries(node, previous);
+      this.dispatch = verifyOnly ? 'sent' : 'none';
+      const outcome = await this.runWithRetries(node, previous, verifyOnly);
+      if (outcome.hot) {
+        // The blocked visit did not complete. Keep the global iteration and
+        // vision budgets, but don't consume a second visit to a one-shot node.
+        this.state.visits[current]--;
+        this.bumpResult(current, { visits: visit - 1, status: 'pending' });
+        this.adopt(outcome.hot);
+        current = outcome.hot.entry;
+        verifyOnly = outcome.hot.mode === 'verify';
+        continue;
+      }
+      this.originalStep = undefined;
+      verifyOnly = false;
       const elapsed = Date.now() - started;
       this.lastNodeId = current;
 
@@ -305,7 +394,7 @@ export class Interpreter {
       nodeType: node.type,
       status: port === 'error' ? 'failed' : (outcome.retried === true ? 'retried' : 'ok'),
       port,
-      ...(outcome.jump !== undefined ? { target: outcome.jump } : node.next[port] === undefined ? {} : { target: node.next[port] }),
+      ...(outcome.interrupted ? {} : outcome.jump !== undefined ? { target: outcome.jump } : node.next[port] === undefined ? {} : { target: node.next[port] }),
       ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
       ...(outcome.before === undefined ? {} : { before: outcome.before }),
       ...(outcome.after === undefined ? {} : { after: outcome.after }),
@@ -359,11 +448,16 @@ export class Interpreter {
       const decision = await this.host.decide({
         nodeId: node.id,
         kind: 'unrouted',
+        checkpoint: outcome.port ? { mode: 'edge', port: outcome.port } : undefined,
         message,
         actions: ports.length > 0 ? ['retry', 'route', 'finish', 'abort'] : ['retry', 'finish', 'abort'],
         routes: ports,
       });
       if (decision.action === 'abort') throw aborted();
+      if (decision.action === 'hot') {
+        this.adopt(decision);
+        return { next: decision.entry };
+      }
       if (decision.action === 'finish') return { end: { result: 'success', reason: 'the operator finished the run at an unconnected port' } };
       if (decision.action === 'retry' || decision.action === 'resume') return { next: node.id };
       if (decision.action === 'route' && node.next[decision.port] !== undefined) return { next: node.next[decision.port] };
@@ -379,17 +473,58 @@ export class Interpreter {
     }
   }
 
-  private async runWithRetries(node: FlowNode, previous: string | undefined): Promise<NodeStep> {
+  private checkpoint(node: FlowNode): DecisionRequest['checkpoint'] {
+    if (this.dispatch === 'none') return { mode: 'before' };
+    if (this.dispatch === 'sent' && (node.verify?.mode === 'vision' || node.verify?.mode === 'image')) {
+      return { mode: 'verify' };
+    }
+  }
+
+  private async recheck(node: FlowNode): Promise<NodeStep> {
+    const frame = await this.capture(`node-${node.id}-recheck`);
+    const spec = node.verify!;
+    const verdict = await this.judgeSpec(spec.mode === 'vision'
+      ? { ...spec, prompt: this.visualText(spec.prompt) } : spec, frame, undefined, true);
+    if (!verdict.passed) throw new NodeFailure(node.id, `verification failed: ${verdict.reason}`, frame.rel);
+    return { port: 'next', retried: true, reason: verdict.reason, after: frame.rel };
+  }
+
+  private async runWithRetries(node: FlowNode, previous: string | undefined, verifyOnly = false): Promise<NodeStep> {
+    const started = Date.now();
     let attempt = 0;
     while (true) {
       attempt += 1;
       try {
-        const outcome = await this.runNode(node, previous, attempt);
+        const outcome = verifyOnly ? await this.recheck(node) : await this.runNode(node, previous, attempt);
         return attempt > 1 ? { ...outcome, retried: true } : outcome;
       } catch (error) {
         if ((error as Error).name === 'AbortError' || this.host.signal.aborted) throw aborted();
+        const checkpoint = this.checkpoint(node);
+        const evidence = error instanceof UncertainInput ? error.after ?? error.before :
+          error instanceof NodeFailure ? error.frame : error instanceof TargetUnavailable ? error.evidence : undefined;
+        // The device acknowledged this input, but its visible effect is unknown.
+        // Never run the action again or take an error loop from this checkpoint.
+        if (this.host.canRecheck && this.depth === 0 && checkpoint?.mode === 'verify' &&
+            (verifyOnly || (error instanceof UncertainInput ? node.type === 'click' :
+              !node.next.error && attempt > node.retry.times))) {
+          this.bumpResult(node.id, { status: 'failed' });
+          await this.host.flush();
+          const decision = await this.host.decide({
+            nodeId: node.id, kind: 'failure', operatorOnly: true, actions: ['abort'], checkpoint, evidence,
+            message: `已发送，结果待核验 / Sent, result unconfirmed · ${node.name} · ${error instanceof Error ? error.message : String(error)}`,
+          });
+          if (decision.action === 'hot' && decision.mode === 'verify') return { hot: decision };
+          throw aborted();
+        }
+        // This can include part of a physical HID sequence. Never implicitly repeat it.
+        if (error instanceof UncertainInput) {
+          this.bumpResult(node.id, { status: 'failed' });
+          this.recordVisit(node, 'error', Date.now(), Date.now() - started, { interrupted: true, reason: error.message, before: error.before, after: error.after });
+          await this.host.flush();
+          throw error;
+        }
         const message = error instanceof Error ? error.message : String(error);
-        if (!(error instanceof VisionBudgetExceeded) && attempt <= node.retry.times) {
+        if (!(error instanceof TargetUnavailable) && !(error instanceof VisionBudgetExceeded) && attempt <= node.retry.times) {
           this.host.log('warn', `node "${node.name}" attempt ${attempt} failed: ${message}; retrying`);
           if (node.retry.delayMs > 0) await this.host.sleep(node.retry.delayMs);
           await this.host.flush();
@@ -398,9 +533,20 @@ export class Interpreter {
         this.host.log('error', `node "${node.name}" failed: ${message}`);
         this.bumpResult(node.id, { status: 'failed' });
         const errorTarget = node.next.error;
-        const frame = error instanceof NodeFailure ? error.frame : undefined;
+        const frame = evidence;
         if (errorTarget !== undefined) {
           return { port: 'error', reason: message, output: { error: message }, retried: attempt > 1, ...(frame === undefined ? {} : { after: frame }) };
+        }
+        if (error instanceof TargetUnavailable) {
+          const decision = await this.host.decide({
+            nodeId: node.id, kind: 'human', operatorOnly: true, actions: ['abort'], evidence: frame,
+            message: `未点击 / No click · ${node.name} · ${message}`,
+            checkpoint: this.dispatch === 'none' ? { mode: 'before' } : undefined,
+            options: [{ name: 'relocate' }],
+          });
+          if (decision.action === 'hot') return { hot: decision };
+          if (decision.action === 'choose' && decision.option === 'relocate') continue;
+          throw aborted();
         }
         const routes = Object.keys(node.next);
         const forward = this.forwardPort(node);
@@ -409,11 +555,14 @@ export class Interpreter {
           const decision = await this.host.decide({
             nodeId: node.id,
             kind: 'failure',
+            checkpoint: error instanceof VisionBudgetExceeded ? undefined : checkpoint,
+            evidence: frame,
             message: `node "${node.name}" failed: ${message}`,
             actions: ['retry', ...(forward === undefined ? [] : ['skip']), ...(routes.length > 0 ? ['route'] : []), 'abort'],
             routes,
           });
           if (decision.action === 'abort') throw aborted();
+          if (decision.action === 'hot') return { hot: decision };
           if (decision.action === 'retry' || decision.action === 'resume') break;
           if (decision.action === 'jump') {
             if (this.document.nodes[decision.nodeId] === undefined) {
@@ -473,7 +622,18 @@ export class Interpreter {
   }
 
   private async runNode(node: FlowNode, previous: string | undefined, attempt = 1): Promise<NodeStep> {
-    const config = this.renderConfig(node);
+    // Render selectors separately so missing qualifiers cannot silently disappear.
+    if (this.suggested?.nodeId !== node.id || attempt !== 1) this.suggested = undefined;
+    if (node.type === 'task' || (node.type === 'text' && node.config.target !== undefined)) return this.runTask(node);
+    if (node.type === 'vision_classify' && (node.config.share || node.config.fields)) {
+      const prompt = this.visualText(node.config.prompt);
+      const labels = Object.fromEntries(Object.entries(node.config.labels).map(([k, v]) => [k, this.visualText(v)]));
+      if (node.config.settleMs) await this.host.sleep(Number(node.config.settleMs));
+      return this.readState(node, { ...node.config, prompt, labels }, await this.capture(`node-${node.id}`));
+    }
+    if (node.type === 'scroll' && node.config.until !== undefined) return this.scrollUntil(node);
+    const config = node.type === 'locate' || (node.type === 'click' && node.config.target !== undefined)
+      ? node.config : this.renderConfig(node);
     switch (node.type) {
       case 'key':
       case 'shortcut':
@@ -509,11 +669,14 @@ export class Interpreter {
         const decision = await this.host.decide({
           nodeId: node.id,
           kind: 'human',
+          ...(config.operatorOnly === true ? { operatorOnly: true } : {}),
+          checkpoint: config.operatorOnly && options.some(o => o.name === 'recheck') ? { mode: 'before' } : undefined,
           message: String(config.message ?? 'Confirm to continue'),
           actions: ['abort'],
           options,
         });
         if (decision.action === 'abort') throw aborted();
+        if (decision.action === 'hot') return { hot: decision };
         if (decision.action === 'jump') {
           return { port: 'next', jump: decision.nodeId, reason: `operator jumped to ${decision.nodeId}`, output: { jump: decision.nodeId } };
         }
@@ -537,11 +700,12 @@ export class Interpreter {
       }
       case 'end': {
         const outputs = (config.outputs ?? {}) as Record<string, unknown>;
-        const result = config.result === 'failure' ? 'failure' : 'success';
+        const result = config.result === 'failure' || config.result === 'uncertain' ? 'failure' : 'success';
         return {
           port: '',
           end: {
             result,
+            ...(config.result === 'noop' || config.result === 'uncertain' ? { disposition: config.result } : {}),
             ...(typeof config.reason === 'string' && config.reason !== '' ? { reason: String(config.reason) } : {}),
             ...(Object.keys(outputs).length === 0 ? {} : { outputs }),
           },
@@ -564,14 +728,7 @@ export class Interpreter {
         const settle = Number(config.settleMs ?? 0);
         if (settle > 0) await this.host.sleep(settle);
         const frame = await this.capture(`node-${node.id}`);
-        const labels = (config.labels ?? {}) as Record<string, string>;
-        const verdict = await this.visionClassify(frame, labels, typeof config.prompt === 'string' ? config.prompt : undefined);
-        return {
-          port: verdict.label,
-          reason: verdict.reason,
-          output: { label: verdict.label, reason: verdict.reason },
-          after: frame.rel,
-        };
+        return this.readState(node, config, frame);
       }
       case 'vision_extract': {
         const settle = Number(config.settleMs ?? 0);
@@ -586,13 +743,13 @@ export class Interpreter {
         return { port: 'next', output: result.values, after: frame.rel, reason: 'extracted fields from the screen' };
       }
       case 'locate': {
+        this.locations.delete(node.id);
+        const intent = this.clickIntent(config);
         const frame = await this.capture(`node-${node.id}`);
         this.takeVisionBudget();
-        const result = await this.host.vision.locate({
-          data: frame.data,
-          target: String(config.target ?? ''),
-          ...(typeof config.context === 'string' ? { context: config.context } : {}),
-        });
+        const result = await this.host.vision.locate({ data: frame.data, ...intent });
+        if (result.ambiguous) throw new TargetUnavailable(result.reason, frame.rel);
+        if (result.found) this.locations.set(node.id, { intent, candidate: result, hash: frame.hash });
         return {
           port: result.found ? 'found' : 'not_found',
           reason: result.reason,
@@ -611,12 +768,296 @@ export class Interpreter {
     }
   }
 
-  private async runAction(node: FlowNode, action: ActionConfig, config: Record<string, unknown>, previous?: string, attempt = 1): Promise<NodeStep> {
+  private visualText(source: unknown): string {
+    if (typeof source !== 'string' || !source.trim()) throw new TargetUnavailable('Missing visual instruction.');
+    const inputs = { ...this.state.inputs };
+    for (const name of this.secretInputs) delete inputs[name];
+    const scope = this.scope({ inputs });
+    const text = parseTemplate(source).parts.map(part => {
+      if (part.kind === 'text') return part.text;
+      const value = evaluateExpression(part.node, scope);
+      if (!['number', 'string', 'boolean'].includes(typeof value) || !String(value).trim()) {
+        throw new TargetUnavailable('A target, row or verification value is missing or private.');
+      }
+      return String(value);
+    }).join('').trim();
+    for (const name of this.secretInputs) {
+      const secret = this.state.inputs[name];
+      if (typeof secret === 'string' && secret && text.includes(secret)) throw new TargetUnavailable('Private visual instruction.');
+    }
+    return text;
+  }
+
+  private clickIntent(config: Record<string, unknown>): ClickTarget {
+    return {
+      target: this.visualText(config.target),
+      ...(config.context === undefined ? {} : { context: this.visualText(config.context) }),
+    };
+  }
+
+  /** A one-use location hint may only follow the ordinary, direct success edge.
+   * Do not resolve templates ahead of their node or include private values. */
+  private nextClick(node: FlowNode): NextClick | undefined {
+    const next = this.document.nodes[node.next.next];
+    if (!this.document.limits.smartWait || node.verify?.mode !== 'vision' ||
+        next?.type !== 'click' || !next.config.target || next.precondition || next.id === node.id ||
+        JSON.stringify(next.config).includes('{{')) return;
+    try { return { nodeId: next.id, intent: this.clickIntent(next.config) }; }
+    catch { return; }
+  }
+
+  private async approveLegacy(node: FlowNode, describe: string): Promise<FlowFrame> {
+    const evidence = await this.capture(`node-${node.id}-legacy`);
+    const decision = await this.host.decide({
+      nodeId: node.id, kind: 'human', operatorOnly: true, evidence: evidence.rel, actions: ['abort'],
+      options: [{ name: 'confirmCoordinates' }],
+      message: `旧坐标操作，无法确认控件。请核对画面和位置。 / Legacy input without a target. Check the screen and position. · ${node.name} · ${describe}`,
+    });
+    if (decision.action !== 'choose' || decision.option !== 'confirmCoordinates') throw aborted();
+    const fresh = await this.capture(`node-${node.id}-approved`);
+    if (!await visuallySimilar(evidence, fresh, this.host.signal)) {
+      throw new TargetUnavailable('Screen changed during approval. Confirm again.', fresh.rel);
+    }
+    return fresh;
+  }
+
+  /** A task has one outcome. Its ordered actions never enter graph-level retry/repair individually. */
+  private async runTask(node: FlowNode): Promise<NodeStep> {
+    const actions = node.type === 'text' ? [{ ...node.config, type: 'text' }]
+      : node.config.actions as Array<Record<string, unknown>>;
+    const render = (spec?: VerifySpec) => spec?.mode === 'vision' ? { ...spec, prompt: this.visualText(spec.prompt) } : spec;
+    const verify = render(node.verify);
+    const branches = node.config.labels ? {
+      labels: Object.fromEntries(Object.entries(node.config.labels).map(([key, desc]) => [key, this.visualText(desc)])),
+      prompt: this.visualText(node.config.prompt),
+    } : undefined;
+    const reserve = branches || verify?.mode === 'vision' ? 1 : 0;
+    // Resolve templates exactly once, and validate the entire step before the first physical input.
+    const plan = actions.map((raw: Record<string, unknown>) => {
+      const intent = raw.type === 'click' || raw.type === 'text' ? this.clickIntent(raw) : undefined;
+      if (raw.type === 'click') return { raw, intent, events: [] as LinkrEvent[], expect: undefined };
+      const { target, context, expect, ...fields } = raw;
+      const content = deepRender(fields, this.scope()) as ActionConfig;
+      const events: LinkrEvent[] = [];
+      if (content.type === 'text') {
+        if (typeof content.text !== 'string' || !content.text.length) throw new TargetUnavailable('Missing input value.');
+        if (raw.selectAll) events.push(...actionEvents({ type: 'shortcut', keys: [raw.selectAll === 'meta' ? 'MetaLeft' : 'ControlLeft', 'KeyA'] }));
+      }
+      events.push(...actionEvents(content));
+      return { raw, intent, events, expect: expect ? this.visualText(expect) : undefined };
+    });
+    let before: string | undefined;
+    let after: string | undefined;
+    let sent = false;
+    let relocated = false;
+    let index = 0;
+    try {
+      for (const { raw, intent, events, expect } of plan) {
+        const first = index === 0;
+        const last = ++index === plan.length;
+        const focus = raw.type === 'text';
+        this.state.phase = `${node.name || node.id} · ${index}/${plan.length} · ${raw.type}`;
+        this.host.log('info', this.state.phase);
+        await this.host.flush();
+        this.host.signal.throwIfAborted();
+        if (raw.type === 'click' || focus) {
+          const config = focus ? { target: raw.target, context: raw.context, navigation: true } : raw;
+          const click: FlowNode = { ...node, type: 'click', config, verify: undefined, precondition: first ? node.precondition : undefined };
+          const result = await this.runAction(click, { ...config, type: 'click' } as ActionConfig, config, undefined, 1, {
+            intent, intermediate: !last || focus, focus, reserve: reserve + (focus ? 1 : 0) + (plan.length - index),
+          });
+          sent = true;
+          before ??= result.before;
+          relocated ||= !!result.retried;
+          if (!focus) continue;
+          await this.confirmFocus(intent, reserve + plan.length - index);
+        } else {
+          const guard = render(node.precondition);
+          const frame = await this.observedFrame();
+          if (guard && guard.mode !== 'none' && !(await this.judgeSpec(guard, frame, undefined, true)).passed) {
+            throw new TargetUnavailable('Keyboard precondition failed.');
+          }
+          before = (await this.capture(`node-${node.id}-before`, frame, frame.hash)).rel;
+          if (guard?.mode === 'vision' && !await visuallySimilar(frame, await this.freshFrame(), this.host.signal)) {
+            throw new TargetUnavailable('Screen changed before sending keys.');
+          }
+        }
+        this.ensureVisionBudget(reserve + plan.length - index + (expect ? 1 : 0));
+        this.host.signal.throwIfAborted();
+        sent = true;
+        await this.sendInput(events);
+        this.visionCache.clear();
+        this.classifyCache.clear();
+        if (expect) {
+          const checked = await this.pollVerify({ mode: 'vision', prompt: expect }, undefined, `node-${node.id}-key`, true);
+          if (!checked.passed) {
+            after = checked.frame?.rel;
+            throw new Error('Keyboard result unconfirmed.');
+          }
+        }
+      }
+      const output = { actions: plan.map(item => item.raw.type) };
+      if (branches) {
+        const frame = await this.observedFrame();
+        const saved = await this.capture(`node-${node.id}-state`, frame, frame.hash);
+        after = saved.rel;
+        const state = await this.readState(node, branches, saved);
+        if (state.port === 'unknown' && !node.next.unknown) throw new Error('Unrecognized result. Review the screen.');
+        return { ...state, output: { ...output, ...(state.output as object) }, before, retried: relocated };
+      }
+      const result = await this.pollVerify(verify!, undefined, `node-${node.id}-after`, true);
+      after = result.frame?.rel;
+      if (!result.passed) throw new Error('Result unconfirmed. ' + result.reason);
+      return { port: 'next', output, before, after, retried: relocated, reason: result.reason };
+    } catch (error) {
+      this.host.signal.throwIfAborted();
+      if (error instanceof UncertainInput || !sent) throw error;
+      const reason = error instanceof Error ? error.message : 'Action interrupted.';
+      throw new UncertainInput(`Task stopped at ${index}/${plan.length}. Check the screen before continuing. ${reason}`,
+        before, error instanceof TargetUnavailable ? error.evidence : after);
+    }
+  }
+
+  /** Scroll only within the identified viewport. Each tick needs a fresh visible area. */
+  private async scrollUntil(node: FlowNode): Promise<NodeStep> {
+    const { until, context, area, wheelY, maxScrolls } = node.config;
+    const intent = this.clickIntent({ target: until, context });
+    const scrollArea = this.visualText(area);
+    const bounds = this.host.device.viewMapping ?? FULL_FRAME;
+    let count = 0;
+    let previous: FlowFrame | undefined;
+    let before: string | undefined;
+    try {
+      while (true) {
+        const frame = await this.observedFrame();
+        if (!count && node.precondition?.mode === 'vision' &&
+            !(await this.visionCheck(frame, this.visualText(node.precondition.prompt), undefined, true)).passed) {
+          throw new TargetUnavailable('Scroll precondition failed.');
+        }
+        this.takeVisionBudget();
+        const location = await this.host.vision.locate({ ...intent, data: frame.data, scrollArea });
+        if (location.ambiguous) throw new TargetUnavailable('Ambiguous target or scroll area.');
+        const latest = await this.freshFrame();
+        if (!await visuallySimilar(frame, latest, this.host.signal)) throw new TargetUnavailable('Scroll area moved.');
+        if (location.found) {
+          if (!(location.x > bounds.left && location.x < bounds.right && location.y > bounds.top && location.y < bounds.bottom)) {
+            throw new TargetUnavailable('Match outside the active display.');
+          }
+          const saved = await this.capture(`node-${node.id}-visible`, latest, latest.hash);
+          return { port: 'next', output: { scrolls: count }, before, after: saved.rel, reason: location.reason };
+        }
+        const point = location.scrollPoint;
+        if (!point || !(point.x > bounds.left && point.x < bounds.right && point.y > bounds.top && point.y < bounds.bottom)
+          || count >= Number(maxScrolls) || (previous && await visuallySimilar(previous, frame, this.host.signal))) {
+          throw new TargetUnavailable('No confirmed scroll area or no progress within the scroll limit.');
+        }
+        before ??= (await this.capture(`node-${node.id}-before`, frame, frame.hash)).rel;
+        previous = frame;
+        this.ensureVisionBudget();
+        this.host.signal.throwIfAborted();
+        count++;
+        await this.sendInput(actionEvents({ type: 'scroll', x: point.x, y: point.y, wheelY: Number(wheelY) }, this.host.device.viewMapping));
+        this.visionCache.clear();
+        this.classifyCache.clear();
+      }
+    } catch (error) {
+      this.host.signal.throwIfAborted();
+      if (error instanceof TargetUnavailable || !count) throw error;
+      throw new UncertainInput('Scroll interrupted. Recheck the screen.', before);
+    }
+  }
+
+  private async readState(node: FlowNode, config: Record<string, unknown>, frame: FlowFrame): Promise<NodeStep> {
+    const labels = config.labels as Record<string, string>;
+    const targets: Record<string, ClickTarget> = {};
+    if (config.share) {
+      for (const label of Object.keys(labels)) {
+        const next = this.document.nodes[node.next[label]];
+        if (next?.type !== 'click' || !next.config.target || next.precondition) continue;
+        // Only prefetch literal targets. A result-dependent template is evaluated at execution.
+        if (JSON.stringify(next.config).includes('{{')) continue;
+        targets[label] = this.clickIntent(next.config);
+      }
+    }
+    const verdict = await this.visionClassify(frame, labels, String(config.prompt), {
+      ...(Object.keys(targets).length ? { targets } : {}),
+      ...(Array.isArray(config.fields) ? { fields: config.fields as string[] } : {}),
+      ...(node.type === 'task' || config.share ? { strict: true } : {}),
+    });
+    if (verdict.candidate?.found && Object.hasOwn(targets, verdict.label)) {
+      this.suggested = { nodeId: node.next[verdict.label], intent: targets[verdict.label], candidate: verdict.candidate, hash: frame.hash };
+    }
+    return {
+      port: verdict.label, reason: verdict.reason, after: frame.rel,
+      output: { label: verdict.label, reason: verdict.reason, ...(verdict.values ? { values: verdict.values } : {}) },
+    };
+  }
+
+  private async freshFrame(): Promise<FlowFrame> {
+    const { data } = await this.host.device.snapshot(this.host.signal);
+    return { data, bytes: data.length, hash: sha256(data), rel: '' };
+  }
+
+  /** A KVM may still be displaying the last pre-click frame after the HID acknowledgement. */
+  private async confirmFocus(intent: ClickTarget, reserve: number): Promise<void> {
+    const bounds = this.host.device.viewMapping ?? FULL_FRAME;
+    let reason = 'Keyboard focus is unconfirmed.';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const frame = await this.observedFrame();
+      this.ensureVisionBudget(reserve + 1);
+      this.takeVisionBudget();
+      const field = await this.host.vision.locate({ ...intent, data: frame.data, focus: true });
+      this.host.signal.throwIfAborted();
+      if (field.ambiguous || field.composing) {
+        if (field.composing) reason = 'An input method is composing text.';
+        break;
+      }
+      const focused = field.found && field.focused && field.x > bounds.left && field.x < bounds.right &&
+        field.y > bounds.top && field.y < bounds.bottom;
+      const current = await stillCurrent(frame, () => this.freshFrame(), this.host.signal, ms => this.host.sleep(ms));
+      if (focused && current.match) return;
+      reason = focused ? 'Screen changed during focus verification.' : 'Keyboard focus is unconfirmed.';
+      if (!attempt) {
+        await this.host.sleep(350);
+        if (!focused && current.match && (await this.freshFrame()).hash === frame.hash) break;
+      }
+    }
+    throw new TargetUnavailable(reason + ' No text was sent.');
+  }
+
+  private async observedFrame(): Promise<FlowFrame> {
+    return await this.waitForStableScreen() ?? this.freshFrame();
+  }
+
+  private async runAction(node: FlowNode, action: ActionConfig, config: Record<string, unknown>, previous?: string, attempt = 1,
+    within?: { intent: ClickTarget; intermediate: boolean; focus: boolean; reserve: number }): Promise<NodeStep> {
     const verifying = node.verify !== undefined && (node.verify.mode ?? 'none') !== 'none';
     const describe = this.describeActionSafely(node, action);
+    let prior: { candidate: Location; hash: string } | undefined;
+    let intent: ClickTarget | undefined;
+    if (action.type === 'click') {
+      const ref = locatorId(node.config);
+      if (Object.hasOwn(node.config, 'target')) intent = within?.intent ?? this.clickIntent(config);
+      else if (ref && this.document.nodes[ref]?.type === 'locate') {
+        const located = this.locations.get(ref);
+        if (!located) throw new TargetUnavailable('The referenced locator has no current match.');
+        intent = located.intent;
+        if (attempt === 1) prior = located;
+      }
+    }
+    const suggestion = this.suggested;
+    this.suggested = undefined;
+    if (intent && suggestion?.nodeId === node.id && intent.target === suggestion.intent.target && intent.context === suggestion.intent.context) {
+      prior = suggestion;
+    }
+    if (intent) {
+      const render = (spec?: VerifySpec) => spec?.mode === 'vision' ? { ...spec, prompt: this.visualText(spec.prompt) } : spec;
+      node = { ...node, precondition: render(node.precondition), verify: render(node.verify) };
+    }
+    const legacy = !intent && (action.type === 'click' || (action.type === 'sequence' && hasPointerPress(action.events)));
     // A retry must not repeat an action that already worked but was slow to
     // show: look first, act only when the expected screen is not there yet.
-    if (attempt > 1 && verifying && (node.verify?.mode === 'vision' || node.verify?.mode === 'image')) {
+    if (!intent && attempt > 1 && verifying && (node.verify?.mode === 'vision' || node.verify?.mode === 'image')) {
       const frame = await this.capture(`node-${node.id}-recheck`);
       const verdict = await this.judgeSpec(node.verify as VerifySpec, frame, undefined);
       if (verdict.passed) {
@@ -624,32 +1065,98 @@ export class Interpreter {
       }
     }
     const looks = verifying || (node.precondition?.mode ?? 'none') !== 'none';
-    if (action.type !== 'delay') await this.waitForStableScreen(action.type === 'text' || action.type === 'key' ? 1000 : undefined);
-    let before: FlowFrame | undefined;
-    if (looks) before = await this.capture(`node-${node.id}-before`);
+    const stable = action.type === 'delay' ? undefined : await this.waitForStableScreen(action.type === 'text' || action.type === 'key' ? 1000 : undefined);
+    let before: FlowFrame | undefined = intent ? stable : undefined;
+    if (looks && (!intent || node.precondition?.mode === 'change')) before = await this.capture(`node-${node.id}-before`);
     if (node.precondition !== undefined && (node.precondition.mode ?? 'none') !== 'none') {
-      const verdict = await this.pollVerify(node.precondition, before, `node-${node.id}-precondition`);
+      const verdict = await this.pollVerify(node.precondition, before, `node-${node.id}-precondition`, !!intent);
       if (!verdict.passed) {
+        if (intent) throw new TargetUnavailable('Precondition failed. ' + verdict.reason, verdict.frame?.rel);
         const recovered = await this.recoverFromMismatch(node, previous, verdict.frame, 'precondition');
         if (recovered !== undefined) return recovered;
         throw new NodeFailure(node.id, `precondition failed: ${verdict.reason}`, verdict.frame?.rel);
       }
       before = verdict.frame ?? before;
     }
+    let relocated = false;
     const send = async (): Promise<void> => {
       if (action.type === 'delay') {
         await this.host.sleep(Number((config as { ms?: unknown }).ms ?? 500));
         return;
       }
+      let resolved: ActionConfig = action;
+      if (intent && action.type === 'click') {
+        let latest = before;
+        const saveLatest = async () => latest && !latest.rel ? this.capture(`node-${node.id}-target`, latest, latest.hash) : latest;
+        try {
+          const result = await groundClick<FlowFrame>({
+            navigation: config.navigation === true, requireNavigation: config.navigationOnly === true || within?.intermediate, focus: within?.focus,
+            sleep: ms => this.host.sleep(ms),
+            confirmIntent: this.originalStep ? this.clickIntent(this.originalStep.config) : undefined,
+            intent, prior: config.navigationOnly && !prior?.candidate.navigation ? undefined : prior,
+            initial: before, mapping: this.host.device.viewMapping,
+            recheck: node.precondition && node.precondition.mode !== 'none'
+              ? async frame => (await this.judgeSpec(node.precondition!, frame, undefined, true)).passed : undefined,
+            // Temporary comparison samples stay in memory. Persist the actual
+            // pre-click or last rejected frame, not all intermediate observations.
+            capture: async () => {
+              latest = await this.freshFrame();
+              return latest;
+            },
+            signal: this.host.signal, guard: () => this.host.signal.throwIfAborted(),
+            vision: {
+              locate: request => { this.takeVisionBudget(); return this.host.vision.locate(request); },
+              confirmPoint: request => { this.takeVisionBudget(); return this.host.vision.confirmPoint(request); },
+            },
+            onRetry: reason => this.host.log('warn', `Re-locating ${node.id} before input: ${reason}`),
+          });
+          before = await saveLatest();
+          relocated = result.attempts > 1;
+          resolved = { type: 'click', ...result.point, button: action.button, count: action.count };
+        } catch (error) {
+          this.host.signal.throwIfAborted();
+          const evidence = await saveLatest().catch(() => undefined);
+          throw new TargetUnavailable(error instanceof Error ? error.message : 'Unable to verify target', evidence?.rel);
+        }
+      } else if (legacy) {
+        before = await this.approveLegacy(node, describe);
+      }
+      if (within?.reserve) this.ensureVisionBudget(within.reserve);
       if (node.verify?.mode === 'vision') this.ensureVisionBudget();
-      const events = actionEvents({ ...action }, this.host.device.viewMapping);
-      if (events.length > 0) await this.host.device.control(events);
+      this.host.signal.throwIfAborted();
+      const events = actionEvents(resolved, this.host.device.viewMapping);
+      if (events.length > 0) {
+        try { await this.sendInput(events); }
+        catch (error) {
+          if (intent) throw new UncertainInput(undefined, before?.rel);
+          throw error;
+        }
+      }
     };
     await send();
+    if (intent) {
+      // Pre-input judgments cannot verify the effect of a new click.
+      this.visionCache.clear();
+      this.classifyCache.clear();
+    }
+    if (within) return { port: 'next', before: before?.rel, retried: relocated };
     if (!verifying) {
+      if (intent) {
+        const after = await this.capture(`node-${node.id}-after`).catch(() => undefined);
+        return { port: 'next', reason: 'Click sent. Result not verified by this node.', retried: relocated, before: before?.rel, after: after?.rel };
+      }
       return { port: 'next', reason: describe, ...(before === undefined ? {} : { before: before.rel }) };
     }
-    let verdict = await this.pollVerify(node.verify as VerifySpec, before, `node-${node.id}-after`);
+    if (intent) {
+      // Re-observe a slow result, but never resend a click whose effect is unknown.
+      let checked;
+      try {
+        checked = await this.pollVerify(node.verify as VerifySpec, before, `node-${node.id}-after`, true, this.nextClick(node));
+        if (checked.passed) return { port: 'next', reason: 'Target click verified. ' + checked.reason, retried: relocated, before: before?.rel, after: checked.frame?.rel };
+      } catch { this.host.signal.throwIfAborted(); }
+      throw new UncertainInput('Click sent. Result unconfirmed. Check the screen before acting again. ' + (checked?.reason ?? ''), before?.rel, checked?.frame?.rel);
+    }
+    let verdict = await this.pollVerify(node.verify as VerifySpec, before, `node-${node.id}-after`, false, this.nextClick(node));
     // Self-healing: the screen does not show what this node expected. Find out
     // where it really is before bothering the operator.
     let repeats = 0;
@@ -721,33 +1228,41 @@ export class Interpreter {
    * simply runs the budget out.
    * @param capMs - optional tighter bound for keyboard actions.
    */
-  private async waitForStableScreen(capMs?: number): Promise<void> {
+  private async waitForStableScreen(capMs?: number): Promise<FlowFrame | undefined> {
     const budget = Math.min(capMs ?? Number.POSITIVE_INFINITY, this.document.limits.actionSettleMs ?? 2000);
     if (!(budget > 0)) return;
+    const afterInput = this.lastInputAt !== undefined;
+    if (afterInput) {
+      const remaining = Math.min(500, budget / 2) - (Date.now() - this.lastInputAt!);
+      if (remaining > 0) await this.host.sleep(remaining);
+      this.lastInputAt = undefined;
+    }
     if (this.document.limits.smartWait && budget >= 300) {
       const sample = await observe({
         snapshot: signal => this.host.device.snapshot(signal), signal: this.host.signal,
         sleep: ms => this.host.sleep(ms), stats: this.host.observation,
-        waitFor: 'stable', lastPollHash: this.state.lastFrameHash, timeoutMs: budget, intervalMs: 250,
+        waitFor: 'stable', lastPollHash: afterInput ? undefined : this.state.lastFrameHash, timeoutMs: budget, intervalMs: 250,
       });
       this.state.lastFrameHash = sample.hash;
-      return;
+      return { data: sample.frame.data, bytes: sample.frame.data.length, hash: sample.hash, rel: '' };
     }
     const deadline = Date.now() + budget;
-    let previous = this.state.lastFrameHash;
+    let previous = afterInput ? undefined : this.state.lastFrameHash;
+    let latest: FlowFrame | undefined;
     while (Date.now() < deadline) {
       if (this.host.signal.aborted) throw aborted();
-      const snapshot = await this.host.device.snapshot();
-      const hash = sha256(snapshot.data);
+      latest = await this.freshFrame();
+      const hash = latest.hash;
       if (hash === previous) {
         this.state.lastFrameHash = hash;
-        return;
+        return latest;
       }
       previous = hash;
       if (Date.now() + 250 >= deadline) break;
       await this.host.sleep(250);
     }
     if (previous !== undefined) this.state.lastFrameHash = previous;
+    return latest;
   }
 
   /**
@@ -854,11 +1369,36 @@ export class Interpreter {
     const pollMs = Number(config.pollMs ?? 1000);
     const deadline = Date.now() + timeoutSec * 1000;
     let last = 'condition never evaluated';
+    // OCR can postpone a poll, never select a branch. Use it only after a real
+    // negative judgment. Fall back on errors, periodically and near timeout.
+    const ocr = this.host.device.ocrContains;
+    let hint = ocr && config.condition.kind === 'vision' && node.config.ocrHint
+      ? this.visualText(node.config.ocrHint) : undefined;
+    let skipped = 0;
+    let checked = false;
     let previous: FlowFrame | undefined;
     while (Date.now() <= deadline) {
       if (this.host.signal.aborted) throw aborted();
       let result: { passed: boolean; reason: string };
       const condition = config.condition;
+      if (hint && checked && skipped < 2 && pollMs <= 1500 &&
+          deadline - Date.now() > pollMs + 1500) {
+        const signal = AbortSignal.any([this.host.signal, AbortSignal.timeout(1200)]);
+        if (this.host.observation) this.host.observation.ocrChecks++;
+        const visible = await Promise.race([
+          ocr(hint, signal).catch(() => undefined),
+          new Promise<undefined>(resolve => signal.addEventListener('abort', () => resolve(undefined), { once: true })),
+        ]);
+        this.host.signal.throwIfAborted();
+        if (visible === undefined || signal.aborted) hint = undefined;
+        else if (!visible) {
+          skipped++;
+          if (this.host.observation) this.host.observation.ocrDeferred++;
+          await this.host.sleep(pollMs);
+          continue;
+        }
+      }
+      skipped = 0;
       if (this.document.limits.smartWait && condition.kind === 'vision') {
         if (condition.settleMs) await this.host.sleep(Math.min(condition.settleMs, Math.max(0, deadline - Date.now())));
         if (Date.now() >= deadline) break;
@@ -873,6 +1413,7 @@ export class Interpreter {
       } else {
         result = await this.evaluateCondition(node, condition, {});
       }
+      checked = true;
       last = result.reason;
       if (result.passed) return { port: 'ok', reason: result.reason, output: { waitedMs: timeoutSec * 1000 - (deadline - Date.now()) } };
       if (Date.now() + pollMs > deadline) break;
@@ -971,6 +1512,7 @@ export class Interpreter {
     } finally {
       this.state.visionCalls = childState.visionCalls;
     }
+    if (outcome.disposition === 'uncertain') throw new UncertainInput('Subflow result unconfirmed. Check the screen.');
     return {
       port: outcome.result === 'success' ? 'success' : 'failure',
       reason: outcome.reason ?? `subflow ${id} ${outcome.result}`,
@@ -983,8 +1525,8 @@ export class Interpreter {
     this.state.visionCalls += 1;
   }
 
-  private ensureVisionBudget(): void {
-    if (this.state.visionCalls >= this.document.limits.maxVisionCalls) {
+  private ensureVisionBudget(needed = 1): void {
+    if (this.state.visionCalls + needed > this.document.limits.maxVisionCalls) {
       throw new VisionBudgetExceeded(`vision budget exhausted after ${this.document.limits.maxVisionCalls} calls; raise limits.maxVisionCalls to allow more`);
     }
   }
@@ -1018,8 +1560,8 @@ export class Interpreter {
     return { data: snapshot.data, hash, bytes: snapshot.data.length, rel };
   }
 
-  private async visionCheck(frame: FlowFrame, condition: string, context: string | undefined): Promise<{ passed: boolean; reason: string }> {
-    const key = `${frame.hash}|${condition}|${context ?? ''}`;
+  private async visionCheck(frame: FlowFrame, condition: string, context: string | undefined, explicit = false, next?: NextClick): Promise<{ passed: boolean; reason: string }> {
+    const key = JSON.stringify([frame.hash, condition, context, explicit]);
     const cached = this.visionCache.get(key);
     if (cached !== undefined) {
       if (this.host.observation) this.host.observation.cacheHits++;
@@ -1027,27 +1569,32 @@ export class Interpreter {
     }
     this.takeVisionBudget();
     try {
-      const verdict = await this.host.vision.check({ data: frame.data, condition, ...(context === undefined ? {} : { context }) });
-      this.visionCache.set(key, { verdict: verdict.passed, reason: verdict.reason });
-      return { passed: verdict.passed, reason: verdict.reason };
+      const verdict = await this.host.vision.check({ data: frame.data, condition, ...(context === undefined ? {} : { context }),
+        ...(next ? { nextTarget: next.intent } : {}) });
+      const passed = verdict.passed && (!explicit || /^\s*(?:PASS|通过)[ \t]*(?:\r?\n|$)/i.test(verdict.raw));
+      if (passed && next && verdict.candidate?.found && !verdict.candidate.ambiguous && /^\s*PASS[ \t]*(?:\r?\n|$)/i.test(verdict.raw)) {
+        this.suggested = { ...next, candidate: { ...verdict.candidate, simple: false, navigation: false }, hash: frame.hash };
+      }
+      this.visionCache.set(key, { verdict: passed, reason: verdict.reason });
+      return { passed, reason: verdict.reason };
     } catch (error) {
       throw new Error(`vision check failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  private async visionClassify(frame: FlowFrame, labels: Record<string, string>, prompt: string | undefined): Promise<{ label: string; reason: string }> {
-    const key = `${frame.hash}|${JSON.stringify(labels)}|${prompt ?? ''}`;
-    const cached = this.classifyCache.get(key);
+  private async visionClassify(frame: FlowFrame, labels: Record<string, string>, prompt: string | undefined, query: StateQuery = {}): Promise<StateResult> {
+    const key = JSON.stringify([frame.hash, labels, prompt, query]);
+    const cached = query.targets || query.strict ? undefined : this.classifyCache.get(key);
     if (cached !== undefined) {
       if (this.host.observation) this.host.observation.cacheHits++;
       return cached;
     }
     this.takeVisionBudget();
     try {
-      const verdict = await this.host.vision.classify({ data: frame.data, labels, ...(prompt === undefined ? {} : { prompt }) });
+      const verdict = await this.host.vision.classify({ ...query, data: frame.data, labels, ...(prompt === undefined ? {} : { prompt }) });
       const label = Object.hasOwn(labels, verdict.label) ? verdict.label : 'unknown';
-      const value = { label, reason: verdict.reason };
-      this.classifyCache.set(key, value);
+      const value = { label, reason: verdict.reason, candidate: verdict.candidate, values: verdict.values };
+      if (!query.targets && !query.strict) this.classifyCache.set(key, value);
       return value;
     } catch (error) {
       throw new Error(`vision classify failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1061,7 +1608,7 @@ export class Interpreter {
    * @param tag - run-shot tag.
    * @returns the verdict and the last frame.
    */
-  private async pollVerify(spec: VerifySpec, before: FlowFrame | undefined, tag: string): Promise<{ passed: boolean; reason: string; frame?: FlowFrame }> {
+  private async pollVerify(spec: VerifySpec, before: FlowFrame | undefined, tag: string, explicit = false, next?: NextClick): Promise<{ passed: boolean; reason: string; frame?: FlowFrame }> {
     const mode = spec.mode ?? 'none';
     if (mode === 'none') return { passed: true, reason: 'no verification requested' };
     const settleMs = Math.max(0, spec.settleMs ?? 800);
@@ -1080,7 +1627,7 @@ export class Interpreter {
         continue;
       }
       try {
-        last = { ...(await this.judgeSpec(spec, frame, before)), frame };
+        last = { ...(await this.judgeSpec(spec, frame, before, explicit, next)), frame };
         if (!last.passed) frame.negativeAt ??= Date.now();
       } catch (error) {
         if ((error as Error).name === 'AbortError' || this.host.signal.aborted) throw aborted();
@@ -1098,7 +1645,7 @@ export class Interpreter {
     return last;
   }
 
-  private async judgeSpec(spec: VerifySpec, frame: FlowFrame, before: FlowFrame | undefined): Promise<{ passed: boolean; reason: string }> {
+  private async judgeSpec(spec: VerifySpec, frame: FlowFrame, before: FlowFrame | undefined, explicit = false, next?: NextClick): Promise<{ passed: boolean; reason: string }> {
     const mode = spec.mode ?? 'none';
     if (mode === 'change') {
       const requireChange = spec.changed ?? true;
@@ -1114,13 +1661,13 @@ export class Interpreter {
       const referenceHash = sha256(reference);
       if (referenceHash === frame.hash) return { passed: true, reason: 'screen matches the reference image' };
       const delta = Math.abs(reference.length - frame.bytes);
-      if (spec.maxByteDelta !== undefined && delta <= spec.maxByteDelta) {
+      if (!explicit && spec.maxByteDelta !== undefined && delta <= spec.maxByteDelta) {
         return { passed: true, reason: `screen is similar to the reference image (${delta} byte delta)` };
       }
       return { passed: false, reason: `screen differs from the reference image (${delta} byte delta)` };
     }
     if (mode === 'vision') {
-      const verdict = await this.visionCheck(frame, spec.prompt?.trim() || 'the screen shows progress away from the previous state', undefined);
+      const verdict = await this.visionCheck(frame, spec.prompt?.trim() || 'the screen shows progress away from the previous state', undefined, explicit, next);
       return { passed: verdict.passed, reason: verdict.reason };
     }
     return { passed: false, reason: `unsupported verification mode ${JSON.stringify(mode)}` };
@@ -1179,6 +1726,8 @@ export class Interpreter {
 
 /** What one node execution produced. */
 interface NodeStep {
+  hot?: HotDecision;
+  interrupted?: boolean;
   port?: string;
   reason?: string;
   output?: unknown;

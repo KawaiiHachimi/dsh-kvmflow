@@ -76,6 +76,7 @@ export function actionEvents(action: ActionConfig, mapping?: ViewMapping): Linkr
       return events;
     }
     case 'click': {
+      if (action.target !== undefined) throw new Error('Resolve the click target before building HID events');
       const target = point(action.x, action.y);
       return clickEvents(target.x, target.y, buttonMask(action.button), Math.max(1, action.count ?? 1));
     }
@@ -106,15 +107,19 @@ export function describeAction(action: ActionConfig): string {
     case 'text':
       return `text ${JSON.stringify(String(action.text ?? '').slice(0, 60))}`;
     case 'click':
-      return `click ${action.button ?? 'left'} (${String(action.x)}, ${String(action.y)})${action.space === 'target' ? ' target' : ''}`;
+      if (action.target !== undefined) return 'click verified control';
+      return `click ${action.button ?? 'left'} ×${action.count ?? 1} (${String(action.x)}, ${String(action.y)}) ${action.space ?? 'frame'}`;
     case 'move':
       return `move (${String(action.x)}, ${String(action.y)})`;
     case 'scroll':
       return `scroll ${action.wheelY}`;
     case 'delay':
       return `delay ${String(action.ms)}ms`;
-    case 'sequence':
-      return `sequence ${action.events.length} events`;
+    case 'sequence': {
+      const presses = action.events.filter(event => (event[0] === 'mouse_abs' || event[0] === 'mouse_rel') && event[1] > 0);
+      const preview = presses.slice(0, 4).map(e => `${e[0]} #${e[1]} (${e[2]}, ${e[3]})`);
+      return [`sequence ${action.events.length} events`, ...preview, ...(presses.length > preview.length ? ['…'] : [])].join(' · ');
+    }
     default:
       return 'action';
   }

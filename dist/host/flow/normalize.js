@@ -266,6 +266,35 @@ export function normalizeConfig(type, input, path) {
     if (spec === undefined)
         throw new Error(`unknown node type ${JSON.stringify(type)}`);
     switch (type) {
+        case 'task': {
+            const list = raw.actions;
+            if (!Array.isArray(list) || !list.length || list.length > 12)
+                throw new Error(`${path}.actions needs 1–12 reviewed actions`);
+            const actions = list.map((item, i) => {
+                const field = `${path}.actions[${i}]`;
+                if (!isRecord(item) || !isNodeType(item.type) || !['click', 'text', 'key', 'shortcut'].includes(item.type)) {
+                    throw new Error(`${field} must be a named click, focused text, key or shortcut`);
+                }
+                const config = normalizeConfig(item.type, item, field);
+                if ((item.type === 'click' || item.type === 'text') && !config.target)
+                    throw new Error(`${field} requires a target`);
+                if (i > 0 && (item.type === 'key' || item.type === 'shortcut'))
+                    throw new Error(`${field} must be the first action. Use a separate step for keyboard input after a transition.`);
+                if (i < list.length - 1) {
+                    if (item.type === 'click' && !config.navigation)
+                        throw new Error(`${field} must be reversible navigation or end the step`);
+                    if (item.type === 'text' && config.submit)
+                        throw new Error(`${field} cannot submit before the end of a step`);
+                    if (item.type === 'key' || item.type === 'shortcut')
+                        config.expect = requireText(item.expect, `${field}.expect`);
+                }
+                return { type: item.type, ...config };
+            });
+            const labels = raw.labels === undefined ? undefined : normalizeLabels(raw.labels, `${path}.labels`);
+            if (labels && ('error' in labels || 'next' in labels))
+                throw new Error('Task labels cannot use reserved ports next or error.');
+            return { actions, ...(labels ? { labels, prompt: requireText(raw.prompt, `${path}.prompt`) } : {}) };
+        }
         case 'key': {
             const repeat = clampInt(raw.repeat, 1, 1, 100);
             return {
@@ -282,22 +311,51 @@ export function normalizeConfig(type, input, path) {
             return { keys: raw.keys, holdMs: clampInt(raw.holdMs, 80, 1, 5000) };
         }
         case 'text':
+            if (raw.selectAll && raw.selectAll !== 'ctrl' && raw.selectAll !== 'meta')
+                throw new Error('selectAll must be ctrl or meta');
             return {
                 text: requireText(raw.text, `${path}.text`),
+                ...(raw.target === undefined ? {} : {
+                    target: requireText(raw.target, `${path}.target`),
+                    ...(raw.context ? { context: requireText(raw.context, `${path}.context`) } : {}),
+                    ...(raw.selectAll === 'ctrl' || raw.selectAll === 'meta' ? { selectAll: raw.selectAll } : {}),
+                }),
                 submit: asBoolean(raw.submit, false),
                 chunkSize: clampInt(raw.chunkSize, 120, 1, 2000),
             };
-        case 'click':
-            return {
-                x: coord(raw.x, `${path}.x`),
-                y: coord(raw.y, `${path}.y`),
+        case 'click': {
+            const gesture = {
                 button: raw.button === 'right' ? 'right' : raw.button === 'middle' ? 'middle' : 'left',
                 count: clampInt(raw.count, 1, 1, 10),
-                ...spaceOf(raw.space),
             };
+            // An explicitly declared selector is authoritative. Never silently fall back
+            // to old x/y left over from a patch or an incompletely edited inspector.
+            if (raw.navigationOnly === true && (!raw.target || raw.navigation !== true || gesture.button !== 'left' || gesture.count !== 1))
+                throw new Error(`${path} requires a single named reversible click`);
+            if (raw.target !== undefined)
+                return {
+                    ...gesture,
+                    ...(raw.navigationOnly === true ? { navigationOnly: true } : {}),
+                    ...(raw.navigation === true && gesture.button === 'left' && gesture.count === 1 ? { navigation: true } : {}),
+                    target: requireText(raw.target, `${path}.target`),
+                    ...(raw.context === undefined || raw.context === '' ? {} : { context: requireText(raw.context, `${path}.context`) }),
+                };
+            // Keep legacy key order stable for the JSON-based route fingerprint.
+            return { x: coord(raw.x, `${path}.x`), y: coord(raw.y, `${path}.y`), ...gesture, ...spaceOf(raw.space) };
+        }
         case 'move':
             return { x: coord(raw.x, `${path}.x`), y: coord(raw.y, `${path}.y`), ...spaceOf(raw.space) };
         case 'scroll':
+            if (raw.until !== undefined) {
+                const wheelY = clampInt(raw.wheelY, 3, -20, 20);
+                if (!wheelY)
+                    throw new Error('Scrolling to a control requires a non-zero wheelY');
+                return {
+                    until: requireText(raw.until, `${path}.until`), area: requireText(raw.area, `${path}.area`),
+                    ...(raw.context ? { context: requireText(raw.context, `${path}.context`) } : {}),
+                    wheelY, maxScrolls: clampInt(raw.maxScrolls, 4, 1, 12),
+                };
+            }
             return {
                 x: coord(raw.x ?? 0.5, `${path}.x`),
                 y: coord(raw.y ?? 0.5, `${path}.y`),
@@ -315,6 +373,7 @@ export function normalizeConfig(type, input, path) {
             return { cases: normalizeCases(raw.cases, `${path}.cases`) };
         case 'wait_until':
             return {
+                ...(typeof raw.ocrHint === 'string' && raw.ocrHint.trim() ? { ocrHint: requireText(raw.ocrHint, `${path}.ocrHint`) } : {}),
                 condition: conditionField(raw.condition, `${path}.condition`),
                 timeoutSec: Math.max(1, Math.min(3600, asNumber(raw.timeoutSec, 60))),
                 pollMs: Math.max(200, Math.min(60_000, asNumber(raw.pollMs, 1000))),
@@ -332,6 +391,7 @@ export function normalizeConfig(type, input, path) {
         }
         case 'human':
             return {
+                ...(raw.operatorOnly === true ? { operatorOnly: true } : {}),
                 message: requireText(raw.message, `${path}.message`),
                 options: normalizeOptions(raw.options, `${path}.options`),
             };
@@ -343,7 +403,7 @@ export function normalizeConfig(type, input, path) {
             };
         }
         case 'end': {
-            const result = raw.result === 'failure' ? 'failure' : 'success';
+            const result = raw.result === 'failure' || raw.result === 'noop' || raw.result === 'uncertain' ? raw.result : 'success';
             return {
                 result,
                 ...(typeof raw.reason === 'string' && raw.reason !== '' ? { reason: raw.reason } : {}),
@@ -361,6 +421,8 @@ export function normalizeConfig(type, input, path) {
             return {
                 prompt: requireText(raw.prompt, `${path}.prompt`),
                 labels: normalizeLabels(raw.labels, `${path}.labels`),
+                ...(raw.share === true ? { share: true } : {}),
+                ...(Array.isArray(raw.fields) && raw.fields.length ? { fields: raw.fields.map((f, i) => requireText(f, `${path}.fields[${i}]`)) } : {}),
                 settleMs: Math.max(0, Math.min(60_000, asNumber(raw.settleMs, 0))),
             };
         case 'vision_extract': {
@@ -474,6 +536,17 @@ function normalizeNode(id, input, collector) {
         // means the common case, "the screen must change".
         const fallback = input.verify === undefined || input.verify === null ? 'none' : 'change';
         node.verify = collector.guard(`${path}.verify`, { mode: 'none' }, () => normalizeVerify(input.verify, fallback, `${path}.verify`));
+        if (type === 'task' && node.precondition?.mode === 'change')
+            collector.fail(`${path}.precondition`, 'Use a visual condition for a task.');
+        if (type === 'scroll' && config.until && (node.verify.mode !== 'none' || (node.precondition && !['none', 'vision'].includes(node.precondition.mode)))) {
+            collector.fail(`${path}.verify`, 'Scroll until verifies visibility itself and accepts only a visual precondition.');
+        }
+        if (type === 'task' && config.labels && node.verify.mode !== 'none')
+            collector.fail(`${path}.verify`, 'Choose result branches or verification, not both.');
+        if (((type === 'task' && !config.labels) || ((type === 'click' || type === 'text') && config.target !== undefined)) &&
+            !(node.verify.mode === 'vision' || (node.verify.mode === 'image' && !node.verify.maxByteDelta))) {
+            collector.fail(`${path}.verify`, 'A task, targeted text or target click needs a vision condition or an exact reference image for its result.');
+        }
     }
     else if (input.verify !== undefined) {
         collector.fail(`${path}.verify`, `node type ${type} evaluates its own condition; verify is only for action nodes`);

@@ -5,6 +5,7 @@
  * Analysis never throws. Errors block saving a document through the agent
  * tools and block starting a run; warnings are shown and allowed.
  */
+import { hasPointerPress, locatorId } from './target.js';
 import { nodeSpec, portsForNode } from './schema.js';
 /**
  * Find structural problems in a normalized document.
@@ -18,6 +19,12 @@ export function analyzeFlow(document) {
         issues.push({ severity: 'error', path: 'start', code: 'start', message: document.start === '' ? 'no start node is set' : `start points at missing node ${JSON.stringify(document.start)}` });
     }
     for (const node of Object.values(document.nodes)) {
+        const locator = locatorId(node.config);
+        if ((node.type === 'click' && node.config.target === undefined && !(locator && document.nodes[locator]?.type === 'locate')) ||
+            (node.type === 'sequence' && hasPointerPress(node.config.events))) {
+            issues.push({ severity: 'warning', nodeId: node.id, path: `nodes.${node.id}.config`, code: 'coordinate-click',
+                message: '固定坐标需逐次确认，请改用控件定位。 / Fixed pointer input needs operator approval. Prefer a named target.' });
+        }
         const ports = portsForNode(node.type, node.config);
         const portNames = new Set(ports.map(port => port.name));
         for (const [port, target] of Object.entries(node.next)) {

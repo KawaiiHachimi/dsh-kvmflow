@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { aiRepairScope, continuation, permitsAiRepair, repairAttemptKey, supportsHot } from './flow/hot.js';
+import { UncertainInput } from './device.js';
 /**
  * The run supervisor: one active run at a time, the BIOS prelude, the pause
  * protocol, and the run record the panel reads.
@@ -7,14 +11,15 @@
  */
 import { LinkrError, keyTap, } from './linkr.js';
 import { captureFrame, observationStats, waitLocally } from './observation.js';
-import { imageFacts } from './image.js';
-import { askVision, classifyWithVision, extractWithVision, locateWithVision, parseJsonObject, verifyWithVision } from './model.js';
+import { imageFacts, sha256 } from './image.js';
+import { confirmPointWithVision, askVision, classifyWithVision, extractWithVision, locateWithVision, parseJsonObject, verifyWithVision } from './model.js';
 import { StoreError } from './store.js';
-import { analyzeFlow, hasErrors } from './flow/graph.js';
-import { isDeepStrictEqual } from 'node:util';
-import { fingerprint, isFixed, routeImage, snapshotRoute, strictDocument } from './flow/route.js';
-import { flowToYaml } from './flow/normalize.js';
-import { applyPatch, PATCH_OPS_HELP } from './flow/patch.js';
+import { analyzeFlow, hasErrors, toGraph } from './flow/graph.js';
+import { repairDigest, RunRepairs } from './repair.js';
+import { RepairIssue, sourceDigest, portableChecks } from './flow/repair.js';
+import { FlowService } from './flow/service.js';
+import { fingerprint, isFixed, routeImage, snapshotGraph, snapshotRoute, strictDocument } from './flow/route.js';
+import { applyPatch } from './flow/patch.js';
 import { Interpreter, releaseEvents } from './flow/interp.js';
 function sleep(ms, signal) {
     return new Promise((resolve, reject) => {
@@ -66,7 +71,9 @@ export class Runner {
     /** Last inputs per workflow, kept in memory so a rerun can prefill without storing secrets on disk. */
     lastInputs = new Map();
     lastRunId;
+    repairs;
     constructor(deps) {
+        this.repairs = new RunRepairs(deps.store, deps.ctx);
         this.ctx = deps.ctx;
         this.controls = deps.controls;
         this.store = deps.store;
@@ -79,6 +86,17 @@ export class Runner {
                 return runtime.run;
         }
         return undefined;
+    }
+    /** Use the executing snapshot for the run canvas, even if the draft is
+     * being edited in parallel. Layout remains independent of execution. */
+    async runGraph(runId, workflowId) {
+        const runtime = this.runtimes.get(runId);
+        if (!runtime)
+            return;
+        const document = runtime.document;
+        if (document.id !== workflowId)
+            throw new StoreError('STALE_PREVIEW', '工作流版本已切换。 / The run changed versions.');
+        return { document, graph: toGraph(document, await this.store.readLayout(workflowId)) };
     }
     async latestRun() {
         const active = this.activeRun();
@@ -120,6 +138,9 @@ export class Runner {
         const fixed = isFixed(workflowId) ? await this.store.readFixed(workflowId) : undefined;
         const route = fixed?.route ?? (options.strictReplay ? await snapshotRoute(this.store, workflowId, options.expected ?? '') : undefined);
         const document = fixed?.document ?? (route ? strictDocument(route, route.root) : await this.store.loadFlow(workflowId));
+        if (options.autoHot && (fixed || !supportsHot(document))) {
+            throw new StoreError('HOT_INCOMPATIBLE', '此工作流不支持 AI 热修复。 / AI hot repair is unavailable for this workflow.');
+        }
         if (route && (options.startNode || (document.bios && options.armBios === false))) {
             throw new StoreError('STRICT_ROUTE', 'Strict replay must start at the approved entry.');
         }
@@ -145,7 +166,8 @@ export class Runner {
         const run = {
             id: `run-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
             workflowId: document.id,
-            ...(route ? { route: { digest: fingerprint(route), expected: route.expected, fixed: !!fixed } } : {}),
+            ...(options.autoHot ? { autoHot: true } : {}),
+            ...(route ? { route: { digest: fingerprint(route), expected: route.expected, fixed: !!fixed } } : { sourceDigest: sourceDigest(document) }),
             workflowName: document.name,
             deviceId: device.id,
             status: 'starting',
@@ -183,10 +205,13 @@ export class Runner {
             ...(visionModel === undefined ? {} : { visionModel }),
             ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
             controller: new AbortController(),
-            pauseRequested: false,
             finished: false,
         };
-        const release = this.controls.acquire(device.id, 'run', () => runtime.run.status === 'paused' && !!runtime.waiter && (!route || runtime.run.awaiting?.kind === 'human'));
+        const release = this.controls.acquire(device.id, 'run', () => runtime.run.status === 'paused' && !!runtime.waiter && (!runtime.route || runtime.run.awaiting?.kind === 'human'), () => {
+            const hot = run.awaiting?.hot;
+            if (hot && (hot.ai === 'pending' || runtime.applying))
+                this.reviewPause(run.id, hot.id);
+        });
         this.lastInputs.set(document.id, { ...inputs.values });
         this.runtimes.set(run.id, runtime);
         this.lastRunId = run.id;
@@ -248,6 +273,7 @@ export class Runner {
         }
         this.log(runtime, 'info', `Operator action: ${action}${options.port === undefined ? '' : ` ${options.port}`}${options.option === undefined ? '' : ` ${options.option}`}`);
         if (action === 'abort') {
+            runtime.analysis?.abort();
             runtime.controller.abort();
             if (runtime.autoTimer !== undefined)
                 clearTimeout(runtime.autoTimer);
@@ -258,7 +284,11 @@ export class Runner {
             return runtime.run;
         }
         if (action === 'pause') {
-            runtime.pauseRequested = true;
+            const hot = runtime.run.awaiting?.hot;
+            if (hot && (hot.ai === 'pending' || runtime.applying) && runtime.waiter)
+                this.reviewPause(runId, hot.id);
+            else
+                runtime.run.pauseRequested = true;
             await this.persist(runtime);
             return runtime.run;
         }
@@ -267,7 +297,7 @@ export class Runner {
             throw new StoreError('RUN_NOT_WAITING', `run ${JSON.stringify(runId)} is not waiting for a decision`);
         }
         const awaiting = runtime.run.awaiting;
-        if (runtime.route && !(action === 'choose' && awaiting?.kind === 'human' && awaiting.options?.some(item => item.name === options.option)) &&
+        if ((runtime.route || awaiting?.operatorOnly) && !(action === 'choose' && awaiting?.kind === 'human' && awaiting.options?.some(item => item.name === options.option)) &&
             !((action === 'resume' || action === 'confirm_bios') && awaiting?.actions.includes(action))) {
             throw new StoreError('STRICT_ROUTE', 'Strict replay allows only the approved human choices, resume after pause, or abort.');
         }
@@ -275,20 +305,176 @@ export class Runner {
         if (action === 'jump' && !runtime.run.awaiting?.jumpTargets?.some(target => target.id === options.nodeId)) {
             throw new StoreError('NODE_NOT_FOUND', `jump target ${JSON.stringify(options.nodeId ?? '')} is unavailable at this pause`);
         }
+        return this.resume(runtime, decision);
+    }
+    async resume(runtime, decision) {
+        const waiter = runtime.waiter;
+        runtime.hotPreview = undefined;
         if (runtime.autoTimer !== undefined)
             clearTimeout(runtime.autoTimer);
+        runtime.analysis?.abort();
         runtime.autoTimer = undefined;
         runtime.waiter = undefined;
-        runtime.pauseRequested = false;
+        runtime.run.pauseRequested = false;
         runtime.run.awaiting = undefined;
         runtime.run.reason = undefined;
         if (runtime.run.status === 'paused') {
             runtime.run.status = 'running';
-            runtime.run.phase = 'running';
+            const next = decision.action === 'hot' ? decision.entry : runtime.run.currentNodeId;
+            runtime.run.phase = runtime.document.nodes[next ?? '']?.name || 'running';
         }
         waiter(decision);
         await this.persist(runtime);
         return runtime.run;
+    }
+    waiting(runId, pauseId) {
+        const runtime = this.runtimes.get(runId);
+        if (!pauseId || !runtime?.waiter || runtime.finished || runtime.controller.signal.aborted ||
+            runtime.run.status !== 'paused' || runtime.run.awaiting?.hot?.id !== pauseId || runtime.run.route?.fixed) {
+            throw new StoreError('STALE_PAUSE', '暂停点已失效，请刷新执行状态。 / This pause has expired. Refresh the run.');
+        }
+        return runtime;
+    }
+    reviewPause(runId, pauseId) {
+        const runtime = this.waiting(runId, pauseId);
+        if (runtime.autoTimer)
+            clearTimeout(runtime.autoTimer);
+        runtime.autoTimer = undefined;
+        runtime.analysis?.abort();
+        runtime.applying?.abort();
+        runtime.reviewing = true;
+        const pause = runtime.run.awaiting;
+        if (pause.hot?.ai === 'pending') {
+            delete pause.hot.ai;
+            pause.analysisMessage = '已取消本次 AI 热修复，等待你处理。 / AI hot repair cancelled for this pause.';
+        }
+        if (pause.analysis === 'scheduled' || pause.analysis === 'analyzing')
+            delete pause.analysis;
+        return runtime;
+    }
+    /** Only copies made for this exact pause are eligible for substitution. */
+    async editPaused(runId, pauseId) {
+        const runtime = this.reviewPause(runId, pauseId);
+        const route = runtime.route ?? await snapshotGraph(this.store, runtime.document.id);
+        if (!runtime.route && runtime.run.sourceDigest !== sourceDigest(route.documents[route.root])) {
+            throw new StoreError('CHANGED_ROUTE', '原稿已修改，请先预览已保存的版本。 / Draft changed. Preview the saved version first.');
+        }
+        this.waiting(runId, pauseId);
+        const { document } = await new FlowService(this.store).copyRoute(route, route.root, { key: route.root, document: route.documents[route.root] });
+        const draft = { id: document.id, name: document.name };
+        this.waiting(runId, pauseId).run.awaiting.hot.candidates.push(draft);
+        await this.persist(runtime);
+        return draft;
+    }
+    async saveRepair(runId, ticket) {
+        const runtime = this.runtimes.get(runId);
+        const pause = runtime?.run.awaiting?.hot;
+        const { draft, reason, changes, digest } = await this.repairs.saveCandidate(runId, ticket);
+        if (pause && runtime?.waiter && runtime.run.awaiting?.hot === pause) {
+            pause.candidates.push({ ...draft, repairDigest: digest });
+            const run = runtime.run;
+            delete run.awaiting.analysisMessage;
+            run.awaiting.analysis = 'ready';
+            (run.repairs ??= []).push({ at: Date.now(), workflowId: run.awaiting.workflowId, nodeId: run.awaiting.nodeId,
+                candidateId: draft.id, summary: reason, changes, ops: [] });
+            await this.persist(runtime);
+        }
+        return draft;
+    }
+    /** Apply the proposal already shown in the panel. Saving by itself
+     * remains inert. Never substitute a later edit for the reviewed copy. */
+    async applyRepair(runId, pauseId, proposal) {
+        const runtime = this.waiting(runId, pauseId);
+        if (!!proposal.ticket === !!proposal.workflowId || runtime.applying || runtime.run.awaiting?.hot?.ai === 'pending') {
+            throw new StoreError('INVALID_REPAIR', '请选择一个已预览的修复方案。 / Choose one reviewed repair.');
+        }
+        this.reviewPause(runId, pauseId);
+        const applying = runtime.applying = new AbortController();
+        try {
+            const id = proposal.ticket ? (await this.saveRepair(runId, proposal.ticket)).id : proposal.workflowId;
+            const pause = this.waiting(runId, pauseId).run.awaiting;
+            const expected = pause.hot.candidates.find(c => c.id === id)?.repairDigest;
+            const stale = () => new StoreError('STALE_PREVIEW', '修复稿已改变，请重新预览。 / Repair changed. Review it again.');
+            if (!expected || applying.signal.aborted)
+                throw stale();
+            const { route, entry, changes } = await this.hotPlan(runId, pauseId, id);
+            this.waiting(runId, pauseId);
+            if (applying.signal.aborted || repairDigest(route.documents[route.root], route.assets[route.root]) !== expected)
+                throw stale();
+            runtime.run.autoHot = true;
+            return this.continueHot(runtime, route, entry, changes.map(c => c.id), 'reviewed');
+        }
+        finally {
+            if (runtime.applying === applying)
+                runtime.applying = undefined;
+        }
+    }
+    async hotPlan(runId, pauseId, workflowId) {
+        const runtime = this.waiting(runId, pauseId);
+        const { run, document } = runtime;
+        const checkpoint = run.awaiting.hot;
+        if (workflowId !== document.id && !checkpoint.candidates.some(c => c.id === workflowId)) {
+            throw new StoreError('INVALID_DRAFT', '请选择本次暂停的草稿。 / Select a draft from this pause.');
+        }
+        const route = await snapshotGraph(this.store, workflowId, run.route?.expected);
+        this.waiting(runId, pauseId);
+        const before = runtime.route ? runtime.route.documents[runtime.route.root] : document;
+        const plan = continuation(before, route.documents[route.root], run, checkpoint);
+        if (runtime.route && !isDeepStrictEqual(runtime.route.assets[runtime.route.root], route.assets[route.root])) {
+            throw new StoreError('CHANGED_ROUTE', '引用图片有变化，请从头试跑。 / Images changed. Start a new trial.');
+        }
+        return { ...plan, route, digest: fingerprint(route) };
+    }
+    async previewHot(runId, pauseId, workflowId) {
+        this.reviewPause(runId, pauseId);
+        const { route, digest, ...plan } = await this.hotPlan(runId, pauseId, workflowId);
+        const ticket = randomUUID();
+        const document = route.documents[route.root];
+        const graph = toGraph(document, await this.store.readLayout(workflowId));
+        this.waiting(runId, pauseId).hotPreview = { ticket, workflowId, digest };
+        return { ...plan, ticket, workflowId, workflow: document.name, view: { document, graph } };
+    }
+    /** Panel-only, single-use approval. Do not yield between validating the
+     * exact waiter and consuming it. A concurrent abort/resume always wins. */
+    async applyHot(runId, pauseId, ticket) {
+        const runtime = this.waiting(runId, pauseId);
+        const preview = runtime.hotPreview;
+        const stale = () => new StoreError('STALE_PREVIEW', '预览已变化，请重新核对。 / Preview expired. Review the draft again.');
+        if (!preview || ticket !== preview.ticket)
+            throw stale();
+        const { route, digest, entry, changes } = await this.hotPlan(runId, pauseId, preview.workflowId);
+        this.waiting(runId, pauseId);
+        if (preview !== runtime.hotPreview || digest !== preview.digest)
+            throw stale();
+        return this.continueHot(runtime, route, entry, changes.map(c => c.id));
+    }
+    continueHot(runtime, route, entry, changedNodes, source = 'manual') {
+        const automatic = source === 'automatic';
+        const { run } = runtime;
+        const digest = fingerprint(route);
+        const pause = run.awaiting;
+        const mode = pause.hot.mode;
+        const document = strictDocument(route, route.root);
+        (run.hotChanges ??= []).push({ at: Date.now(), from: run.workflowId, to: document.id,
+            nodeId: pause.nodeId, entry, mode, digest, changedNodes, automatic, reviewedRepair: source === 'reviewed', previousDigest: run.route?.digest ?? run.sourceDigest, evidence: pause.evidence });
+        const inputs = this.rememberedInputs(run.workflowId);
+        if (inputs)
+            this.lastInputs.set(document.id, inputs);
+        run.workflowId = document.id;
+        run.workflowName = document.name;
+        if (run.route)
+            run.route.digest = digest;
+        else
+            run.sourceDigest = sourceDigest(route.documents[route.root]);
+        const steps = new Map(run.steps.map(step => [step.id, step]));
+        run.steps = initialNodes(document).map(step => {
+            const old = steps.get(step.id);
+            return old && old.type === step.type ? { ...old, name: step.name, index: step.index } : step;
+        });
+        runtime.document = document;
+        runtime.route = route;
+        this.log(runtime, 'info', `${automatic ? "AI" : "Operator"} debug continuation · ${mode} · ${pause.nodeId} → ${entry} · ${digest.slice(0, 8)}`);
+        return this.resume(runtime, { action: 'hot', document, entry, mode, automatic });
     }
     toDecision(action, options, awaiting) {
         if (awaiting?.kind === 'bios_confirm')
@@ -321,6 +507,7 @@ export class Runner {
     }
     /** Abort any live run when the plugin unloads. */
     dispose() {
+        this.repairs.dispose();
         for (const runtime of this.runtimes.values()) {
             if (runtime.autoTimer !== undefined)
                 clearTimeout(runtime.autoTimer);
@@ -368,6 +555,9 @@ export class Runner {
             else if (result.status === 'pending')
                 node.status = 'pending';
         }
+        const change = run.hotChanges?.at(-1);
+        if (change?.mode === 'verify' && state.results[change.nodeId]?.status === 'passed')
+            delete run.disposition;
         const seek = run.trace[run.trace.length - 1];
         if (seek !== undefined) {
             const node = run.steps.find(step => step.id === seek.nodeId);
@@ -377,7 +567,7 @@ export class Runner {
                 if (seek.after !== undefined)
                     node.after = seek.after;
                 if (seek.reason !== undefined)
-                    node.verify = { mode: 'vision', passed: seek.status === 'ok', reason: seek.reason };
+                    node.verify = { mode: 'vision', passed: seek.status === 'ok' || seek.status === 'retried', reason: seek.reason };
             }
         }
         run.currentStepIndex = Math.max(0, run.steps.findIndex(step => step.id === run.currentNodeId));
@@ -386,18 +576,52 @@ export class Runner {
         if (runtime.controller.signal.aborted)
             return { action: 'abort' };
         const kind = request.kind === 'human' ? 'human' : request.kind === 'unrouted' ? 'unrouted' : 'failure';
+        const manualPause = runtime.run.pauseRequested;
+        runtime.run.pauseRequested = false;
+        runtime.hotPreview = undefined;
+        runtime.reviewing = false;
         runtime.run.status = 'paused';
         runtime.run.phase = request.kind === 'human' ? 'awaiting operator' : 'awaiting intervention';
         runtime.run.reason = request.message;
         runtime.run.awaiting = {
             kind,
+            ...(flow ? { workflowId: flow.id } : {}),
+            ...(request.checkpoint && flow === runtime.document && !runtime.run.route?.fixed && supportsHot(flow)
+                ? { hot: { ...request.checkpoint, id: randomUUID(), candidates: [] } } : {}),
+            ...(request.evidence ? { evidence: request.evidence } : {}),
+            ...(request.operatorOnly ? { operatorOnly: true } : {}),
             message: request.message,
             nodeId: request.nodeId,
             actions: runtime.route ? request.actions.filter(action => ['resume', 'abort'].includes(action)) : request.actions,
-            ...(flow && !runtime.route ? { jumpTargets: Object.values(flow.nodes).map(({ id, name }) => ({ id, name })) } : {}),
+            ...(flow && !runtime.route && !request.operatorOnly ? { jumpTargets: Object.values(flow.nodes).map(({ id, name }) => ({ id, name })) } : {}),
             ...(runtime.route || request.routes === undefined || request.routes.length === 0 ? {} : { routes: request.routes }),
             ...(request.options === undefined || request.options.length === 0 ? {} : { options: request.options }),
         };
+        const pause = runtime.run.awaiting;
+        const attempted = runtime.aiAttempts;
+        const limited = !!pause.hot && attempted?.has(repairAttemptKey(runtime.document, pause)) === true;
+        const scope = pause.hot && aiRepairScope(runtime.document, pause);
+        // A business result is never editable by automatic repair. One fresh
+        // read may establish the original condition without resending input.
+        if (pause.hot?.mode === 'verify' && !scope && runtime.run.autoHot && !manualPause && !limited &&
+            (runtime.run.visionCalls ?? 0) < runtime.document.limits.maxVisionCalls) {
+            (runtime.aiAttempts ??= new Set()).add(repairAttemptKey(runtime.document, pause));
+            this.log(runtime, 'info', '正在复核原结果，不重复输入 / Rechecking without input · ' + request.nodeId);
+            runtime.run.awaiting = undefined;
+            runtime.run.status = 'running';
+            runtime.run.phase = '正在核验 / Rechecking';
+            runtime.run.reason = undefined;
+            return { action: 'hot', mode: 'verify', entry: request.nodeId, document: runtime.document };
+        }
+        if (pause.hot?.mode === 'verify')
+            runtime.run.disposition = 'uncertain';
+        if (scope) {
+            pause.hot.guided = true;
+            if (limited)
+                pause.analysisMessage = '该步骤修复后仍未通过，已停止重复尝试。请核对画面。 / AI repair limit reached for this step. Review the screen.';
+            else
+                pause.hot.ai = runtime.run.autoHot && !manualPause ? 'pending' : 'available';
+        }
         this.log(runtime, 'warn', request.message);
         await this.persist(runtime);
         const settings = await this.store.getSettings();
@@ -407,16 +631,150 @@ export class Runner {
                 return;
             }
             runtime.waiter = resolve;
-            if (!runtime.route && flow && (settings.aiAutoDecide || settings.aiAutoRepair)) {
+            const failure = request.kind === 'failure' || request.kind === 'unrouted' ||
+                (request.kind === 'human' && request.operatorOnly && request.options?.some(o => o.name === 'relocate'));
+            if (manualPause || limited || runtime.reviewing)
+                return;
+            const diagnose = flow && failure && (settings.aiAutoRepair || pause.hot?.ai === 'pending');
+            if (diagnose) {
+                pause.analysis = 'scheduled';
+                // The panel already delegated this repair. Only background diagnosis
+                // and supervision need to wait for the operator's idle timer.
+                if (pause.hot?.ai === 'pending') {
+                    void this.diagnose(runtime, resolve).catch(() => { });
+                    return;
+                }
+                pause.analysisAt = Date.now() + settings.aiDecideAfterSec * 1000;
+            }
+            if (flow && (diagnose || (!runtime.route && !request.operatorOnly && (settings.aiAutoDecide || settings.aiAutoRepair)))) {
                 runtime.autoTimer = setTimeout(() => {
                     runtime.autoTimer = undefined;
+                    if (diagnose) {
+                        void this.diagnose(runtime, resolve).catch(() => { });
+                        return;
+                    }
                     void this.autoDecide(runtime, request, flow, resolve).catch(error => {
                         this.log(runtime, 'warn', `AI 自动判断失败：${error instanceof Error ? error.message : String(error)}`);
                     });
                 }, settings.aiDecideAfterSec * 1000);
             }
-            runtime.controller.signal.addEventListener('abort', () => resolve({ action: 'abort' }), { once: true });
+            // Both control('abort') and dispose() settle runtime.waiter. Keeping a
+            // second abort listener per hot pause would retain every past waiter.
         });
+    }
+    /** Panel delegation lasts until cancelled or this run ends. */
+    async aiHot(runId, pauseId, hint) {
+        const runtime = this.waiting(runId, pauseId);
+        const pause = runtime.run.awaiting;
+        const retryWithGuidance = pause.hot?.guided && !pause.hot.ai && !!hint.trim();
+        if ((pause.hot?.ai !== 'available' && !retryWithGuidance) || !aiRepairScope(runtime.document, pause)) {
+            throw new StoreError('HOT_INCOMPATIBLE', '此暂停点需要人工审阅。 / Review this pause manually.');
+        }
+        this.reviewPause(runId, pauseId);
+        runtime.hotPreview = undefined;
+        runtime.run.autoHot = true;
+        pause.hot.ai = 'pending';
+        pause.analysis = 'scheduled';
+        delete pause.analysisMessage;
+        void this.diagnose(runtime, runtime.waiter, hint).catch(() => { });
+        return runtime.run;
+    }
+    async stopAiHot(runId, pauseId) {
+        const runtime = this.reviewPause(runId, pauseId);
+        runtime.run.autoHot = false;
+        // Stop is sticky until another explicit delegation by the operator.
+        const pause = runtime.run.awaiting;
+        if (aiRepairScope(runtime.document, pause))
+            pause.hot.ai = 'available';
+        await this.persist(runtime);
+        return runtime.run;
+    }
+    /** Manual guidance supersedes the scheduled proposal, never the operator's pause. */
+    async previewRepair(runId, hint) {
+        const runtime = this.runtimes.get(runId);
+        const hot = runtime?.run.awaiting?.hot;
+        if (hot?.ai === 'pending')
+            this.reviewPause(runId, hot.id);
+        if (runtime?.run.awaiting?.analysis) {
+            if (runtime.autoTimer)
+                clearTimeout(runtime.autoTimer);
+            runtime.autoTimer = undefined;
+            runtime.analysis?.abort();
+            delete runtime.run.awaiting.analysis;
+            delete runtime.run.awaiting.analysisMessage;
+        }
+        return this.repairs.preview(runId, hint);
+    }
+    /** Diagnosis is draft-only unless this live pause was explicitly delegated. */
+    async diagnose(runtime, waiter, hint = '') {
+        const run = runtime.run, pause = run.awaiting;
+        if (!pause || runtime.finished || runtime.waiter !== waiter || pause.analysis !== 'scheduled')
+            return;
+        const controller = runtime.analysis = new AbortController();
+        const signal = AbortSignal.any([runtime.controller.signal, controller.signal]);
+        const valid = () => !signal.aborted && runtime.waiter === waiter && run.awaiting === pause && !runtime.finished;
+        const auto = pause.hot?.ai === 'pending' ? aiRepairScope(runtime.document, pause) : undefined;
+        try {
+            if (!auto && !(await this.store.getSettings()).aiAutoRepair) {
+                if (valid())
+                    delete pause.analysis;
+                return;
+            }
+            if (!valid())
+                return;
+            if (auto)
+                (runtime.aiAttempts ??= new Set()).add(repairAttemptKey(runtime.document, pause));
+            pause.analysis = 'analyzing';
+            pause.analysisAt = Date.now();
+            const preview = await this.repairs.preview(run.id, hint, { signal, live: auto ? {
+                    mode: auto, capture: runtime.captureRepair, observation: run.observation,
+                    model: runtime.visionModel, reasoningEffort: runtime.reasoningEffort,
+                } : undefined });
+            if (!valid())
+                return;
+            if (!('ticket' in preview) || !preview.ticket) {
+                pause.analysis = 'none';
+                pause.analysisMessage = preview.reason;
+                return;
+            }
+            const { draft, digest, view } = await this.repairs.saveCandidate(run.id, preview.ticket, signal);
+            if (!valid())
+                return;
+            pause.hot?.candidates.push({ ...draft, repairDigest: digest });
+            (run.repairs ??= []).push({ at: Date.now(), workflowId: pause.workflowId, nodeId: pause.nodeId,
+                candidateId: draft.id, summary: preview.reason, changes: preview.changes, ops: [] });
+            pause.analysis = 'ready';
+            if (!auto)
+                return;
+            // Keep the original action and the exact in-memory checkpoint. Never
+            // replay an earlier preparation click for a locator-only correction.
+            const { route, changes, entry } = await this.hotPlan(run.id, pause.hot.id, draft.id);
+            if (!valid())
+                return;
+            const before = runtime.route ? runtime.route.documents[runtime.route.root] : runtime.document;
+            const after = route.documents[route.root];
+            if (repairDigest(after, route.assets[route.root]) !== digest ||
+                !permitsAiRepair(before, after, pause, view)) {
+                pause.analysisMessage = '改动超出本次授权，已另存草稿。请预览后决定是否继续。 / The edit needs approval. Review the saved draft.';
+                return;
+            }
+            await this.continueHot(runtime, route, view ? entry : pause.nodeId, changes.map(c => c.id), 'automatic');
+        }
+        catch (error) {
+            if (valid()) {
+                if (pause.analysis !== 'ready')
+                    pause.analysis = 'failed';
+                pause.analysisMessage = error instanceof RepairIssue || error instanceof StoreError ? error.message :
+                    '无法自动应用，请核对暂停点和草稿。 / Cannot apply automatically. Review the pause and draft.';
+            }
+        }
+        finally {
+            if (valid()) {
+                if (pause.hot?.ai === 'pending')
+                    delete pause.hot.ai;
+                await this.persist(runtime);
+            }
+        }
     }
     /**
      * Nobody answered a pause within the configured delay: classify the live
@@ -428,34 +786,16 @@ export class Runner {
         const settings = await this.store.getSettings();
         this.log(runtime, 'info', `等待人工超时，AI 开始分析暂停原因并${settings.aiAutoRepair ? '尝试修复工作流' : '判断下一步'}（节点 ${request.nodeId}）`);
         const supervised = await this.aiSupervise(runtime, request, flow, settings);
-        if (runtime.finished || runtime.waiter !== waiter)
+        if (runtime.finished || runtime.reviewing || runtime.waiter !== waiter)
             return;
-        let repaired = false;
-        if (settings.aiAutoRepair && supervised?.repair !== undefined) {
-            repaired = await this.applyRepair(runtime, request, flow, supervised.repair);
-            if (runtime.finished || runtime.waiter !== waiter)
-                return;
+        if (settings.aiAutoRepair && supervised?.repair) {
+            await this.saveRepairCandidate(runtime, request, flow, supervised.repair);
+            // The running graph has not changed. Do not retry or jump based on a new draft.
+            return;
         }
-        let picked = supervised?.picked;
-        if (!settings.aiAutoDecide) {
-            if (repaired && request.kind !== 'human') {
-                picked = request.actions.includes('retry') ? { decision: { action: 'retry' }, summary: '重试修复后的节点' } : this.aiFallback(request);
-            }
-            else if (!repaired) {
-                this.log(runtime, 'info', 'AI 未修改工作流，继续等待人工处理');
-                return;
-            }
-            else {
-                picked = undefined;
-            }
-        }
-        if (picked === undefined) {
-            if (repaired) {
-                this.log(runtime, 'info', 'AI 已修复并保存工作流，等待人工选择下一步');
-                await this.persist(runtime);
-                return;
-            }
-            this.log(runtime, 'warn', 'AI 无法从画面判断下一步，继续等待人工处理');
+        const picked = supervised?.picked;
+        if (!settings.aiAutoDecide || !picked) {
+            this.log(runtime, 'info', '继续等待人工处理。');
             return;
         }
         runtime.waiter = undefined;
@@ -469,63 +809,47 @@ export class Runner {
         waiter(picked.decision);
         await this.persist(runtime);
     }
-    /** Validate and apply an AI patch to the live workflow document, then persist it. */
-    async applyRepair(runtime, request, flow, repair) {
+    /** Legacy supervision may propose descriptive edits, never reroute a running graph. */
+    async saveRepairCandidate(runtime, request, flow, repair) {
+        const pending = runtime.waiter;
         try {
-            if (!Array.isArray(repair.ops) || repair.ops.length === 0 || repair.ops.length > 10) {
-                this.log(runtime, 'warn', 'AI 修复未包含有效的修改操作，已忽略');
-                return false;
-            }
-            const pending = runtime.waiter;
-            const saved = await this.store.loadFlow(flow.id);
+            const ops = repair.ops;
+            if (!ops.length || ops.length > 6 || ops.some(op => {
+                if (op.op !== 'update_node' || !Object.hasOwn(flow.nodes, op.id) ||
+                    Object.keys(op).some(k => !['op', 'id', 'name', 'verify', 'config'].includes(k)))
+                    return true;
+                const n = flow.nodes[op.id];
+                if (op.config && (n.type !== 'click' || !n.config.target ||
+                    Object.keys(op.config).some(k => k !== 'context') || typeof op.config.context !== 'string'))
+                    return true;
+                if (op.verify !== undefined) {
+                    const v = op.verify;
+                    if (n.verify?.mode !== 'vision' || !v || v.mode !== 'vision' || typeof v.prompt !== 'string' ||
+                        n.verify.prompt?.includes('{{') || Object.keys(v).some(k => !['mode', 'prompt'].includes(k)))
+                        return true;
+                    op.verify = { ...n.verify, prompt: v.prompt };
+                }
+                return JSON.stringify(op).includes('{{');
+            }))
+                throw new Error('Invalid repair');
+            const route = await snapshotGraph(this.store, runtime.run.workflowId);
+            if (!route.documents[flow.id] || sourceDigest(flow) !== sourceDigest(route.documents[flow.id]) ||
+                sourceDigest(route.documents[route.root]) !== runtime.run.sourceDigest)
+                throw new Error('Source changed');
+            const { document, issues } = applyPatch(flow, ops);
+            if (issues.length || hasErrors(analyzeFlow(document)))
+                throw new Error('Invalid graph');
             if (runtime.waiter !== pending || runtime.controller.signal.aborted)
-                return false;
-            if (!isDeepStrictEqual(flowToYaml(saved), flowToYaml(flow))) {
-                this.log(runtime, 'warn', '工作流已在运行期间被修改，保留已保存的版本');
-                return false;
-            }
-            const { document: next, issues } = applyPatch(flow, repair.ops);
-            const problems = [
-                ...issues.map(issue => `${issue.path}: ${issue.message}`),
-                ...analyzeFlow(next).filter(issue => issue.severity === 'error').map(issue => `${issue.path}: ${issue.message}`),
-            ];
-            if (problems.length > 0) {
-                this.log(runtime, 'warn', `AI 修复会使工作流失效，已忽略：${problems.slice(0, 3).join('; ')}`);
-                return false;
-            }
-            // Mutate in place so the running interpreter (which holds the same
-            // document reference) sees the repaired nodes on its next step.
-            await this.store.saveFlow(next);
-            const target = flow;
-            for (const key of Object.keys(target))
-                delete target[key];
-            Object.assign(target, next);
-            const summary = repair.reason.trim() !== '' ? repair.reason.trim().slice(0, 600) : `修改 ${repair.ops.length} 处节点配置`;
-            runtime.run.repairs = [...(runtime.run.repairs ?? []), { at: Date.now(), workflowId: flow.id, nodeId: request.nodeId, summary, ops: repair.ops }];
-            if (flow === runtime.document)
-                this.syncDocumentSteps(runtime);
-            this.log(runtime, 'info', `AI 已修复并保存工作流：${summary}`);
+                return;
+            const copy = await new FlowService(this.store).copyRoute(route, route.root, { key: flow.id, document });
+            const summary = repair.reason.trim().slice(0, 600) || '已生成修复草稿 / Repair draft created';
+            runtime.run.repairs = [...(runtime.run.repairs ?? []), { at: Date.now(), workflowId: flow.id, nodeId: request.nodeId,
+                    candidateId: copy.document.id, summary, ops }];
+            this.log(runtime, 'info', '已另存修复草稿，原流程保持暂停。');
             await this.persist(runtime);
-            return true;
         }
-        catch (error) {
-            this.log(runtime, 'warn', `AI 修复工作流失败：${error instanceof Error ? error.message : String(error)}`);
-            return false;
-        }
-    }
-    /** Keep run.steps in step with nodes added or renamed by a repair. */
-    syncDocumentSteps(runtime) {
-        const byId = new Map(runtime.run.steps.map(step => [step.id, step]));
-        for (const node of Object.values(runtime.document.nodes)) {
-            const existing = byId.get(node.id);
-            if (existing !== undefined) {
-                existing.name = node.name;
-                existing.type = node.type;
-                continue;
-            }
-            const step = { index: runtime.run.steps.length, id: node.id, name: node.name, type: node.type, status: 'pending', attempts: 0 };
-            runtime.run.steps.push(step);
-            byId.set(node.id, step);
+        catch {
+            this.log(runtime, 'warn', '修复方案未通过校验或原图已变化，未应用修复。');
         }
     }
     async aiSupervise(runtime, request, document, settings) {
@@ -626,9 +950,8 @@ export class Runner {
                         ? 'Also pick which screen label matches the CURRENT screenshot so the run can continue; return "unknown" when none matches.'
                         : 'Screen labels are for context only.',
                     'Reply with only a JSON object: {"label": "<candidate key or unknown>", "reason": "<short>", "repair": null | {"reason": "<what you fixed and why>", "ops": [<patch ops>]}}',
-                    'Repair rules: only fix the root cause so this step/next run succeeds (e.g. correct a verify/precondition prompt that names the wrong UI text, fix a wrong coordinate, add/adjust a verify, raise retry/timeoutSec, connect or redirect a next/error port, add a skip/continue node after node). Use 1-6 ops. Never put secrets or literal passwords in ops. Return repair: null if the workflow needs no change.',
-                    'Patch ops (JSON arrays of these objects):',
-                    PATCH_OPS_HELP,
+                    portableChecks,
+                    'Only suggest update_node ops for a separate candidate draft. Each op has id and one of name, verify:{mode:"vision",prompt:"..."}, or config:{context:"..."}. Do not change the action, identity, variables, permissions, route or retry policy. No secrets or templates. Return null for repair if a safe edit is not possible.',
                     '',
                     'Screen labels (for label field):',
                     ...Object.entries(limited).map(([key, text]) => `- ${key}: ${text}`),
@@ -713,6 +1036,18 @@ export class Runner {
             results: {},
         };
         const host = this.buildHost(runtime, state);
+        host.canRecheck = !run.route?.fixed && supportsHot(document);
+        if (host.canRecheck)
+            runtime.captureRepair = async (signal) => {
+                signal.throwIfAborted();
+                if (state.visionCalls >= document.limits.maxVisionCalls) {
+                    throw new StoreError('VISION_BUDGET', '本次视觉调用已达上限。 / Vision budget exhausted.');
+                }
+                const frame = await host.device.snapshot(signal);
+                signal.throwIfAborted();
+                run.visionCalls = ++state.visionCalls;
+                return frame.data;
+            };
         try {
             run.startedAt = Date.now();
             if (!(document.bios !== undefined && options.armBios !== false)) {
@@ -753,6 +1088,8 @@ export class Runner {
             }
             this.syncState(runtime, state);
             run.status = outcome.result === 'success' ? 'succeeded' : 'failed';
+            if (outcome.disposition)
+                run.disposition = outcome.disposition;
             run.phase = outcome.result === 'success' ? 'done' : 'failed';
             run.reason = outcome.reason;
             run.outputs = outcome.outputs;
@@ -772,6 +1109,8 @@ export class Runner {
             else {
                 run.status = 'failed';
                 run.phase = 'failed';
+                if (error instanceof UncertainInput)
+                    run.disposition = 'uncertain';
                 run.reason = describeError(error);
                 run.endedAt = Date.now();
                 this.log(runtime, 'error', `Run failed: ${run.reason}`);
@@ -787,6 +1126,7 @@ export class Runner {
                 // best effort
             }
             runtime.route = undefined;
+            runtime.captureRepair = undefined;
             runtime.finished = true;
             runtime.waiter = undefined;
             this.lastRunId = run.id;
@@ -796,10 +1136,23 @@ export class Runner {
         const device = runtime.device;
         const client = this.clientFor(device);
         const runId = runtime.run.id;
+        // Locating depends only on pixels and the intent. Reuse an answer for a
+        // byte-identical frame (for example a scroll loop or a retried node);
+        // every click still goes through its own motion and point checks.
+        const locateCache = new Map();
         return {
             signal: runtime.controller.signal,
             observation: runtime.run.observation,
             device: {
+                ...(client.readText ? {
+                    ocrContains: async (hint, signal) => {
+                        const supported = (await client.capabilities?.())?.ocr;
+                        if (!supported || signal.aborted)
+                            return undefined;
+                        const text = await client.readText(signal);
+                        return text.trim() ? text.includes(hint) : undefined;
+                    },
+                } : {}),
                 snapshot: signal => captureFrame(runtime.run.observation, () => client.snapshot(signal ?? runtime.controller.signal)),
                 control: async (events) => {
                     if (events.length > 0)
@@ -811,6 +1164,7 @@ export class Runner {
                 check: async (request) => verifyWithVision(this.ctx, {
                     data: request.data,
                     condition: request.condition,
+                    nextTarget: request.nextTarget,
                     ...(request.context === undefined ? {} : { context: request.context }),
                     ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
                     ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
@@ -818,6 +1172,7 @@ export class Runner {
                     observation: runtime.run.observation,
                 }),
                 classify: async (request) => classifyWithVision(this.ctx, {
+                    targets: request.targets, fields: request.fields, strict: request.strict,
                     data: request.data,
                     labels: request.labels,
                     ...(request.prompt === undefined ? {} : { prompt: request.prompt }),
@@ -835,15 +1190,41 @@ export class Runner {
                     signal: runtime.controller.signal,
                     observation: runtime.run.observation,
                 }),
-                locate: async (request) => locateWithVision(this.ctx, {
-                    data: request.data,
-                    target: request.target,
-                    ...(request.context === undefined ? {} : { context: request.context }),
-                    ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
-                    ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
-                    signal: runtime.controller.signal,
-                    observation: runtime.run.observation,
+                confirmPoint: request => confirmPointWithVision(this.ctx, {
+                    ...request, model: runtime.visionModel, reasoningEffort: runtime.reasoningEffort,
+                    signal: runtime.controller.signal, observation: runtime.run.observation,
                 }),
+                locate: async (request) => {
+                    const key = `${sha256(request.data)}|${JSON.stringify([
+                        request.target, request.context ?? '', request.navigation === true, request.focus === true,
+                        request.scrollArea ?? '', request.correction ?? '',
+                    ])}`;
+                    const cached = locateCache.get(key);
+                    if (cached !== undefined)
+                        return cached;
+                    const located = await locateWithVision(this.ctx, {
+                        correction: request.correction, navigation: request.navigation, focus: request.focus, scrollArea: request.scrollArea,
+                        data: request.data,
+                        target: request.target,
+                        ...(request.context === undefined ? {} : { context: request.context }),
+                        ...(runtime.visionModel === undefined ? {} : { model: runtime.visionModel }),
+                        ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
+                        signal: runtime.controller.signal,
+                        observation: runtime.run.observation,
+                    });
+                    // Only a positive location is memoized. Negative/ambiguous answers
+                    // may be repeated after an operator repairs the workflow or its
+                    // conditions on the same frame, where a fresh look is expected.
+                    if (located.found && !located.ambiguous) {
+                        if (locateCache.size >= 64) {
+                            const oldest = locateCache.keys().next().value;
+                            if (oldest !== undefined)
+                                locateCache.delete(oldest);
+                        }
+                        locateCache.set(key, located);
+                    }
+                    return located;
+                },
             },
             saveShot: async (tag, data) => {
                 const rel = await this.store.saveRunShot(runId, data, tag);
@@ -858,6 +1239,7 @@ export class Runner {
                 this.syncState(runtime, state);
                 await this.persist(runtime);
             },
+            pauseRequested: () => !!runtime.run.pauseRequested,
             decide: (request, flow) => this.requestDecision(runtime, request, flow),
             sleep: ms => waitLocally(runtime.run.observation, () => sleep(ms, runtime.controller.signal)),
             releaseAll: async () => {
@@ -936,13 +1318,14 @@ export class Runner {
             ...(testModel === undefined ? {} : { visionModel: testModel }),
             ...(testEffort === undefined ? {} : { reasoningEffort: testEffort }),
             controller,
-            pauseRequested: false,
             finished: false,
         };
         const host = this.buildHost(runtime, state);
         // A single-node test must never block the caller on a human decision.
         const decider = host.decide;
         host.decide = async (request) => {
+            if (request.operatorOnly)
+                throw new Error(request.message);
             this.log(runtime, 'warn', `node test paused: ${request.message}`);
             return { action: 'finish' };
         };
@@ -952,8 +1335,20 @@ export class Runner {
         const started = Date.now();
         let outcome;
         const release = this.controls.acquire(device.id, 'test');
+        let entry;
         try {
             outcome = await interpreter.run();
+            entry = state.trace.find(item => item.nodeId === nodeId);
+            // The synthetic end always succeeds, even when the tested node took its error port.
+            runtime.run.status = outcome.result === 'success' && entry?.status !== 'failed' ? 'succeeded' : 'failed';
+            runtime.run.reason = entry?.reason ?? outcome.reason;
+        }
+        catch (error) {
+            if (error instanceof UncertainInput)
+                runtime.run.disposition = 'uncertain';
+            runtime.run.status = isAbort(error) ? 'aborted' : 'failed';
+            runtime.run.reason = describeError(error);
+            throw error;
         }
         finally {
             host.decide = decider;
@@ -967,8 +1362,12 @@ export class Runner {
             finally {
                 release();
             }
+            this.syncState(runtime, state);
+            runtime.run.currentNodeId = nodeId;
+            runtime.run.phase = `test ${nodeId}`;
+            runtime.run.endedAt = Date.now();
+            await this.persist(runtime);
         }
-        const entry = state.trace.find(item => item.nodeId === nodeId);
         return {
             nodeId,
             ...(entry?.port === undefined ? {} : { port: entry.port }),
@@ -1011,7 +1410,7 @@ export class Runner {
             while (Date.now() - started < timeoutSec * 1000) {
                 if (runtime.controller.signal.aborted)
                     throw Object.assign(new Error('aborted'), { name: 'AbortError' });
-                if (runtime.pauseRequested) {
+                if (runtime.run.pauseRequested) {
                     await this.pauseForOperator(runtime);
                     if (runtime.controller.signal.aborted)
                         return false;
@@ -1082,7 +1481,8 @@ export class Runner {
                 await this.persist(runtime);
                 const decision = await new Promise(resolve => {
                     runtime.waiter = resolve;
-                    runtime.controller.signal.addEventListener('abort', () => resolve({ action: 'abort' }), { once: true });
+                    // Both control('abort') and dispose() settle runtime.waiter. Keeping a
+                    // second abort listener per hot pause would retain every past waiter.
                 });
                 runtime.run.awaiting = undefined;
                 runtime.waiter = undefined;
@@ -1096,7 +1496,7 @@ export class Runner {
         }
     }
     async pauseForOperator(runtime) {
-        runtime.pauseRequested = false;
+        runtime.run.pauseRequested = false;
         const decision = await this.requestDecision(runtime, {
             nodeId: runtime.run.currentNodeId ?? '',
             kind: 'failure',
