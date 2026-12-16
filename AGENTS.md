@@ -10,16 +10,19 @@ KVMFlow 是 DSH 原生插件，通过 IP-KVM 的视频和 HID 控制真实计算
 2. **让示范能产出固定路线（已实现基础能力，待真机验收）。** 从有效操作提炼关键步骤，审阅工作流草稿，验证通过后固定版本。预期结果需有新鲜证据。严格回放只走已批准的分支，修复另存候选版本。
 3. **降低重复观察成本（已实现基础能力，待真机验收）。** 先测截图、发给模型的图、视觉调用和耗时。让 Host 做有上限的等待与变化检测，模型只在关键点判断。以多设备回归验证改进。
 
+4. **按关键步骤编排（已实现基础能力，待真机验收）。** `task` 只执行已审阅的动作。一次观察可服务状态判断、字段读取和相邻目标候选。录制默认提供摘要，仅按需查看原始证据。回归见 `test/keyframes.test.mjs`。
+
 ## 架构边界
 
 | 修改内容 | 入口与责任 |
 | --- | --- |
 | 插件装配与外部接口 | `src/host/index.ts` 组装服务。`rpc.ts` 和 `tools.ts` 分别适配面板与 DSH 工具，共享业务规则。涉及 Agent 行为时检查工具说明、Host 提示、智能录制提示和面板生成提示是否一致。 |
-| 物理设备 | `control.ts` 管同一设备的控制权，`linkr.ts` 管设备通信和限流，`session.ts` 管 Web 会话，`view.ts` 管画面与目标坐标换算。录制的 `mouse_abs` 已是目标坐标，禁止二次转换。 |
-| 录制 | `recorder.ts` 记录事件和截图，`smart.ts` 协调目标、进度、阻塞与接管。人工与 AI 复用录制基础设施。`review.ts` 生成审阅范围，保留原始证据和事件序号。 |
+| 物理设备 | `device.ts` 定义通用设备接口，`control.ts` 管同一设备的控制权。Linkr 使用 `linkr.ts` 和 `session.ts`，GLKVM 使用 `gl-transport.ts`、`glkvm.ts` 和 `gl-video.ts`。`view.ts` 管画面与目标坐标换算。录制的 `mouse_abs` 已是目标坐标，禁止二次转换。 |
+| 录制 | `recorder.ts` 记录事件和截图，`smart.ts` 协调目标、进度、阻塞与接管。人工与 AI 复用录制基础设施。面板内的 `panel-agent.ts` 复用受限工具，只能根据审阅后的证据生成草稿，不能自动试跑。`review.ts` 生成审阅范围，保留原始证据和事件序号。 |
 | 工作流 | `src/host/flow/` 负责 v2 图、校验、组合和解释。复用现有节点与 `FlowService`。`flow/route.ts` 固定严格试跑的图和静态依赖。固定版本禁止回退读取可编辑稿。解释器只经 `InterpreterHost` 接触外部能力，DSH、设备、暂停与持久化由 `runner.ts` 等适配。 |
-| 观察与存储 | `image.ts` 提供本地画面信息，`observation.ts` 负责有界本地采样及任务用量统计，`similarity.ts` 和 `jpeg-worker.ts` 只为调度与附图去重提供像素比较，`model.ts` 封装视觉模型。`types.ts` 和 `store.ts` 定义和存取历史数据。兼容已保存的工作流、录制、ID、端口、连线及独立布局文件。 |
-| 面板 | `src/client/app.ts` 和 `src/client/flow/` 展示状态并发出请求。设备互斥、敏感数据处理、执行策略和成功判定放在 Host。新增界面文案保持中英文一致。 |
+| 点击定位 | `flow/target.ts` 供智能录制和工作流共享。先按 `target` 和 `context` 找唯一目标，默认用 `point-worker.ts` 标记候选点供模型复核。仅显式导航、模型确认控件独立且可逆、首次定位后画面字节一致时可略过二次复核。只在发送前纠偏。旧坐标及原始按下序列逐次由操作者确认。回归见 `test/target.test.mjs`。 |
+| 观察与存储 | `image.ts` 提供本地画面信息，`observation.ts` 负责有界本地采样及任务用量统计，`similarity.ts` 和 `jpeg-worker.ts` 为重新观察和附图去重提供像素比较，不能判定控件身份和任务成功。`model.ts` 封装视觉模型。`types.ts` 和 `store.ts` 定义和存取历史数据。兼容已保存的工作流、录制、ID、端口、连线及独立布局文件。 |
+| 面板 | `src/client/app.ts` 和 `src/client/flow/` 展示状态并发出请求。`src/shared/hardware.ts` 定义各驱动的可用能力，`src/client/preview.ts` 统一实时页和执行页的预览策略。设备互斥、敏感数据处理、执行策略和成功判定放在 Host。新增界面文案保持中英文一致。 |
 
 ## 执行与数据约束
 
@@ -31,5 +34,5 @@ KVMFlow 是 DSH 原生插件，通过 IP-KVM 的视频和 HID 控制真实计算
 ## 验证和交付
 
 - 从 `src/` 修改实现。仓库跟踪 `dist/`，由构建产出，勿手改。运行 `npm run check` 和 `npm test`，后者先构建再测试。用 `git diff` 检查生成物及无关变化。
-- 解释器测试复用 `test/support/flow-harness.mjs`。构建后可单跑 `node --test test/replay.test.mjs`。智能等待、缓存与模型用量见 `test/observation.test.mjs`。压缩噪声和小范围变化见 `test/similarity.test.mjs`。控制权与隐私用 `test/control.test.mjs` 覆盖。录制、Host 和界面分别看 `test/smart.test.mjs`、`test/host-route.test.mjs` 和 `test/ui.test.mjs`。
+- 解释器测试复用 `test/support/flow-harness.mjs`。构建后可单跑 `node --test test/replay.test.mjs`。智能等待、缓存与模型用量见 `test/observation.test.mjs`。压缩噪声和小范围变化见 `test/similarity.test.mjs`。GLKVM 驱动与设备切换见 `test/glkvm.test.mjs`。控制权与隐私用 `test/control.test.mjs` 覆盖。录制、Host 和界面分别看 `test/smart.test.mjs`、`test/host-route.test.mjs` 和 `test/ui.test.mjs`。
 - 默认使用模拟设备、脚本化模型和临时数据目录。真实设备验证需明确目标与操作范围，尤其是卸载、重启或写入。区分模拟通过与真机通过。不要为验证重启 DSH。
