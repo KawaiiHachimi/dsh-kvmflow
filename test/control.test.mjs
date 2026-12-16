@@ -11,6 +11,7 @@ import { Runner } from '../dist/host/runner.js';
 import { FlowService } from '../dist/host/flow/service.js';
 import { handleRpc } from '../dist/host/rpc.js';
 import { registerTools } from '../dist/host/tools.js';
+import { recordingAgent } from './support/recording-agent.mjs';
 
 async function setup(t, { allowSecondDevice = false } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'kvmflow-controls-'));
@@ -48,8 +49,10 @@ async function setup(t, { allowSecondDevice = false } = {}) {
   const runner = new Runner({ ctx, store, clientFor, controls: recorder.controls });
   const flows = new FlowService(store);
   const deps = { ctx, store, recorder, smart, runner, flows, clientFor };
-  registerTools(deps);
+  const { PanelAgent } = await import('../dist/host/panel-agent.js');
+  deps.panel = new PanelAgent(deps, registerTools(deps));
   t.after(() => {
+    deps.panel.dispose();
     smart.dispose();
     recorder.dispose();
     runner.dispose();
@@ -259,7 +262,7 @@ test('review filters only the AI projection, preserves IDs and blocks unreviewed
   assert.deepEqual(candidates.map(s => s.name), ['detour', 'keep']);
   assert.equal((await rpc('record.review', { id, ids: ['bad'] })).ok, false);
   assert.equal((await rpc('record.review', { id, ids: [candidates[1].id] })).ok, true);
-  const { summary } = await tool('record_get', { ...scope, includeImages: false });
+  const { summary } = await tool('record_get', { ...scope, includeImages: false, includeEvents: true });
   assert.deepEqual(summary.events.map(e => e.seq), [4, 5, 6]);
   assert.equal(summary.steps[0].name, 'keep');
   const generate = eventRange => tool('workflow_generate', { ...scope, name: 'Review', steps: [{ name: 'Enter', eventRange }] });
@@ -353,6 +356,7 @@ test('strict trials reject false success and prevent recovery, manual rerouting 
   const trial = await runner.start('submit', undefined, options);
   await waitFor(() => trial.awaiting);
   assert.deepEqual(trial.awaiting.actions, ['abort']);
+  assert.equal(trial.awaiting.hot,undefined,'ambiguous transport errors have no hot checkpoint');
   assert.equal(trial.awaiting.routes, undefined);
   assert.equal(trial.awaiting.jumpTargets, undefined);
   for (const action of ['finish', 'jump', 'skip', 'retry', 'resume', 'route']) {

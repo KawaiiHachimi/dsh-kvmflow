@@ -111,7 +111,7 @@ export class Recorder {
         this.afterTimer = undefined;
     }
     /** One control batch has one before frame. Never record a rejected send. */
-    async send(device, events, actor, guard, capture = true) {
+    async send(device, events, actor, guard, capture = true, aim) {
         const recording = this.active?.deviceId === device.id ? this.active : undefined;
         const paused = actor === 'panel' ? this.controls.manualPause(device.id) : undefined;
         const check = () => {
@@ -134,8 +134,9 @@ export class Recorder {
         await this.serial(async () => {
             check();
             this.cancelAfter();
-            const before = capture && Date.now() - this.lastCaptureAt >= BEFORE_MIN_GAP_MS
-                ? await this.shot(recording, device, 'before') : undefined;
+            const before = capture && aim
+                ? await this.store.saveRecordingShot(recording.id, aim.data, 'target')
+                : capture && Date.now() - this.lastCaptureAt >= BEFORE_MIN_GAP_MS ? await this.shot(recording, device, 'before') : undefined;
             check();
             await this.clientFor(device).control(events, check);
             for (const event of events) {
@@ -157,7 +158,7 @@ export class Recorder {
             }
             const at = Date.now();
             for (const [index, event] of events.entries()) {
-                recording.events.push({ seq: recording.events.length + 1, at, event, source, ...(index === 0 && before ? { before } : {}) });
+                recording.events.push({ seq: recording.events.length + 1, at, event, source, ...(index === 0 && aim ? { clickTarget: aim.intent } : {}), ...(index === 0 && before ? { before } : {}) });
             }
             if (this.open)
                 this.open.endSeq = recording.events.length;
@@ -233,6 +234,22 @@ export class Recorder {
             this.dirty = true;
             await this.flush();
             return step;
+        });
+    }
+    /** Attach evidence only to the most recent closed AI step in this recording. */
+    async observeStep(id, stepId, text, data, guard) {
+        return this.serial(async () => {
+            guard();
+            const rec = this.active;
+            const step = rec?.steps.at(-1);
+            if (!rec || rec.id !== id || this.closing || this.open || step?.id !== stepId ||
+                step.source !== 'ai' || step.endSeq !== rec.events.length || step.observed)
+                return;
+            const shot = await this.store.saveRecordingShot(id, data, 'observed');
+            guard();
+            step.observed = { text, shot };
+            this.dirty = true;
+            await this.flush();
         });
     }
     async releaseHeld(device) {

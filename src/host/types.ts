@@ -92,6 +92,7 @@ export interface RecordingAiContext {
 }
 
 export interface RecordingRecord {
+  draft?: import('./orchestration.js').DraftProgress;
   observation?: ObservationStats;
   reviewRequired?: boolean;
   review?: { ids: string[]; at: number };
@@ -119,7 +120,11 @@ export interface SmartSessionLogEntry {
 }
 
 /** Snapshot of the active or latest AI smart-recording session for the panel. */
+export type PanelPhase = 'observe' | 'plan' | 'locate' | 'confirm' | 'send' | 'wait' | 'verify' | 'recover';
 export interface SmartSessionView {
+  panelPhase?: PanelPhase;
+  recovery?: string;
+  waitingForAgent?: boolean;
   observation?: ObservationStats;
   routeHint?: string;
   id: string;

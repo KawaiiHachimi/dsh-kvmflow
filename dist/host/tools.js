@@ -1,15 +1,20 @@
+import { deviceCapabilities } from './device.js';
 /** Agent-facing KVMFlow tools over the same Host operations used by the panel. */
 import { normalizeKey, validateEvent } from './linkr.js';
-import { forAuthoring } from './review.js';
+import { forAuthoring, summarizeSteps } from './review.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { captureFrame, observe, waitLocally } from './observation.js';
 import { RECHECK_MS } from './similarity.js';
 import { jpegSize, sha256 } from './image.js';
+import { StoreError } from './store.js';
 import { linearFlow } from './flow/convert.js';
+import { arrange } from './orchestration.js';
 import { flowToYaml } from './flow/normalize.js';
 import { PATCH_OPS_HELP } from './flow/patch.js';
 import { frameToTarget, isFullFrame, mappingExtent, targetToFrame } from './view.js';
-import { verifyWithVision } from './model.js';
+import { groundClick, hasPointerPress } from './flow/target.js';
+import { actionEvents } from './flow/actions.js';
+import { confirmPointWithVision, locateWithVision, verifyWithVision } from './model.js';
 const IMAGE_VALUE_SCHEMA = {
     type: 'object',
     additionalProperties: false,
@@ -131,8 +136,14 @@ function asVerifySpec(value, fallback = { mode: 'change' }) {
     };
 }
 function actionFromRecorded(recording, stepInput) {
-    if (isRecord(stepInput.action))
-        return { action: stepInput.action };
+    if (isRecord(stepInput.action)) {
+        const action = stepInput.action;
+        if ((action.type === 'click' && !optionalString(action.target)) ||
+            (action.type === 'sequence' && hasPointerPress(action.events))) {
+            throw new Error('Recorded clicks require an explicit click action with target and optional context. Do not replay fixed pointer presses.');
+        }
+        return { action };
+    }
     const explicit = stepInput.events;
     const range = stepInput.eventRange;
     const seqs = [];
@@ -151,12 +162,34 @@ function actionFromRecorded(recording, stepInput) {
     }
     if (seqs.length === 0)
         throw new Error('each generated step needs event sequence numbers or an explicit action');
+    const intents = [];
     const events = [];
     for (const seq of seqs) {
         const found = recording.events.find(event => event.seq === seq);
         if (found === undefined)
             throw new Error(`recording has no event ${seq}`);
         events.push(found.event);
+        if (found.clickTarget)
+            intents.push(found.clickTarget);
+    }
+    if (hasPointerPress(events)) {
+        const target = optionalString(stepInput.target) ?? (intents.length === 1 ? intents[0].target : undefined);
+        const context = optionalString(stepInput.context) ?? (intents.length === 1 ? intents[0].context : undefined);
+        const presses = events.filter((event) => event[0] === 'mouse_abs' && event[1] > 0);
+        const first = presses[0];
+        const buttons = events.filter(e => e[0] === 'mouse_abs').map(e => e[1]);
+        if (buttons[0] === 0)
+            buttons.shift(); // optional hover
+        const simple = first && [1, 2, 4].includes(first[1]) && intents.length <= 1 &&
+            seqs.every((seq, i) => i === 0 || seq === seqs[i - 1] + 1) &&
+            (presses.length === 1 || (presses.length === 2 && (intents.length === 1 || stepInput.count === 2))) &&
+            buttons.length === presses.length * 2 && buttons.every((mask, i) => mask === (i % 2 ? 0 : first[1])) &&
+            events.every(e => e[0] === 'delay' || (e[0] === 'mouse_abs' && !e[4] && !e[5] &&
+                e[2] === first[2] && e[3] === first[3] && (!e[1] || e[1] === first[1])));
+        if (!simple || !target)
+            throw new Error('Split this range into explicit actions. For each click supply target, context (window/row) and a visual verify. Do not copy recorded coordinates.');
+        const button = first[1] === 1 ? 'left' : first[1] === 2 ? 'right' : 'middle';
+        return { action: { type: 'click', target, context, button, count: presses.length }, firstSeq: seqs[0], lastSeq: seqs.at(-1) };
     }
     return { action: { type: 'sequence', events }, firstSeq: Math.min(...seqs), lastSeq: Math.max(...seqs) };
 }
@@ -174,16 +207,15 @@ function findRecordingReference(recording, firstSeq, lastSeq) {
     const event = recording.events.find(entry => entry.seq === firstSeq);
     return event?.before ?? event?.after;
 }
-/**
- * Register every KVMFlow agent tool.
- * @param deps - Host services and KVMFlow state.
- */
+const panelHooks = Symbol('panelHooks');
 export function registerTools(deps) {
+    const handlers = new Map();
     const { ctx, store, recorder, smart, runner, flows, clientFor } = deps;
     const caller = (exec) => optionalString(exec?.agent?.sessionId) ?? optionalString(exec?.sessionId) ?? optionalString(exec?.agent?.id);
     const recordingId = { type: 'string', description: 'Required during AI smart recording. Use the recordingId from the launch prompt.' };
     const register = (definition) => {
         const execute = definition.execute;
+        handlers.set(definition.name, execute);
         ctx.tools.register({
             ...definition,
             async execute(args, exec) {
@@ -209,15 +241,17 @@ export function registerTools(deps) {
     });
     register({
         name: 'kvmflow_device_add',
-        description: 'Add a Radxa Linkr device to KVMFlow. The access token is stored in the KVMFlow devices file with mode 0600. Use this only when the user asks to configure a device; prefer the KVMFlow panel for editing.',
+        description: 'Add a Radxa Linkr, GL.iNet GLKVM or Sipeed NanoKVM Pro device. Credentials are stored locally with mode 0600. Use the panel to verify a self-signed device certificate. Use this only when the user asks to configure a device; prefer the KVMFlow panel for editing.',
         parameters: objectSchema({
+            driver: { type: 'string', enum: ['linkr', 'glkvm', 'nanokvm'], description: 'Default linkr. GLKVM or NanoKVM Pro requires an HTTPS origin and web password.' },
+            fingerprint: { type: 'string', description: 'GLKVM or NanoKVM Pro. SHA-256 certificate pin explicitly verified by the operator.' },
             name: { type: 'string', description: 'Display name, for example "Lab Linkr".' },
             baseUrl: { type: 'string', description: 'Device origin, for example http://192.168.1.100.' },
             token: { type: 'string', description: 'Linkr API access token (sent as Authorization: token ...).' },
-            username: { type: 'string', description: 'Optional web UI username; not used by the public API.' },
-            password: { type: 'string', description: 'Optional web UI password; accepted for context and never stored, because the public API uses the token only.' },
+            username: { type: 'string', description: 'GLKVM or NanoKVM Pro username (default admin) or Linkr web video account.' },
+            password: { type: 'string', description: 'Required for GLKVM or NanoKVM Pro, optional for Linkr video. Prefer entering credentials through Devices.' },
             notes: { type: 'string', description: 'Optional note.' },
-        }, ['name', 'baseUrl', 'token']),
+        }, ['name', 'baseUrl']),
         output: {
             schema: anyObjectSchema(),
             render: (_args, value) => [textBlock(`Added device ${value.device?.name ?? ''} (${value.device?.id ?? ''}).`)],
@@ -225,6 +259,16 @@ export function registerTools(deps) {
         async execute(args) {
             const device = await store.addDevice(args ?? {});
             return { device, defaultDeviceId: store.defaultDeviceId() ?? null };
+        },
+    });
+    register({
+        name: 'kvmflow_device_capabilities',
+        description: 'Read video protocol, still-image options and hardware-specific input/OCR status. Does not start a video session or send input.',
+        parameters: objectSchema({ deviceId: { type: 'string' } }),
+        output: { schema: anyObjectSchema(), render: (_args, value) => [textBlock(JSON.stringify(value))] },
+        async execute(args) {
+            const device = store.getDevice(args?.deviceId);
+            return deviceCapabilities(device, clientFor(device));
         },
     });
     register({
@@ -276,7 +320,7 @@ export function registerTools(deps) {
             const nearDuplicate = !!access.lastImage && hash !== access.lastImage.hash && !changed;
             // New input and expired references always get a fresh look, even for subtle differences.
             const recent = access.lastImage && access.sameInput && Date.now() - access.lastImage.at < RECHECK_MS;
-            const duplicate = args?.includeImage !== false && !args?.forceImage &&
+            const duplicate = args?.includeImage !== false && !args?.forceImage && !access.needsImage &&
                 (hash === access.lastImage?.hash || (nearDuplicate && !!recent));
             const attach = args?.includeImage !== false && !duplicate;
             const image = attach ? await saveImageValue(ctx, frame.data, `kvmflow-${device.id}-${Date.now()}.jpg`) : undefined;
@@ -302,11 +346,11 @@ export function registerTools(deps) {
     });
     register({
         name: 'kvmflow_control',
-        description: 'Send one ordered batch of USB HID events to the KVM target. Prefer the keyboard, mouse, and text tools; use this for complex sequences and for replaying recorded events. Each event is a Linkr event array: ["keyboard", code, pressed], ["mouse_abs", button, x, y, wheelY, wheelX], ["mouse_rel", button, dx, dy, wheelY, wheelX], ["text", value], or ["delay", milliseconds]. mouse_abs coordinates are raw target-screen absolute values and are NOT converted like kvmflow_mouse.',
+        description: 'Send one ordered batch of USB HID events to the KVM target. Prefer the keyboard, mouse, and text tools; use this for complex sequences and for replaying recorded events. Pointer presses are not allowed here. Use kvmflow_mouse with a target. Each event is a KVMFlow event array: ["keyboard", code, pressed], ["mouse_abs", button, x, y, wheelY, wheelX], ["mouse_rel", button, dx, dy, wheelY, wheelX], ["text", value], or ["delay", milliseconds]. mouse_abs coordinates are raw target-screen absolute values and are NOT converted like kvmflow_mouse.',
         parameters: objectSchema({
             recordingId,
             deviceId: { type: 'string', description: 'Device id; omit for the configured default.' },
-            events: { type: 'array', description: 'Linkr event arrays in execution order.', items: { type: 'array', items: {} } },
+            events: { type: 'array', description: 'KVMFlow event arrays in execution order.', items: { type: 'array', items: {} } },
         }, ['events']),
         output: {
             schema: anyObjectSchema(),
@@ -316,6 +360,8 @@ export function registerTools(deps) {
             if (!Array.isArray(args?.events) || args.events.length === 0)
                 throw new Error('events must be a non-empty array');
             const events = args.events.map((event, index) => validateEvent(event, index));
+            if (hasPointerPress(events))
+                throw new Error('Use kvmflow_mouse with target and context for clicks. Raw button presses are disabled.');
             const access = smart.agent(args ?? {}, caller(exec), exec?.signal);
             const { device } = access;
             await access.send(events);
@@ -368,63 +414,82 @@ export function registerTools(deps) {
             else {
                 throw new Error('provide key or keys');
             }
+            exec?.[panelHooks]?.phase?.('send');
             await access.send(events);
             return { deviceId: device.id, description, sent: events.length };
         },
     });
     register({
         name: 'kvmflow_mouse',
-        description: 'Move, click, double-click, right-click, or scroll on the KVM target. Coordinates are normalized on the image kvmflow_snapshot returns (0,0 is top-left; 1,1 is bottom-right). When the target leaves black bars in that image, the point is converted to the target screen automatically. A click sends move, press, and release in one call.',
+        description: 'Click a named, unique visible control, scoped to its window and row. The host locates it and checks the point as needed. Observe after each click. Continue from an open menu to the authorized item. Check its owner. Do not repeat the trigger or an uncertain submission. Only move and scroll use x/y.',
         parameters: objectSchema({
             recordingId,
             deviceId: { type: 'string' },
-            action: { type: 'string', enum: ['move', 'click', 'double_click', 'right_click', 'scroll'], description: 'Pointer operation (default click).' },
-            x: { type: 'number', description: 'Normalized X in [0,1].' },
-            y: { type: 'number', description: 'Normalized Y in [0,1].' },
+            action: { type: 'string', enum: ['move', 'click', 'double_click', 'right_click', 'scroll'], description: 'Default click.' },
+            navigation: { type: 'boolean', description: 'Opt in for reversible page/menu navigation, active window layout or field focus only. Never for submissions or changes to data or settings.' },
+            target: { type: 'string', description: 'Required for clicks. Exact label or distinctive control.' },
+            context: { type: 'string', description: 'Window, section, dialog, exact row identity or other required anchors.' },
+            x: { type: 'number', description: 'Move/scroll only. Normalized X in [0,1].' },
+            y: { type: 'number', description: 'Move/scroll only. Normalized Y in [0,1].' },
             wheelY: { type: 'number', description: 'Vertical scroll amount for action=scroll, -20..20.' },
             wheelX: { type: 'number', description: 'Horizontal scroll amount for action=scroll, -20..20.' },
-        }, ['x', 'y']),
+        }),
         output: {
             schema: anyObjectSchema(),
-            render: (_args, value) => [textBlock(`${value.description} at (${value.x.toFixed(3)}, ${value.y.toFixed(3)}) on ${value.deviceId}.`)],
+            render: (_args, value) => [textBlock(`${value.description} on ${value.deviceId}. ${value.attempts ? 'Input sent. Check the resulting screen before continuing.' : ''}`)],
         },
         async execute(args, exec) {
-            const x = Number(args?.x);
-            const y = Number(args?.y);
-            if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) {
-                throw new Error('x and y must be normalized numbers between 0 and 1');
-            }
-            const action = typeof args?.action === 'string' ? args.action : 'click';
+            const action = optionalString(args?.action) ?? 'click';
+            if (!['click', 'double_click', 'right_click', 'move', 'scroll'].includes(action))
+                throw new Error('Unsupported mouse action');
             const access = smart.agent(args ?? {}, caller(exec), exec?.signal);
             const { device } = access;
-            // x/y are measured on the image the model sees; the target's own screen is
-            // the absolute-coordinate space, so letterboxed frames convert here.
-            const target = frameToTarget(device.viewMapping, x, y);
-            const tx = target.x;
-            const ty = target.y;
-            let events;
-            let description;
-            if (action === 'move') {
-                events = [['mouse_abs', 0, tx, ty, 0, 0]];
-                description = 'move';
+            if (action !== 'move' && action !== 'scroll') {
+                const navigation = action === 'click' && args?.navigation === true;
+                const intent = { target: requireString(args?.target, 'target'), context: optionalString(args?.context) };
+                access.requireObservation();
+                const { defaultModel, reasoningEffort } = await store.getSettings();
+                const options = { signal: access.signal, observation: access.stats, model: defaultModel, reasoningEffort };
+                const panel = exec?.[panelHooks];
+                const prior = panel?.prior;
+                // The proposed point belongs to the image just shown to the planner.
+                // groundClick checks a new capture before AND after independent inspection.
+                const result = await groundClick({
+                    prior, initial: prior && access.lastImage?.hash === prior.hash ? access.lastImage : undefined,
+                    intent, navigation, mapping: device.viewMapping, signal: access.signal, guard: access.check,
+                    sleep: ms => waitLocally(access.stats, () => delay(ms, undefined, { signal: access.signal })),
+                    capture: async () => {
+                        const snapshot = await captureFrame(access.stats, () => clientFor(device).snapshot(access.signal));
+                        return { data: snapshot.data, hash: sha256(snapshot.data) };
+                    },
+                    vision: {
+                        locate: req => {
+                            panel?.phase?.('locate');
+                            return locateWithVision(ctx, { ...req, ...options, checkLabel: panel?.surface === 'menu' });
+                        },
+                        confirmPoint: req => {
+                            panel?.phase?.('confirm');
+                            return confirmPointWithVision(ctx, { ...req, ...options });
+                        },
+                    },
+                });
+                const events = actionEvents({
+                    type: 'click', ...result.point, button: action === 'right_click' ? 'right' : 'left',
+                    count: action === 'double_click' ? 2 : 1,
+                }, device.viewMapping);
+                exec?.[panelHooks]?.phase?.('send');
+                await access.send(events, { intent: navigation && result.navigation ? { ...intent, navigation: true } : intent, data: result.frame.data });
+                return { deviceId: device.id, description: action, attempts: result.attempts, navigation: navigation && result.navigation === true, sent: events.length };
             }
-            else if (action === 'scroll') {
-                const wheelY = Math.max(-20, Math.min(20, Number(args?.wheelY) || 0));
-                const wheelX = Math.max(-20, Math.min(20, Number(args?.wheelX) || 0));
-                events = [['mouse_abs', 0, tx, ty, wheelY, wheelX]];
-                description = `scroll ${wheelY}`;
+            const x = args?.x, y = args?.y;
+            if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) {
+                throw new Error('Move and scroll require normalized x and y.');
             }
-            else {
-                const button = action === 'right_click' ? 2 : 1;
-                const count = action === 'double_click' ? 2 : 1;
-                events = [['mouse_abs', 0, tx, ty, 0, 0]];
-                for (let index = 0; index < count; index += 1) {
-                    events.push(['mouse_abs', button, tx, ty, 0, 0], ['delay', 40], ['mouse_abs', 0, tx, ty, 0, 0]);
-                    if (index < count - 1)
-                        events.push(['delay', 80]);
-                }
-                description = action;
-            }
+            const { x: tx, y: ty } = frameToTarget(device.viewMapping, x, y);
+            const wheelY = action === 'scroll' ? Math.max(-20, Math.min(20, Number(args?.wheelY) || 0)) : 0;
+            const wheelX = action === 'scroll' ? Math.max(-20, Math.min(20, Number(args?.wheelX) || 0)) : 0;
+            const events = [['mouse_abs', 0, tx, ty, wheelY, wheelX]];
+            const description = action;
             await access.send(events);
             return {
                 deviceId: device.id,
@@ -438,7 +503,7 @@ export function registerTools(deps) {
     });
     register({
         name: 'kvmflow_text',
-        description: 'Type printable ASCII text into the focused field on the KVM target. Linkr text input does not support non-ASCII characters; use keyboard key codes for shortcuts. Set submit to press Enter afterwards.',
+        description: 'Type printable ASCII text into the focused field on the KVM target. The shared text channel does not support non-ASCII characters; use keyboard key codes for shortcuts. Set submit to press Enter afterwards.',
         parameters: objectSchema({
             recordingId,
             deviceId: { type: 'string' },
@@ -465,13 +530,14 @@ export function registerTools(deps) {
                 events.push(['keyboard', 'Enter', true], ['delay', 60], ['keyboard', 'Enter', false]);
             }
             validateEvent(['text', text.slice(0, 120)], 0);
+            exec?.[panelHooks]?.phase?.('send');
             await access.send(events);
             return { deviceId: device.id, characters: text.length, submitted: args?.submit === true };
         },
     });
     register({
         name: 'kvmflow_verify',
-        description: 'Capture the KVM screen and ask the default DSH vision model whether a success condition is satisfied. Use this to validate a screen state before or after an action. Returns PASS/FAIL and a reason; a vision failure is an error, not a silent pass.',
+        description: 'Capture the KVM screen and ask the KVMFlow settings vision model (DSH default only when following DSH) whether a success condition is satisfied. Use this to validate a screen state before or after an action. Returns PASS/FAIL and a reason; a vision failure is an error, not a silent pass.',
         parameters: objectSchema({
             recordingId,
             deviceId: { type: 'string' },
@@ -490,7 +556,9 @@ export function registerTools(deps) {
             access.beginVerification(condition);
             const snapshot = await captureFrame(access.stats, () => clientFor(device).snapshot(access.signal));
             access.check();
+            const settings = await store.getSettings();
             const verdict = await verifyWithVision(ctx, {
+                model: settings.defaultModel, reasoningEffort: settings.reasoningEffort,
                 data: snapshot.data,
                 condition,
                 signal: access.signal,
@@ -585,16 +653,17 @@ export function registerTools(deps) {
     });
     register({
         name: 'kvmflow_record_get',
-        description: 'Read the reviewed steps, their HID events and screenshot evidence. Original sequence numbers may have gaps. Never include excluded events. Use the sequence numbers to generate workflow steps. Reviewed recordings default to metadata. Set includeImages=true and optionally stepIds to request only selected evidence (up to 12 distinct images).',
+        description: 'Read compact reviewed steps with original ranges and proposed actions. Use stepId for a proposal. Inspect selected before/after images only if needed. Raw events need includeEvents=true.',
         parameters: objectSchema({
             recordingId: { type: 'string', description: 'Recording id; omit for the active recording.' },
+            includeEvents: { type: 'boolean', description: 'Include reviewed HID events only for detailed inspection.' },
             includeImages: { type: 'boolean', description: 'Attach evidence. Defaults to false for reviewed recordings, true for older recordings.' },
             stepIds: { type: 'array', items: { type: 'string' }, description: 'Limit attached images to these reviewed step IDs.' },
         }),
         output: {
             schema: anyObjectSchema(),
             render: (_args, value) => {
-                const blocks = [textBlock(JSON.stringify(value.summary, null, 2))];
+                const blocks = [textBlock(JSON.stringify(value.summary))];
                 for (const image of value.images ?? [])
                     blocks.push(imageBlock(image));
                 return blocks;
@@ -615,19 +684,24 @@ export function registerTools(deps) {
                 mapping = undefined;
             }
             const round4 = (value) => Math.round(value * 10_000) / 10_000;
+            const detailed = args?.includeEvents === true;
             const summary = {
                 id: recording.id,
                 name: recording.name,
                 description: recording.description ?? '',
                 status: recording.status,
                 mode: recording.mode ?? 'manual',
-                ...(recording.ai === undefined ? {} : { ai: recording.ai }),
+                ...(recording.ai === undefined ? {} : { ai: detailed ? recording.ai : {
+                        goal: recording.ai.goal, expected: recording.ai.expected, routeHint: recording.ai.routeHint,
+                        guidance: recording.ai.log.filter(entry => entry.kind === 'guidance').map(entry => entry.text),
+                    } }),
                 eventCount: recording.events.length,
-                // Recorded mouse events are already in the target's absolute space, so a
-                // replay must not convert them again.
-                eventCoordinateSpace: 'target',
-                coordinateNote: 'Event arrays are in target space. A mouse_abs event also lists `frame` [x, y], the same point on the screenshots. Write click/move nodes with config {x, y} from `frame`, or copy the raw event values and add space: target. Never mix the two.',
-                steps: recording.steps.map(step => ({
+                ...(detailed ? {
+                    eventCoordinateSpace: 'target',
+                    coordinateNote: 'Raw mouse_abs is target space. The frame point is for review only. Never replay coordinates.',
+                } : {}),
+                steps: summarizeSteps(recording).map(step => ({
+                    activity: step.activity, ...(step.proposal ? { proposal: step.proposal } : {}),
                     id: step.id,
                     name: step.name,
                     description: step.description ?? '',
@@ -637,17 +711,18 @@ export function registerTools(deps) {
                     before: step.before === undefined ? null : `recordings/${recording.id}/${step.before}`,
                     after: step.after === undefined ? null : `recordings/${recording.id}/${step.after}`,
                 })),
-                events: recording.events.map(event => ({
-                    seq: event.seq,
-                    at: event.at,
-                    event: event.event,
-                    ...(event.source === undefined ? {} : { source: event.source }),
-                    ...(event.event[0] === 'mouse_abs' && typeof event.event[2] === 'number' && typeof event.event[3] === 'number'
-                        ? (() => { const point = targetToFrame(mapping, event.event[2], event.event[3]); return { frame: [round4(point.x), round4(point.y)] }; })()
-                        : {}),
-                    before: event.before === undefined ? null : `recordings/${recording.id}/${event.before}`,
-                    after: event.after === undefined ? null : `recordings/${recording.id}/${event.after}`,
-                })),
+                ...(detailed ? { events: recording.events.map(event => ({
+                        seq: event.seq,
+                        at: event.at,
+                        event: event.event,
+                        ...(event.clickTarget ? { clickTarget: event.clickTarget } : {}),
+                        ...(event.source === undefined ? {} : { source: event.source }),
+                        ...(event.event[0] === 'mouse_abs' && typeof event.event[2] === 'number' && typeof event.event[3] === 'number'
+                            ? (() => { const point = targetToFrame(mapping, event.event[2], event.event[3]); return { frame: [round4(point.x), round4(point.y)] }; })()
+                            : {}),
+                        before: event.before === undefined ? null : `recordings/${recording.id}/${event.before}`,
+                        after: event.after === undefined ? null : `recordings/${recording.id}/${event.after}`,
+                    })) } : {}),
             };
             if (args?.includeImages ?? !recording.review) {
                 const selected = Array.isArray(args?.stepIds) ? new Set(args.stepIds) : undefined;
@@ -780,7 +855,8 @@ export function registerTools(deps) {
             phase: run.phase,
             ...(run.reason === undefined ? {} : { reason: run.reason }),
             currentNode: run.currentNodeId ?? null,
-            ...(run.awaiting === undefined ? {} : { awaiting: run.awaiting }),
+            ...(run.awaiting === undefined ? {} : { awaiting: { ...run.awaiting, hot: undefined,
+                    ...(run.awaiting.hot?.ai === 'pending' ? { aiRepairPending: true } : {}) } }),
             visits: run.visits ?? 0,
             visionCalls: run.visionCalls ?? 0,
             observation: run.observation,
@@ -815,7 +891,7 @@ export function registerTools(deps) {
             const nodes = flows.catalog();
             const lines = nodes.map(spec => {
                 const ports = spec.dynamicPorts === 'labels'
-                    ? '<one per label>, unknown, error'
+                    ? (spec.type === 'task' ? 'next, error or <one per label>, unknown, error' : '<one per label>, unknown, error')
                     : spec.dynamicPorts === 'cases'
                         ? '<one per case>, default'
                         : spec.dynamicPorts === 'options'
@@ -829,10 +905,12 @@ export function registerTools(deps) {
                 ...lines,
                 '',
                 'Action node config fields:',
-                'key {key, holdMs?, repeat?, intervalMs?}; shortcut {keys[]}; text {text, submit?}; click {x, y, button?, count?, space?}; move {x, y, space?}; scroll {x?, y?, wheelY, wheelX?, space?}; delay {ms}; sequence {events[]}.',
-                'Coordinates are 0..1 of the captured frame (what screenshots show) and may be templates such as "{{nodes.find.output.x}}". space: target means raw 0..1 of the target screen, the space of recorded mouse_abs events; kvmflow_record_get lists each mouse event\'s `frame` point too. Action nodes also take precondition and verify ({mode: change|image|vision|none, prompt, timeoutSec}), retry {times, delayMs}, maxVisits.',
+                'task {actions:[{type:"click",target,context,navigation:true}, ...]} executes a fixed order. Intermediate clicks require reversible navigation. A leading key/shortcut requires expect before the next action. Use a visual verify or config {prompt,labels} for result branches including unknown. No nested tasks or raw events.',
+                'click {target,context?,navigation?,button?,count?}. Use navigation:true only for reversible, single, left navigation. text {text,target?,context?,selectAll?:"ctrl"|"meta",submit?} focuses and checks a named field. Targeted text needs a visual result. Submit only at the end.',
+                'key {key}, shortcut {keys[]}, move {x,y}, scroll {area,until,wheelY,maxScrolls?}, delay {ms}. vision_classify {prompt,labels,fields?,share?:true} returns output.label and optional output.values, and can locate an immediate named click on the same image.',
+                'Use x/y only for move and scroll (0..1 of frame, or space: target for raw device space). Never generate raw pointer presses. Fixed clicks require individual operator approval. Named clicks require a visible result in verify ({mode: vision, prompt, timeoutSec} or exact image). A rejected point can be relocated before sending. A click with an uncertain result stops the run. Other actions also accept verify modes none/change, precondition, retry {times, delayMs}, maxVisits.',
                 '',
-                'Self-healing (limits.autoRecover, default true): when an action\'s vision verify fails, the runner classifies the screen against (a) the node\'s own verify prompt, (b) the state before it (the node precondition, or the previous action\'s verify prompt), and (c) the verify prompts of the next three action nodes. It passes a late screen, repeats an action that did not take, and jumps forward when the target is already ahead. Strict replay disables recovery and retries. Verify key transitions and never blindly repeat a submission. limits.actionSettleMs (default 2000) waits for a still screen before each action.',
+                'Strict runs disable recovery, retry and jumps. Tasks and targeted actions stop on uncertain delivery. Use smartWait for bounded local sampling and optional wait_until.ocrHint for visible readiness text. end.result is success, noop, failure or uncertain. Do not use frame change as proof of success.',
                 '',
                 'Conditions: {vision: "..."} | {image: "assets/x.jpg", maxByteDelta?} | {change: true} | {expr: "vars.n < 3"} | {all: [...]} | {any: [...]} | {not: {...}}.',
                 'Expressions read vars.*, inputs.*, nodes.<id>.output.*, nodes.<id>.visits, last.*, run.visits; functions: len contains startsWith endsWith lower upper trim number string round floor ceil abs min max coalesce.',
@@ -970,12 +1048,13 @@ export function registerTools(deps) {
     });
     register({
         name: 'kvmflow_workflow_generate',
-        description: 'Create a linear workflow graph from a recording and the agent\'s step plan. Each step names an event range from the recording (eventRange: [firstSeq, lastSeq] or events: [seq...]) or an explicit action, plus optional precondition and verify. The tool copies recording screenshots into the workflow assets. Add branches afterwards with kvmflow_flow_patch. Use the reviewed route, merge low-level input and verify key transitions. Never treat a changed frame as proof of task success. Explicit click actions use frame coordinates (the `frame` value kvmflow_record_get lists), or raw event values with space: target. Type user-specific values with text actions templated from inputs ("{{inputs.name}}", secrets as type secret) instead of replaying recorded keystrokes.',
+        description: 'Build a v2 draft from reviewed key steps. Give each step a proposed stepId, explicit action, or reviewed eventRange. Tasks, targeted fields and clicks need a visual result. Add branches with flow_patch. Use secret inputs for sensitive values.',
         parameters: objectSchema({
             recordingId: { type: 'string' },
             name: { type: 'string' },
             description: { type: 'string' },
             deviceId: { type: 'string' },
+            inputs: { type: 'object', additionalProperties: true, description: 'Workflow input declarations by name. Mark sensitive fields type secret. Never set secret defaults.' },
             bios: {
                 type: 'object',
                 description: 'Optional BIOS prelude: tap hotkey before power-on and wait for the video signal.',
@@ -989,7 +1068,7 @@ export function registerTools(deps) {
             },
             steps: {
                 type: 'array',
-                description: 'Ordered steps. Provide eventRange/events from the recording or an explicit action.',
+                description: 'Ordered reviewed steps, each {name, stepId, verify:{mode:"vision",prompt}} or {name, action:{type:"task",actions:[...]},verify}. Use a reviewed stepId only when proposal is present. Use observed outcomes. Add state branches separately with flow_patch, retain operator review for uncertain alternatives. Do not run the draft.',
                 items: { type: 'object', additionalProperties: true },
             },
         }, ['recordingId', 'name', 'steps']),
@@ -997,22 +1076,51 @@ export function registerTools(deps) {
             schema: anyObjectSchema(),
             render: (_args, value) => [textBlock(`Generated workflow ${value.id} with ${value.nodeCount} nodes.\n\nIssues:\n${issueLines(value.issues)}\n\n${value.yaml}`)],
         },
-        async execute(args) {
-            const recording = forAuthoring(await store.getRecording(requireString(args?.recordingId, 'recordingId')));
+        async execute(args, exec) {
+            const job = exec?.[panelHooks]?.draft;
+            const recording = job?.source ?? forAuthoring(await store.getRecording(requireString(args?.recordingId, 'recordingId')));
             if (!Array.isArray(args?.steps) || args.steps.length === 0)
                 throw new Error('steps must be a non-empty array');
             const now = Date.now();
             const workflowId = `wf-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
             const taken = new Set();
+            const proposals = new Map(summarizeSteps(recording).map(step => [step.id, step]));
+            const inputs = {};
+            for (const [key, spec] of Object.entries(args?.inputs ?? {})) {
+                if (!isRecord(spec) || !['string', 'boolean', 'number', 'secret'].includes(String(spec.type)))
+                    throw new Error('Invalid input declaration.');
+                if (spec.type === 'secret' && spec.default !== undefined)
+                    throw new Error('Never include secret defaults.');
+                inputs[key] = { ...spec };
+            }
             const nodes = [];
             for (let index = 0; index < args.steps.length; index += 1) {
                 const input = args.steps[index];
                 if (!isRecord(input))
                     throw new Error(`steps[${index}] must be an object`);
-                const resolved = actionFromRecorded(recording, input);
+                const step = typeof input.stepId === 'string' ? proposals.get(input.stepId) : undefined;
+                if (input.stepId !== undefined && !step?.proposal)
+                    throw new Error('No safe proposal for this step. Inspect the reviewed range and provide an explicit action.');
+                if (step && (input.action || input.events || input.eventRange))
+                    throw new Error('Use either a reviewed stepId or an explicit action/range.');
+                const resolved = step ? { action: step.proposal, firstSeq: step.startSeq, lastSeq: step.endSeq } : actionFromRecorded(recording, input);
+                if (step) {
+                    const list = resolved.action.type === 'task' ? resolved.action.actions : [resolved.action];
+                    for (const item of list)
+                        if (item.type === 'text') {
+                            const key = /^\{\{inputs\.(value\d+)\}\}$/.exec(item.text)?.[1];
+                            if (key)
+                                inputs[key] = { type: 'string', description: item.target, ...inputs[key], required: true };
+                        }
+                }
                 let verify = asVerifySpec(input.verify, { mode: 'change', settleMs: 800, timeoutSec: 12 });
+                if (resolved.action.type === 'scroll' && resolved.action.until && !input.verify)
+                    verify = { mode: 'none' };
+                if ((resolved.action.type === 'task' || resolved.action.type === 'click' || (resolved.action.type === 'text' && resolved.action.target)) && verify.mode !== 'vision' && verify.mode !== 'image') {
+                    throw new Error(`steps[${index}] needs a visual postcondition (verify.mode vision or image) for its click.`);
+                }
                 const reference = findRecordingReference(recording, resolved.firstSeq, resolved.lastSeq);
-                if (reference !== undefined) {
+                if (reference !== undefined && verify.mode === 'image' && !verify.image) {
                     try {
                         const data = await store.readRecordingShot(recording.id, reference);
                         const relative = await store.saveWorkflowAsset(workflowId, `step-${index + 1}.jpg`, data);
@@ -1032,7 +1140,7 @@ export function registerTools(deps) {
                 nodes.push({
                     id,
                     type,
-                    name: typeof input.name === 'string' && input.name !== '' ? input.name : `Step ${index + 1}`,
+                    name: typeof input.name === 'string' && input.name !== '' ? input.name : step?.name || `Step ${index + 1}`,
                     ...(typeof input.description === 'string' && input.description !== '' ? { description: input.description } : {}),
                     config,
                     ...(input.precondition === undefined ? {} : { precondition: asVerifySpec(input.precondition, { mode: 'none' }) }),
@@ -1040,23 +1148,37 @@ export function registerTools(deps) {
                     ...(strategy === 'retry' ? { retry: { times: Math.max(1, Number(input.onFailure.retries ?? 1)), delayMs: 0 } } : {}),
                 });
             }
+            const arranged = job?.mode === 'smart' ? await arrange(ctx, job, nodes, inputs) : nodes;
             const { document, issues } = linearFlow({
+                prepare: job?.mode === 'standard',
                 id: workflowId,
                 name: requireString(args?.name, 'name'),
                 ...(optionalString(args?.description) === undefined ? {} : { description: optionalString(args?.description) }),
                 ...(optionalString(args?.deviceId) === undefined ? {} : { deviceId: optionalString(args?.deviceId) }),
                 sourceRecording: recording.id,
+                inputs,
                 ...(isRecord(args?.bios) ? { bios: args.bios } : {}),
-                nodes,
+                nodes: arranged,
             });
             if (issues.length > 0)
                 throw new Error(issues.map(issue => `${issue.path}: ${issue.message}`).join('; '));
             document.limits.smartWait = true;
+            if (job) {
+                const latest = await store.getRecording(recording.id);
+                job.signal.throwIfAborted();
+                if (latest.updatedAt !== recording.updatedAt ||
+                    (job.progress.automatic ? !!latest.review : latest.review?.at !== recording.review.at ||
+                        JSON.stringify(latest.review?.ids) !== JSON.stringify(recording.review.ids))) {
+                    throw new StoreError('STALE_REVIEW', '审阅已改变，请重新生成 / Review changed.');
+                }
+            }
             const view = await flows.save({ id: workflowId, document: flowToYaml(document), strict: true });
             if (recording.ai && recording.review) {
                 await smart.linkDraft(recording.id, view.document.id);
             }
-            return { id: view.document.id, nodeCount: Object.keys(view.document.nodes).length, issues: view.issues, yaml: view.yaml };
+            const checks = Object.values(view.document.nodes).filter(node => node.type === 'vision_classify').length;
+            return { id: view.document.id, nodeCount: Object.keys(view.document.nodes).length, checks,
+                parameters: Object.keys(view.document.inputs).length, issues: view.issues, yaml: view.yaml };
         },
     });
     register({
@@ -1101,7 +1223,7 @@ export function registerTools(deps) {
     });
     register({
         name: 'kvmflow_run_control',
-        description: 'Control a run. While running: pause or abort. While paused: retry the node, skip along its main path, route through a connected port (port), jump to any node in the workflow (jump + nodeId), choose a human-node option (option), finish the run, resume after a pause, confirm_bios, or abort. Use actions listed in awaiting.actions. For jump, select an id from awaiting.jumpTargets.',
+        description: 'Control a run. While running: pause or abort. While paused: retry the node, skip along its main path, route through a connected port (port), jump to any node in the workflow (jump + nodeId), choose a human-node option (option), finish the run, resume after a pause, confirm_bios, or abort. Use actions listed in awaiting.actions. For jump, select an id from awaiting.jumpTargets. AI hot repair is panel-only. Never override an ongoing repair or approve a new route.',
         parameters: objectSchema({
             runId: { type: 'string' },
             action: { type: 'string', enum: ['pause', 'resume', 'retry', 'skip', 'continue', 'route', 'choose', 'jump', 'finish', 'abort', 'confirm_bios'] },
@@ -1114,8 +1236,8 @@ export function registerTools(deps) {
             render: (_args, value) => [textBlock(`Run ${value.run.id} is now ${value.run.status} (${value.run.phase}).`)],
         },
         async execute(args) {
-            if (runner.activeRun()?.route && !['pause', 'abort'].includes(args?.action))
-                throw new Error('Only the operator can answer strict replay pauses from the panel.');
+            if ((runner.activeRun()?.route || runner.activeRun()?.awaiting?.operatorOnly) && !['pause', 'abort'].includes(args?.action))
+                throw new Error('Only the operator can answer this pause from the panel.');
             const run = await runner.control(requireString(args?.runId, 'runId'), requireString(args?.action, 'action'), {
                 ...(optionalString(args?.port) === undefined ? {} : { port: optionalString(args?.port) }),
                 ...(optionalString(args?.option) === undefined ? {} : { option: optionalString(args?.option) }),
@@ -1124,4 +1246,5 @@ export function registerTools(deps) {
             return { run: runForAgent(run) };
         },
     });
+    return (name, args, exec) => handlers.get('kvmflow_' + name)(args, { ...exec, [panelHooks]: exec });
 }

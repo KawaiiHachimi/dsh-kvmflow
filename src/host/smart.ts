@@ -8,6 +8,7 @@
  * human help in the middle and the same recording stays usable for workflow
  * generation.
  */
+import { hasPointerPress, type ClickTarget } from './flow/target.js';
 import type { VisualFrame } from './similarity.js';
 import type { LinkrEvent } from './linkr.js';
 import { analyzeFlow, hasErrors } from './flow/graph.js';
@@ -19,7 +20,7 @@ import type {
   RecordingRecord,
   SmartRecordingStatus,
   SmartSessionLogEntry,
-  SmartSessionView,
+  SmartSessionView, PanelPhase,
   TakeoverMode,
 } from './types.js';
 
@@ -28,6 +29,8 @@ type LogKind = SmartSessionLogEntry['kind'];
 interface InternalLogEntry extends SmartSessionLogEntry {}
 
 interface SmartSession {
+  panelPhase?: PanelPhase;
+  recovery?: string;
   id: string;
   recordingId: string;
   recordingName: string;
@@ -54,6 +57,7 @@ interface SmartSession {
   observation: RecordingRecord['observation'];
   observationController: AbortController;
   agentId?: string;
+  connected?: boolean;
   verification?: RecordingAiContext['verification'];
   humanEventsBase?: number;
   humanEvents?: number;
@@ -112,13 +116,12 @@ export function buildSmartRecordingPrompt(input: {
     ...(input.deviceName === undefined ? [] : ['', `目标设备：${input.deviceName}`]),
     '',
     `操作、截图、验证与 smart_checkin 均须传 recordingId="${input.recordingId}"。设备已绑定为 ${input.deviceId}，不要切换设备。`,
-    '执行要求：',
-    '1. 每一步都先 kvmflow_snapshot 观察画面，再发送最少的键鼠/文本操作；动作后用 kvmflow_snapshot({recordingId,waitFor:"stable"}) 同时确认结果和决定下一步。等待页面跳转可用 waitFor:"change_then_stable"，不要反复调用截图工具。近似画面可能省略附图，这不证明操作已完成。需要重看用 forceImage:true，精确字节比较用 exact:true。超时、静止或变化都不能证明成功。坐标使用截图归一化 0..1。',
-    '2. 每个有意义的阶段（一次页面跳转或完成一个界面操作）调用 kvmflow_smart_checkin，传 note 和 step {name, description}。description 要写清“这一步完成后画面应出现的独有标题或文字”，它会直接用于后续工作流的 vision verify。不要再用 kvmflow_record_mark_step；Host 会标记步骤和截图。',
-    '3. 如果卡住、不确定、需要用户决策/输入/密码，或操作结果不明（尤其是卸载、确认、提交等不可重复的操作），不要继续盲试：调用 kvmflow_smart_checkin({status:"blocked", reason:"具体问题和需要的帮助"})，然后等待返回。返回里可能有用户补充提示（guidance），也可能用户接管了目标机（返回前会等待交接）。收到结果后按 guidance 继续，并重新截图确认画面。',
-    '4. 用户可以在任意时刻接管目标机；接管后旧操作会被拒绝。请用 smart_checkin 报告进度并等待交还。收到恢复结果（包含用户人工操作事件数量和说明）时，先重新截图，确认用户已经完成的部分，不要重复操作。',
-    '5. 只有当预期结果真的达成，并且用 kvmflow_verify({final:true, recordingId, condition:"预期结果"}) 对原始预期验证通过后，才调用 kvmflow_smart_checkin({status:"done", note:"结果与验证说明"})。Host 会停止录制并返回 review。',
-    '6. 收到 review 后停止操作，提醒用户到录制页审阅关键步骤。等待用户通过面板发起草稿生成。若确实无法完成任务，调用 kvmflow_smart_checkin({status:"failed", reason:"原因"})。',
+    '先用 kvmflow_snapshot 看图。按限定路线操作，优先可靠快捷键。点击用 kvmflow_mouse 指定 target 和 context（窗口、行名）。仅打开菜单、页面或聚焦输入框可设 navigation:true。',
+    '补充提示只是纠偏，继续以原始目标为准。菜单已展开时直接检查所属行并选择目标菜单项，不再点开关。后续确认框需重新核对操作对象和范围。不要因单步完成就暂停。',
+    '输入内容必须逐字核对，出现中文候选栏或输入不符时禁止按回车，禁止将差异解释为本地化。动作后用一次 kvmflow_snapshot({recordingId,waitFor:"stable"}) 核对结果并决定下一步。需要补图再用 forceImage:true。画面变化、静止和定位失败都不证明任务成功。',
+    '每完成一个可验证的关键步骤，调用 kvmflow_smart_checkin，传 step {name,description} 写明意图与实际可见的目标状态。注明输入法、窗口或弹窗的最终状态，避免只记录开关手势。合并聚焦、全选、输入等细节。不要记录密码。',
+    '遇到歧义、隐私输入、需要改道或提交结果不明，用 kvmflow_smart_checkin({status:"blocked",reason}) 等待用户。禁止盲目重发。接管后废弃旧指令，交还后重新观察。',
+    '用 kvmflow_verify({final:true,recordingId,condition:"原始预期"}) 核验成功再报告 done，收到 review 后停止并等待人工审阅。无法完成报告 failed。',
   ].join('\n');
 }
 
@@ -143,6 +146,8 @@ export class SmartRecorder {
     return {
       id: session.id,
       controlEpoch: session.epoch,
+      ...(session.status === 'running' && session.panelPhase ? { panelPhase: session.panelPhase, recovery: session.recovery } : {}),
+      waitingForAgent: session.status === 'running' && !session.connected,
       observation: session.observation,
       takeoverMode: session.takeoverMode,
       recordingId: session.recordingId,
@@ -235,12 +240,21 @@ export class SmartRecorder {
     return { session: this.view()!, recording, prompt };
   }
 
+  /** Progress is transient. Ignore late notifications after a handoff or stop. */
+  phase(id: string, epoch: number, phase: PanelPhase, recovery?: string): void {
+    const s = this.session;
+    if (!s || s.id !== id || s.epoch !== epoch || s.status !== 'running') return;
+    s.panelPhase = phase;
+    s.recovery = recovery;
+  }
+
   /** Bind every smart tool to this recording and, when available, the DSH caller. */
   bind(recordingId: unknown, caller?: string): void {
     const session = this.requireSession();
     if (recordingId !== session.recordingId || (session.agentId && session.agentId !== caller)) {
       throw new StoreError('SMART_SESSION', 'Wrong session. Use the recordingId from the original smart recording prompt.');
     }
+    session.connected = true;
     if (caller) session.agentId = caller;
   }
 
@@ -269,12 +283,17 @@ export class SmartRecorder {
       check();
       if (session && (session.sending || revision !== session.revision)) throw new StoreError('SMART_STALE', 'Screen is stale. Observe again.');
     };
+    const requireObservation = () => {
+      fresh();
+      if (session && !session.observed) throw new StoreError('SMART_OBSERVE', 'Take a new kvmflow_snapshot with image before acting.');
+    };
     fresh();
     return {
-      device, check: fresh,
+      device, check: fresh, requireObservation,
       signal: observationSignal,
       stats: session?.observation ?? (this.recorder.current()?.deviceId === device.id ? this.recorder.current()?.observation : undefined),
       lastImage: session?.lastImage,
+      needsImage: !!session && !session.observed,
       sameInput: session?.lastImage?.revision === revision,
       expected: session?.expected || session?.goal,
       observed: (image?: VisualFrame) => {
@@ -284,16 +303,18 @@ export class SmartRecorder {
         if (image) session.lastImage = { ...image, at: Date.now(), revision: session.revision };
         return this.drainGuidance(session);
       },
-      send: async (events: LinkrEvent[]) => {
-        fresh();
+      send: async (events: LinkrEvent[], aim?: { intent: ClickTarget; data: Uint8Array }) => {
+        requireObservation();
+        if (!aim && hasPointerPress(events)) throw new StoreError('TARGET_REQUIRED', 'A verified target is required for pointer input.');
         if (session) {
-          if (!session.observed) throw new StoreError('SMART_OBSERVE', 'Take a new kvmflow_snapshot with image before acting.');
+          // Even an unchanged result needs to be shown after an attempted click.
+          if (aim) session.observed = false;
           session.revision++;
           session.sending = true;
           this.clearVerification(session);
         }
         try {
-          await this.recorder.send(device, events, 'agent', check);
+          await this.recorder.send(device, events, 'agent', check, true, aim);
         } finally {
           if (session) session.sending = false;
         }
@@ -473,6 +494,8 @@ export class SmartRecorder {
   }
 
   private invalidate(session: SmartSession): void {
+    session.panelPhase = undefined;
+    session.recovery = undefined;
     session.epoch++;
     session.revision++;
     session.observed = false;
