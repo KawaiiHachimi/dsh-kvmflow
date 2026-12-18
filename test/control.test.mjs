@@ -1232,11 +1232,17 @@ test('only a reviewed public search term named by the goal and acceptance condit
     await f.rpc('record.review',{id:f.id,ids:(all?candidates:candidates.slice(1)).map(c=>c.id)});
     const draft=await f.rpc('record.draft',{id:f.id});
     assert.ok(draft.ok,JSON.stringify(draft.error));
+    if (!all) {
+      assert.equal(draft.value.id,undefined,'excluding the focus step cannot create unbound text');
+      assert.equal(draft.value.summary.phase,'review');
+      assert.equal(draft.value.summary.items[0].reason,'FIELD_REQUIRED');
+      continue;
+    }
     const doc=await f.store.loadFlow(draft.value.id);
     const typed=Object.values(doc.nodes).find(n=>n.type==='text');
-    assert.equal(typed.config.text,all?'Example':'{{inputs.inputText}}');
-    if (all) assert.deepEqual(Object.keys(doc.inputs),[]);
-    else assert.equal(doc.inputs.inputText.required,true);
+    assert.equal(typed.config.target,'Search');
+    assert.equal(typed.config.text,'Example');
+    assert.deepEqual(Object.keys(doc.inputs),[]);
   }
 });
 

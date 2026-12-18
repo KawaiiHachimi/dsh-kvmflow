@@ -165,6 +165,16 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
 .kvmflow-smart-banner.warn { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 50%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, var(--dsw-alias-bg-layer-1)); }
 .kvmflow-smart-banner.err { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 6%, var(--dsw-alias-bg-layer-1)); }
 .kvmflow-smart-banner.ok { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 45%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 6%, var(--dsw-alias-bg-layer-1)); }
+.kvmflow-draft { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 8px 9px; background: var(--dsw-alias-bg-layer-2); display: flex; flex-direction: column; gap: 6px; }
+.kvmflow-draft-list { display: flex; flex-direction: column; gap: 6px; }
+.kvmflow-draft-item { border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; padding: 7px 8px; background: var(--dsw-alias-bg-layer-1); display: flex; flex-direction: column; gap: 5px; }
+.kvmflow-draft-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.kvmflow-draft-item-title { font-size: 12px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.kvmflow-draft-reason { font-size: 11px; color: var(--dsw-alias-state-warn-primary); }
+.kvmflow-draft-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--dsw-alias-label-secondary); }
+.kvmflow-draft-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
+.kvmflow-progress-track { height: 4px; border-radius: 999px; background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-border-l1)); overflow: hidden; }
+.kvmflow-progress-fill { height: 100%; border-radius: 999px; background: var(--dsw-alias-brand-primary); transition: width 0.2s ease; }
 .kvmflow-smart-title { font-size: 12px; font-weight: 650; display: flex; align-items: center; gap: 6px; }
 .kvmflow-smart-log { max-height: 190px; overflow: auto; display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-layer-2); font-size: 11px; line-height: 1.4; }
 .kvmflow-smart-entry { display: flex; gap: 6px; align-items: flex-start; min-width: 0; }
@@ -951,26 +961,238 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
     }
 
     const arranging = (status: any) => ['evidence', 'planning', 'validating'].includes(status?.phase);
-    function ArrangementSummary({ status, t }: any): any {
+
+    /** Bilingual labels for draft/preflight reason codes from the Host. */
+    function draftReasonLabel(t: (zh: string, en: string) => string, reason?: string): string | undefined {
+      if (typeof reason !== 'string' || reason === '') return undefined;
+      const labels: Record<string, [string, string]> = {
+        PREFLIGHT: ['预检发现需补充的信息', 'Preflight found evidence to add'],
+        NO_DRAFT: ['尚未生成草稿', 'No draft yet'],
+        BEFORE_REQUIRED: ['缺少操作前截图', 'Before screenshot missing'],
+        FIELD_REQUIRED: ['需要补充输入字段', 'Input field required'],
+        SCROLL_REQUIRED: ['滚动需补充区域与终止条件', 'Scroll needs area and stop condition'],
+        NEEDS_REVIEW: ['需重新审阅或使用独立会话', 'Review again or use a separate session'],
+        MISSING_RESULT: ['缺少预期结果', 'Expected result missing'],
+        TARGET_REQUIRED: ['缺少点击目标', 'Click target missing'],
+        MODEL: ['模型未完成此步', 'Model did not finish this step'],
+        PRIVATE_INPUT: ['隐私输入不进入草稿', 'Private input excluded from drafting'],
+        CANCELLED: ['已取消编排', 'Drafting cancelled'],
+        REVIEW_REQUIRED: ['请先审阅录制', 'Review the recording first'],
+        STALE_REVIEW: ['审阅已改变，请重新编排', 'Review changed; arrange again'],
+        BUSY: ['正在生成草稿', 'Draft in progress'],
+        DRAFT_FAILED: ['未能生成草稿', 'Draft not created'],
+        MODEL_REQUIRED: ['需要配置视觉模型', 'Vision model required'],
+      };
+      const entry = labels[reason];
+      return entry === undefined ? reason : t(entry[0], entry[1]);
+    }
+
+    function draftItemState(t: (zh: string, en: string) => string, status?: string): { label: string; tone: string } {
+      switch (status) {
+        case 'ready': return { label: t('已就绪', 'Ready'), tone: 'ok' };
+        case 'pending': return { label: t('待补证', 'Needs evidence'), tone: 'warn' };
+        case 'review': return { label: t('待审阅', 'Needs review'), tone: 'warn' };
+        case 'failed': return { label: t('失败', 'Failed'), tone: 'err' };
+        case 'running': return { label: t('处理中', 'Running'), tone: 'brand' };
+        default: return { label: status ?? '', tone: '' };
+      }
+    }
+
+    function formatElapsed(t: (zh: string, en: string) => string, ms: number): string {
+      if (!Number.isFinite(ms) || ms < 0) return '';
+      if (ms < 1000) return t(`${Math.round(ms)} 毫秒`, `${Math.round(ms)} ms`);
+      if (ms < 60000) return t(`${(ms / 1000).toFixed(1)} 秒`, `${(ms / 1000).toFixed(1)} s`);
+      return t(`${Math.floor(ms / 60000)} 分 ${Math.round((ms % 60000) / 1000)} 秒`,
+        `${Math.floor(ms / 60000)} min ${Math.round((ms % 60000) / 1000)} s`);
+    }
+
+    /** The supplement fields accepted for a reason code. */
+    function supplementFieldsFor(reason?: string): string[] {
+      switch (reason) {
+        case 'TARGET_REQUIRED':
+        case 'FIELD_REQUIRED':
+        case 'BEFORE_REQUIRED': return ['target', 'context'];
+        case 'MISSING_RESULT': return ['expect'];
+        case 'SCROLL_REQUIRED': return ['area', 'until'];
+        default: return [];
+      }
+    }
+
+    function supplementFieldMeta(t: (zh: string, en: string) => string, key: string): { label: string; placeholder: string } {
+      switch (key) {
+        case 'target': return { label: t('点击目标', 'Click target'), placeholder: t('例如：工具栏的“保存”按钮', 'e.g. the Save button on the toolbar') };
+        case 'context': return { label: t('所在窗口 / 行', 'Window or row'), placeholder: t('例如：文档编辑器顶部工具栏', 'e.g. document editor toolbar') };
+        case 'expect': return { label: t('预期结果', 'Expected result'), placeholder: t('例如：对话框关闭，列表中出现新条目', 'e.g. dialog closes and the new row appears') };
+        case 'area': return { label: t('滚动区域', 'Scroll area'), placeholder: t('例如：右侧文件列表', 'e.g. the file list on the right') };
+        case 'until': return { label: t('终止条件与上限', 'Stop condition and limit'), placeholder: t('例如：看到目标文件，最多 10 屏', 'e.g. target file visible, at most 10 screens') };
+        default: return { label: key, placeholder: '' };
+      }
+    }
+
+    function draftFixHint(t: (zh: string, en: string) => string, reason?: string): string | undefined {
+      switch (reason) {
+        case 'BEFORE_REQUIRED': return t('缺少操作前截图，可补充当时点击的目标和上下文。', 'The before screenshot is missing; add the clicked target and its context.');
+        case 'FIELD_REQUIRED': return t('请补充文本输入所在的字段控件与上下文。', 'Add the input field and its context.');
+        case 'TARGET_REQUIRED': return t('请补充点击目标与所在上下文。', 'Add the click target and its context.');
+        case 'MISSING_RESULT': return t('请补充操作后应当可见的结果。', 'Add the visible result expected after the action.');
+        case 'SCROLL_REQUIRED': return t('请补充滚动区域，以及可核验的终止条件和上限。', 'Add the scroll area plus a verifiable stop condition and limit.');
+        case 'NEEDS_REVIEW': return t('此类步骤不能手填动作，请重新审阅步骤、调整勾选范围，或改用独立会话生成。', 'This step cannot be authored by fields. Review the steps again, adjust the selection, or use a separate session.');
+        case 'PRIVATE_INPUT': return t('隐私输入不会进入工作流草稿，请改用公开步骤或人工操作。', 'Private input is excluded from drafts. Use public steps or manual operation.');
+        case 'MODEL': return t('模型未完成此步，可只重试此步，或继续编排其余未完成项。', 'The model did not finish this step. Retry this step only, or continue the remaining work.');
+        case 'CANCELLED': return t('此步因取消未完成，可只重试此步，或继续编排全部未完成项。', 'This step stopped when drafting was cancelled. Retry it alone, or continue all remaining work.');
+        default: return undefined;
+      }
+    }
+
+    function DraftFixCard(props: any): any {
+      const { item, step, t, busy, onSupplement, onRetry, onSession } = props;
+      const fields = supplementFieldsFor(item.reason);
+      const [values, setValues] = useState(() => {
+        const initial: Record<string, string> = {};
+        for (const key of fields) initial[key] = typeof item[key] === 'string' ? item[key] : '';
+        return initial;
+      });
+      const state = draftItemState(t, item.status);
+      const hasValue = fields.some((key: string) => String(values[key] ?? '').trim() !== '');
+      const hint = draftFixHint(t, item.reason);
+      const retryable = item.reason === undefined || item.reason === 'MODEL' || item.reason === 'CANCELLED';
+      return h('div', { className: 'kvmflow-draft-item' },
+        h('div', { className: 'kvmflow-draft-item-head' },
+          h('span', { className: 'kvmflow-draft-item-title' }, `#${item.index}${step?.name ? ' · ' + step.name : ''}`),
+          h('span', { className: 'kvmflow-actions' },
+            item.reason ? h('span', { className: 'kvmflow-draft-reason' }, draftReasonLabel(t, item.reason)) : null,
+            h(StatusPill, { tone: state.tone }, state.label),
+          ),
+        ),
+        hint ? h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, hint) : null,
+        fields.length > 0 ? h('div', { className: 'kvmflow-draft-form' }, fields.map((key: string) => {
+          const meta = supplementFieldMeta(t, key);
+          return h(Field, { key, label: meta.label },
+            h('input', {
+              className: 'kvmflow-input',
+              value: values[key] ?? '',
+              placeholder: meta.placeholder,
+              'aria-label': `${meta.label} #${item.index}`,
+              onChange: (event: any) => setValues((current: any) => ({ ...current, [key]: event.target.value })),
+            }));
+        })) : null,
+        h('div', { className: 'kvmflow-actions' },
+          fields.length > 0 ? h(Btn, {
+            kind: 'primary', small: true, icon: 'check', disabled: busy !== '' || !hasValue,
+            onClick: () => {
+              const payload: Record<string, string> = {};
+              for (const key of fields) {
+                const value = String(values[key] ?? '').trim();
+                if (value !== '') payload[key] = value;
+              }
+              onSupplement(item, payload);
+            },
+          }, t('保存补证并续编', 'Save evidence & continue')) : null,
+          retryable ? h(Btn, {
+            small: true, icon: 'refresh', disabled: busy !== '', onClick: () => onRetry(item),
+          }, t('重试此步', 'Retry this step')) : null,
+          item.reason === 'NEEDS_REVIEW' && onSession ? h(Btn, {
+            small: true, icon: 'sparkles', disabled: busy !== '', onClick: () => onSession(),
+          }, t('改用独立会话生成', 'Use a separate session')) : null,
+        ),
+      );
+    }
+
+    function DraftReviewItems({ items, steps, t, busy, onSupplement, onRetry, onSession }: any): any {
+      const list = (Array.isArray(items) ? items : [])
+        .filter((item: any) => Boolean(item?.reason) || item?.status === 'review' || item?.status === 'failed')
+        .slice().sort((a: any, b: any) => (a.index ?? 0) - (b.index ?? 0));
+      if (list.length === 0) return null;
+      return h('div', { className: 'kvmflow-draft-list' }, list.map((item: any) => {
+        const step = Array.isArray(steps) ? steps.find((entry: any) => entry.id === item.stepId) : undefined;
+        return h(DraftFixCard, {
+          key: `${item.stepId}-${item.reason ?? ''}-${item.status}`,
+          item, step, t, busy, onSupplement, onRetry, onSession,
+        });
+      }));
+    }
+
+    function ArrangementSummary({ status, t, steps, hideItems, onCancel, cancelling, running }: any): any {
       if (!status) return null;
-      const title = ({
-        evidence: t('整理已选步骤与画面', 'Preparing selected evidence'),
-        planning: t('分析操作意图与条件分支', 'Planning steps and branches'),
-        validating: t('校验工作流', 'Validating workflow'),
-        review: t('请先审阅关键步骤', 'Review key steps first'),
-        failed: t('编排未完成', 'Draft not created'),
-        ready: t('工作流草稿已生成', 'Workflow draft ready'),
-      } as Record<string, string>)[status.phase];
-      return h('div', { className: cn('kvmflow-smart-banner', status.phase === 'ready' ? 'ok' : arranging(status) ? '' : 'warn'), role: 'status' },
-        h('strong', null, title, status.phase === 'evidence' && status.total ? ` · ${status.completed ?? 0}/${status.total}` : ''),
-        status.phase === 'review' ? t('存在接管、试错或未确认的结果。请核对勾选范围。', 'Check the selected range for handoffs, detours or uncertain results.') : null,
-        status.phase === 'failed' ? t('原录制已保留，可重试或在更多选项中按原始顺序生成。', 'The recording is safe. Retry or choose sequential generation under More.') : null,
-        status.phase !== 'ready' ? null : h('div', { className: 'kvmflow-col' },
-          h('span', null, t(`已选 ${status.total} 步 → ${status.steps} 个关键步骤 · ${status.checks} 个条件判断 · ${status.parameters} 个参数`,
-            `${status.total} selected → ${status.steps} key steps · ${status.checks} checks · ${status.parameters} inputs`)),
+      const items: any[] = Array.isArray(status.items) ? status.items : [];
+      const blockers = items.filter((item: any) => Boolean(item?.reason) || item?.status === 'review' || item?.status === 'failed');
+      const readyCount = items.filter((item: any) => item?.status === 'ready').length;
+      const pendingCount = items.filter((item: any) => item?.status === 'pending' && !item?.reason).length;
+      const cancelled = status.reason === 'CANCELLED';
+      const preflight = status.reason === 'PREFLIGHT';
+      const total = status.total ?? items.length;
+      const completed = status.completed ?? 0;
+      const title = cancelled
+        ? t('已取消编排', 'Drafting cancelled')
+        : status.phase === 'review' && preflight
+          ? t('预检发现待补证步骤', 'Preflight found steps needing evidence')
+          : ({
+            evidence: t('整理已选步骤与画面', 'Preparing selected evidence'),
+            planning: t('分析操作意图与条件分支', 'Planning steps and branches'),
+            validating: t('校验工作流', 'Validating workflow'),
+            review: t('请先审阅关键步骤', 'Review key steps first'),
+            failed: t('编排未完成', 'Draft not created'),
+            ready: t('工作流草稿已生成', 'Workflow draft ready'),
+          } as Record<string, string>)[status.phase];
+      const tone = status.phase === 'ready' ? 'ok' : cancelled ? 'warn' : status.phase === 'failed' ? 'err' : arranging(status) ? '' : 'warn';
+      const showProgress = arranging(status) || (running === true && status.phase !== 'ready');
+      const percent = total > 0 ? Math.min(100, Math.max(0, Math.round(completed / total * 100))) : 0;
+      const reason = draftReasonLabel(t, status.reason);
+      const showItems = hideItems !== true && blockers.length > 0;
+      return h('div', { className: cn('kvmflow-smart-banner', tone), role: 'status' },
+        h('strong', null, title, showProgress && total ? ` · ${completed}/${total}` : ''),
+        showProgress ? h('div', { className: 'kvmflow-progress-track' },
+          h('div', { className: 'kvmflow-progress-fill', style: { width: `${percent}%` } })) : null,
+        preflight && status.phase === 'review'
+          ? h('div', { className: 'kvmflow-hint', style: { margin: 0 } },
+            t(`未调用模型 · 已检查 ${total} 步 · 就绪 ${readyCount} · 待补充 ${blockers.length}${pendingCount ? ` · 待模型补证 ${pendingCount}` : ''}`,
+              `No model called yet · checked ${total} steps · ready ${readyCount} · needs evidence ${blockers.length}${pendingCount ? ` · for model ${pendingCount}` : ''}`))
+          : null,
+        status.phase === 'review' && !preflight && !cancelled
+          ? h('div', { className: 'kvmflow-col' },
+            h('span', null, t('存在接管、试错或未确认的结果。请核对勾选范围。', 'Check the selected range for handoffs, detours or uncertain results.')),
+            reason ? h('span', { className: 'kvmflow-hint' }, t('待审原因：', 'Reason: '), reason) : null)
+          : null,
+        cancelled
+          ? h('div', { className: 'kvmflow-hint', style: { margin: 0 } },
+            t('本次模型处理已停止，已就绪的进度已保留。可补充证据或继续编排。', 'Model work stopped; ready progress was kept. Add evidence or continue drafting.'))
+          : null,
+        status.phase === 'failed'
+          ? h('div', { className: 'kvmflow-col' },
+            h('span', null, t('原录制已保留，可重试或在更多选项中按原始顺序生成。', 'The recording is safe. Retry or choose sequential generation under More.')),
+            reason ? h('span', { className: 'kvmflow-hint' }, t('未完成原因：', 'Reason: '), reason) : null)
+          : null,
+        status.phase === 'ready' ? h('div', { className: 'kvmflow-col' },
+          h('span', null, t(`已选 ${status.total ?? total} 步 → ${status.steps ?? total} 个关键步骤 · ${status.checks ?? 0} 个条件判断 · ${status.parameters ?? 0} 个参数`,
+            `${status.total ?? total} selected → ${status.steps ?? total} key steps · ${status.checks ?? 0} checks · ${status.parameters ?? 0} inputs`)),
           status.branches?.length ? h('span', null, status.branches.join(' · ')) : null,
           status.pending ? h('strong', null, t(`${status.pending} 处候选分支或疑问需人工确认`, `${status.pending} suggestions require operator review`)) : null,
-          h('span', { className: 'kvmflow-hint' }, t('尚未执行。请审阅草稿后再试跑。', 'Not executed. Review before a trial.'))));
+          h('span', { className: 'kvmflow-hint' }, t('尚未执行。请审阅草稿后再试跑。', 'Not executed. Review before a trial.'))) : null,
+        (status.elapsedMs !== undefined || status.reused !== undefined || status.requests !== undefined || total > 0)
+          ? h('div', { className: 'kvmflow-draft-meta' },
+            status.elapsedMs !== undefined ? h('span', null, t('耗时 ', 'Elapsed '), formatElapsed(t, status.elapsedMs)) : null,
+            status.reused !== undefined ? h('span', null, t(`复用 ${status.reused} 步`, `${status.reused} reused`)) : null,
+            status.requests !== undefined ? h('span', null, t(`模型请求 ${status.requests} 次`, `${status.requests} model requests`)) : null,
+            items.length > 0 && status.phase !== 'ready' ? h('span', null, t(`就绪 ${readyCount}/${items.length}`, `${readyCount}/${items.length} ready`)) : null)
+          : null,
+        showItems ? h('div', { className: 'kvmflow-draft-list' }, blockers.map((item: any) => {
+          const step = Array.isArray(steps) ? steps.find((entry: any) => entry.id === item.stepId) : undefined;
+          const state = draftItemState(t, item.status);
+          return h('div', { className: 'kvmflow-draft-item', key: item.stepId ?? item.index },
+            h('div', { className: 'kvmflow-draft-item-head' },
+              h('span', { className: 'kvmflow-draft-item-title' }, `#${item.index}${step?.name ? ' · ' + step.name : ''}`),
+              h('span', { className: 'kvmflow-actions' },
+                item.reason ? h('span', { className: 'kvmflow-draft-reason' }, draftReasonLabel(t, item.reason)) : null,
+                h(StatusPill, { tone: state.tone }, state.label))),
+          );
+        })) : null,
+        onCancel && (arranging(status) || running === true)
+          ? h('div', { className: 'kvmflow-actions' },
+            h(Btn, {
+              kind: 'danger', small: true, icon: 'stop', disabled: cancelling === true, onClick: onCancel,
+            }, cancelling === true ? t('正在取消…', 'Cancelling…') : t('取消编排', 'Cancel drafting')))
+          : null,
+      );
     }
 
     function ObservationSummary({ stats, t }: any): any {
@@ -1896,6 +2118,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const [smartExpected, setSmartExpected] = useState('');
         const [smartInput, setSmartInput] = useState('');
         const [smartNote, setSmartNote] = useState('');
+        const [cancellingDraft, setCancellingDraft] = useState(false);
         // Wide mode gives the screen the whole panel instead of one grid column.
         const [wide, setWide] = useState(() => {
           try { return window.localStorage.getItem('kvmflow.wide') === '1'; } catch { return false; }
@@ -2562,6 +2785,21 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           shared.setRecordDraft((current: any) => ({ ...current, reviewId: session.recordingId }));
           shared.setTab('recorder');
         };
+        const cancelLiveDraft = async (id: string): Promise<void> => {
+          if (id === '' || cancellingDraft) return;
+          setCancellingDraft(true);
+          try {
+            const value = await rpc('record.cancelDraft', { id });
+            shared.notify(value?.reason === 'CANCELLED'
+              ? t('已取消编排，已就绪的进度已保留。可继续编排。', 'Drafting cancelled; ready progress was kept for continuation.')
+              : t('已请求取消编排。', 'Cancellation requested.'), 'warn');
+            await refresh();
+          } catch (error: any) {
+            shared.notify(error?.message ?? String(error), 'err');
+          } finally {
+            setCancellingDraft(false);
+          }
+        };
         const smartLogLabel = (kind: string): string => {
           switch (kind) {
             case 'start': return t('开始', 'start');
@@ -2657,7 +2895,11 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 h('div', { className: 'kvmflow-hint', style: { margin: 0 } }, t('已保存事件、步骤、截图和 AI 上下文，可以继续生成工作流。', 'Events, steps, screenshots, and AI context were saved; you can still generate a workflow.')),
               )
               : null,
-            !active ? h(ArrangementSummary, { status: draftStatus, t }) : null,
+            !active ? h(ArrangementSummary, {
+              status: draftStatus, t,
+              onCancel: () => { void cancelLiveDraft(session.recordingId); },
+              cancelling: cancellingDraft,
+            }) : null,
             session.status === 'completed' && session.workflowId !== undefined
               ? h(Btn, { kind: 'primary', icon: 'workflow', onClick: async () => { await refresh(); shared.setWorkflowDraft((draft: any) => ({ ...draft, id: session.workflowId })); shared.setTab('workflows'); } }, t('查看工作流', 'Open workflow'))
               : null,
@@ -3429,7 +3671,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
       }
 
       function RecorderTab(shared: any): any {
-        const { state, runRpc, rpc, refresh, busy, t, notify } = shared;
+        const { state, runRpc, rpc, refresh, busy, t, notify, setBusy } = shared;
         const active = state.activeRecording;
         const recordings: any[] = state.recordings ?? [];
         const [selectedId, setSelectedId] = useState('');
@@ -3438,6 +3680,36 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
         const loadToken = useRef(0);
         const [loading, setLoading] = useState(false);
         const [editing, setEditing] = useState(undefined);
+        const [draftStatus, setDraftStatus] = useState(undefined as undefined | { id: string; progress: any });
+        const [draftRunning, setDraftRunning] = useState(false);
+        const [cancelling, setCancelling] = useState(false);
+        const [preflightRunning, setPreflightRunning] = useState(false);
+        const [selectionDirty, setSelectionDirty] = useState(false);
+        const draftEpoch = useRef(0);
+        const lastMode = useRef('smart' as 'smart' | 'sequence');
+        const adoptStatus = (id: string, value: any): boolean => {
+          if (!value || typeof value !== 'object' || typeof value.phase !== 'string') return false;
+          if (value.reason === 'NO_DRAFT' && !value.items) return false;
+          setDraftStatus({ id, progress: value });
+          return true;
+        };
+        const fetchDraftStatus = useCallback(async (id: string): Promise<any> => {
+          if (id === '') return undefined;
+          try {
+            const value = await rpc('record.draftStatus', { id });
+            if (value && typeof value.phase === 'string' && !(value.reason === 'NO_DRAFT' && !value.items)) {
+              setDraftStatus({ id, progress: value });
+              return value;
+            }
+          } catch {
+            // Older Hosts may not have persisted progress yet; keep what is shown.
+          }
+          return undefined;
+        }, [rpc]);
+        const liveStatus = state.drafts?.[selectedId];
+        const fallbackStatus = liveStatus?.reason === 'NO_DRAFT' && !liveStatus.items ? undefined : liveStatus;
+        const selected = (detail?.id === selectedId ? detail : undefined) ?? (active !== undefined && active.id === selectedId ? { id: active.id, name: active.name, status: 'recording', events: [], steps: [], createdAt: active.startedAt } : undefined);
+        const status = selectionDirty ? undefined : (draftStatus?.id === selectedId ? draftStatus.progress : (fallbackStatus ?? selected?.draft));
         useEffect(() => {
           if (shared.recordDraft.reviewId) {
             setSelectedId(shared.recordDraft.reviewId);
@@ -3457,13 +3729,24 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             if (loadToken.current !== token) return;
             const candidates = value.candidates ?? [];
             setDetail({ ...value.recording, candidates });
-            if (!keepSelection) setIncluded(value.recording.review?.ids ?? candidates.map((step: any) => step.id));
+            if (!keepSelection) {
+              setIncluded(value.recording.review?.ids ?? candidates.map((step: any) => step.id));
+              setSelectionDirty(false);
+            }
           } catch (error: any) {
             notify(error.message ?? String(error), 'err');
           } finally {
             setLoading(false);
           }
         }, [rpc, notify]);
+        useEffect(() => {
+          setDraftStatus(undefined);
+          setSelectionDirty(false);
+          setDraftRunning(false);
+          setPreflightRunning(false);
+          setCancelling(false);
+          if (selectedId !== '') void fetchDraftStatus(selectedId);
+        }, [selectedId, fetchDraftStatus]);
         useEffect(() => {
           void load(selectedId);
           if (selectedId === '') return undefined;
@@ -3472,6 +3755,12 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
           }, 2500);
           return () => clearInterval(timer);
         }, [selectedId, active?.id, load]);
+        const working = arranging(status) || draftRunning;
+        useEffect(() => {
+          if (selectedId === '' || !working) return undefined;
+          const timer = setInterval(() => { void fetchDraftStatus(selectedId); }, 700);
+          return () => clearInterval(timer);
+        }, [selectedId, working, fetchDraftStatus]);
         const saveStep = async (): Promise<void> => {
           if (editing === undefined) return;
           const value = await runRpc(t('保存步骤', 'Save step'), 'record.updateStep', {
@@ -3496,28 +3785,138 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
             await refresh();
           }
         };
+        const runDraft = async (recording: any, mode: 'smart' | 'sequence', retryStepId?: string): Promise<void> => {
+          const id = recording.id;
+          const epoch = ++draftEpoch.current;
+          lastMode.current = mode;
+          setDraftRunning(true);
+          setBusy(t('正在生成草稿', 'Generating draft'));
+          try {
+            const value = await rpc('record.draft', { id, mode, ...(retryStepId === undefined ? {} : { retryStepId }) });
+            if (epoch !== draftEpoch.current) return;
+            if (value && typeof value === 'object') {
+              const summary = value.summary && typeof value.summary === 'object'
+                ? value.summary
+                : (typeof value.phase === 'string' ? value : undefined);
+              if (typeof value.id === 'string' && value.id !== '') {
+                if (summary !== undefined) adoptStatus(id, summary);
+                await refresh();
+                if (summary === undefined) {
+                  const latest = await fetchDraftStatus(id);
+                  if (latest === undefined) adoptStatus(id, { ...(status ?? {}), phase: 'ready', automatic: false, workflowId: value.id });
+                }
+                notify(t('已生成新草稿，尚未执行。', 'New draft created. No playback started.'), 'ok');
+                return;
+              }
+              if (summary !== undefined) {
+                adoptStatus(id, summary);
+                await refresh();
+                notify(t('编排尚未完成，进度已保留；可补充证据或继续编排。', 'Drafting is not finished; progress is saved. Add evidence or continue.'), 'warn');
+                return;
+              }
+            }
+            await refresh();
+            await fetchDraftStatus(id);
+          } catch (error: any) {
+            if (epoch !== draftEpoch.current) return;
+            notify(error?.message ?? String(error), 'err');
+            await refresh();
+            await fetchDraftStatus(id);
+          } finally {
+            if (epoch === draftEpoch.current) {
+              setDraftRunning(false);
+              setBusy('');
+            }
+          }
+        };
+        const continueDraft = async (recording: any, current: any): Promise<void> => {
+          if (recording === undefined || draftRunning || arranging(current)) return;
+          await runDraft(recording, current?.mode === 'sequence' ? 'sequence' : current?.mode === 'smart' ? 'smart' : lastMode.current);
+        };
+        const retryStep = async (recording: any, item: any): Promise<void> => {
+          if (recording === undefined || draftRunning) return;
+          await runDraft(recording, status?.mode === 'sequence' ? 'sequence' : status?.mode === 'smart' ? 'smart' : lastMode.current, item.stepId);
+        };
+        const supplementStep = async (recording: any, item: any, values: Record<string, string>): Promise<void> => {
+          if (recording === undefined || draftRunning || busy !== '') return;
+          const value = await runRpc(t('保存补证', 'Save evidence'), 'record.supplement', {
+            id: recording.id, stepId: item.stepId, ...values,
+          });
+          if (value === undefined) return;
+          const progress = value.summary && typeof value.summary === 'object' ? value.summary : value;
+          adoptStatus(recording.id, progress);
+          await refresh();
+          await runDraft(recording, progress?.mode === 'sequence' ? 'sequence' : progress?.mode === 'smart' ? 'smart' : lastMode.current, item.stepId);
+        };
+        const cancelDraft = async (id: string): Promise<void> => {
+          if (id === '' || cancelling) return;
+          setCancelling(true);
+          try {
+            const value = await rpc('record.cancelDraft', { id });
+            if (value && typeof value.phase === 'string') {
+              adoptStatus(id, value);
+              if (value.reason === 'CANCELLED') {
+                draftEpoch.current += 1;
+                setDraftRunning(false);
+                setBusy('');
+              }
+            }
+            notify(value?.reason === 'CANCELLED'
+              ? t('已取消编排，已就绪的进度已保留。可继续编排。', 'Drafting cancelled; ready progress was kept for continuation.')
+              : t('已请求取消编排。', 'Cancellation requested.'), 'warn');
+            await refresh();
+            await fetchDraftStatus(id);
+          } catch (error: any) {
+            notify(error?.message ?? String(error), 'err');
+            await fetchDraftStatus(id);
+          } finally {
+            setCancelling(false);
+          }
+        };
         const askAi = async (recording: any, mode: 'smart' | 'sequence' | 'session' = 'smart'): Promise<void> => {
           const result = await runRpc(t('保存审阅', 'Save review'), 'record.review', { id: recording.id, ids: included });
           if (!result) return;
-          if (mode !== 'session') {
-            const draft = await runRpc(t('正在生成草稿', 'Generating draft'), 'record.draft', { id: recording.id, mode });
-            await refresh();
-            if (draft?.id) {
-              notify(t('已生成新草稿，尚未执行。', 'New draft created. No playback started.'), 'ok');
-            }
+          if (mode === 'session') {
+            const prompt = recordingWorkflowPrompt(result.recording);
+            await shared.handPrompt(
+              prompt,
+              t('已填好草稿生成提示，检查后点击发送。', 'Review and send the prepared workflow prompt.'),
+              t('无法自动创建会话，提示词已显示在下方，请手动复制。', 'Could not open a session automatically; copy the prompt shown below.'),
+            );
             return;
           }
-          const prompt = recordingWorkflowPrompt(result.recording);
-          await shared.handPrompt(
-            prompt,
-            t('已填好草稿生成提示，检查后点击发送。', 'Review and send the prepared workflow prompt.'),
-            t('无法自动创建会话，提示词已显示在下方，请手动复制。', 'Could not open a session automatically; copy the prompt shown below.'),
-          );
+          lastMode.current = mode;
+          setSelectionDirty(false);
+          setDraftStatus(undefined);
+          setPreflightRunning(true);
+          let preflight: any;
+          try {
+            preflight = await rpc('record.preflight', { id: recording.id, mode });
+          } catch (error: any) {
+            notify(error?.message ?? String(error), 'err');
+            return;
+          } finally {
+            setPreflightRunning(false);
+          }
+          if (preflight && typeof preflight.phase === 'string') {
+            const items = Array.isArray(preflight.items) ? preflight.items : [];
+            const blocked = items.some((item: any) => Boolean(item?.reason));
+            if (preflight.phase === 'failed' || (preflight.phase === 'review' && blocked)) {
+              adoptStatus(recording.id, preflight);
+              await refresh();
+              await fetchDraftStatus(recording.id);
+              notify(blocked
+                ? t('预检发现需补充的步骤，尚未调用模型。请补证或继续编排其余步骤。', 'Preflight found steps needing evidence; no model was called. Add evidence or continue the remaining steps.')
+                : t('预检未通过，尚未调用模型。请检查后重试。', 'Preflight did not pass; no model was called. Check and retry.'), 'warn');
+              return;
+            }
+          }
+          await runDraft(recording, mode);
         };
-        const selected = (detail?.id === selectedId ? detail : undefined) ?? (active !== undefined && active.id === selectedId ? { id: active.id, name: active.name, status: 'recording', events: [], steps: [], createdAt: active.startedAt } : undefined);
-        const status = state.drafts?.[selectedId] ?? selected?.draft;
         const draftId = status?.workflowId ?? selected?.ai?.workflowId ?? selected?.draft?.workflowId;
-        const disabled = !!busy || loading || !included.length || arranging(status);
+        const busyDrafting = arranging(status) || draftRunning;
+        const showContinue = status !== undefined && !arranging(status) && (status.phase === 'review' || status.phase === 'failed');
+        const disabled = !!busy || loading || !included.length || arranging(status) || draftRunning || preflightRunning;
         const [preview, setPreview] = useState(undefined as undefined | { path: string; label: string });
         const recordingBase = selected === undefined ? '' : `recordings/${selected.id}/`;
         const openShot = (path: string | undefined, label: string): void => {
@@ -3556,7 +3955,11 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                 },
                   h('div', { className: 'kvmflow-rec-list-main' },
                     h('div', { className: 'kvmflow-rec-list-name' }, recording.name),
-                    h('div', { className: 'kvmflow-hint' }, `${t('事件', 'events')} ${recording.eventCount} · ${t('步骤', 'steps')} ${recording.stepCount}`),
+                    h('div', { className: 'kvmflow-hint' },
+                      recording.origin === 'kvm-cua'
+                        ? h('span', { className: 'kvmflow-pill brand', style: { marginRight: '6px', fontSize: '10px' } }, t('CUA 录制', 'CUA recording'))
+                        : null,
+                      `${t('事件', 'events')} ${recording.eventCount} · ${t('步骤', 'steps')} ${recording.stepCount}`),
                     h('div', { className: 'kvmflow-hint' }, formatDateTime(recording.updatedAt)),
                   ),
                   h(Pill, { tone: recording.status === 'recording' ? 'warn' : '' }, recording.status),
@@ -3576,7 +3979,7 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               selected.status === 'recording' ? null : h(ConfirmButton, {
                 kind: 'danger',
                 small: true,
-                disabled: !!busy || arranging(status),
+                disabled: !!busy || arranging(status) || draftRunning || preflightRunning,
                 confirmTitle: t('删除录制', 'Delete recording'),
                 confirmLabel: t(`确定要删除录制“${selected.name}”吗？`, `Delete recording "${selected.name}"?`),
                 confirmDetail: t('录制的 HID 事件流、人工步骤以及所有截图都会永久删除。', 'All recorded HID events, steps, and screenshots will be permanently deleted.'),
@@ -3591,14 +3994,37 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
               : h('div', { className: 'kvmflow-col' },
                 h('div', { className: 'kvmflow-kv' },
                   h('dt', null, t('ID', 'ID')), h('dd', { className: 'kvmflow-mono' }, selected.id),
-                  h('dt', null, t('模式', 'Mode')), h('dd', null, selected.mode === 'ai' ? t('AI 智能录制', 'AI smart') : t('人工录制', 'Manual')),
+                  h('dt', null, t('模式', 'Mode')), h('dd', null,
+                    selected.origin === 'kvm-cua'
+                      ? t('后台 KVM CUA 录制（需审阅）', 'Background KVM CUA recording (requires review)')
+                      : selected.mode === 'ai' ? t('AI 智能录制', 'AI smart') : t('人工录制', 'Manual')),
                   h('dt', null, t('说明', 'Description')), h('dd', null, selected.description || '—'),
                   h('dt', null, t('开始', 'Started')), h('dd', null, formatDateTime(selected.createdAt)),
                   h('dt', null, t('事件', 'Events')), h('dd', null, String(selected.events?.length ?? 0)),
                 ),
+                selected.origin === 'kvm-cua' || selected.reviewRequired === true
+                  ? h('div', { className: 'kvmflow-hint' },
+                    t('后台 KVM CUA 录制包含动作与观察片段，需要人工审阅后再生成草稿；不会自动验收或执行。',
+                      'Background KVM CUA recordings contain action and observation evidence. Review them before drafting; they are not accepted or executed automatically.'))
+                  : null,
                 selected.status === 'stopped' ? h('div', { className: 'kvmflow-actions' },
-                  h(Btn, { kind:'primary', icon:'sparkles', disabled, onClick: () => { void askAi(selected); } },
-                    arranging(status) || busy === t('正在生成草稿','Generating draft') ? t('正在生成草稿','Generating draft') : t('智能编排工作流','Arrange workflow with AI')),
+                  h(Btn, { kind:'primary', icon:'sparkles', disabled, onClick: () => {
+                    if (showContinue) void continueDraft(selected, status);
+                    else void askAi(selected);
+                  } },
+                    preflightRunning
+                      ? t('正在预检…', 'Checking steps…')
+                      : busyDrafting
+                        ? t('正在生成草稿','Generating draft')
+                        : showContinue
+                          ? (status?.reason === 'PREFLIGHT'
+                            ? t('继续编排其余步骤', 'Continue remaining steps')
+                            : t('继续编排工作流', 'Continue drafting'))
+                          : t('智能编排工作流','Arrange workflow with AI')),
+                  busyDrafting ? h(Btn, {
+                    kind: 'danger', icon: 'stop', disabled: cancelling,
+                    onClick: () => { void cancelDraft(selectedId); },
+                  }, cancelling ? t('正在取消…', 'Cancelling…') : t('取消编排', 'Cancel drafting')) : null,
                   h('select', { className:'kvmflow-select kvmflow-inline-select', value:'', disabled,
                     'aria-label': t('更多生成方式','More drafting options'), onChange:(event:any)=>{
                       const mode = event.target.value;
@@ -3608,7 +4034,16 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                     h('option', { value:'sequence' }, t('按原始顺序生成草稿','Draft in recorded order')),
                     h('option', { value:'session' }, t('使用独立 DSH 会话生成','Draft in a separate DSH session'))),
                   h('span', { className:'kvmflow-hint' }, t(`仅使用勾选的 ${included.length} 步`, `Only ${included.length} selected steps`))) : null,
-                h(ArrangementSummary, { status, t }),
+                h(ArrangementSummary, { status, t, steps: selected.candidates, hideItems: true }),
+                h(DraftReviewItems, {
+                  items: status?.items,
+                  steps: selected.candidates,
+                  t,
+                  busy,
+                  onSupplement: (item: any, values: Record<string, string>) => { void supplementStep(selected, item, values); },
+                  onRetry: (item: any) => { void retryStep(selected, item); },
+                  onSession: () => { void askAi(selected, 'session'); },
+                }),
                 h(ObservationSummary, { stats: selected.observation, t }),
                 selected.ai === undefined ? null : h('div', { className: 'kvmflow-col' },
                   h('div', { className: 'kvmflow-kv' },
@@ -3640,7 +4075,10 @@ export function createPlugin(requireModule: (id: string) => any, flowUi: FlowUi)
                   selected.candidates.length === 0 ? h(Empty, null, t('没有可复用的输入事件。', 'No actionable input recorded.')) : null,
                   ...selected.candidates.map((step: any, index: number) => h('div', { className: 'kvmflow-step', key: step.id },
                     h('label', { className: 'kvmflow-step-head' },
-                      h('input', { type: 'checkbox', checked: included.includes(step.id), onChange: () => setIncluded((items: string[]) => items.includes(step.id) ? items.filter(id => id !== step.id) : [...items, step.id]) }),
+                      h('input', { type: 'checkbox', checked: included.includes(step.id), onChange: () => {
+                        setSelectionDirty(true);
+                        setIncluded((items: string[]) => items.includes(step.id) ? items.filter(id => id !== step.id) : [...items, step.id]);
+                      } }),
                       h('span', { className: 'kvmflow-step-name' }, step.name || t(`操作 ${index + 1}`, `Action ${index + 1}`)),
                       h('span', { className: 'kvmflow-hint' }, step.source === 'ai' ? 'AI' : t('人工', 'Manual'), ` · #${step.startSeq}–${step.endSeq}`)),
                     step.description ? h('div', { className: 'kvmflow-muted' }, step.description) : null,

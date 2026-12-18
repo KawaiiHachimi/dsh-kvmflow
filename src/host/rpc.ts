@@ -91,7 +91,8 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         const state = await deps.store.state({ recording: deps.recorder.current(), run: deps.runner.activeRun() });
         const smartSession = deps.smart.view();
         const cuaSession = deps.cua?.view() ?? null;
-        return { ok: true, value: { ...state, nativePlanner: deps.panel?.nativeAvailable() ?? false, drafts: deps.panel?.draftStatus(), ...(smartSession === undefined ? {} : { smartSession }), cuaSession } };
+        const drafts = deps.panel?.draftStatus();
+        return { ok: true, value: { ...state, nativePlanner: deps.panel?.nativeAvailable() ?? false, drafts, ...(smartSession === undefined ? {} : { smartSession }), cuaSession } };
       }
       case 'device.certificate': {
         return { ok: true, value: { fingerprint: await inspectCertificate(args.baseUrl) } };
@@ -239,6 +240,7 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
       case 'record.review': {
         const recording = review(await deps.store.getRecording(str(args.id) ?? ''), args.ids);
         await deps.store.saveRecording(recording);
+        deps.panel?.invalidateDraft(recording.id);
         return { ok: true, value: { recording } };
       }
       case 'record.delete': {
@@ -246,13 +248,42 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         if (id === undefined) return fail('kvmflow/INVALID_INPUT', 'id is required');
         if (deps.recorder.current()?.id === id) return fail('kvmflow/RECORDING_ACTIVE', 'Stop the active recording before deleting it.');
         await deps.store.deleteRecording(id);
+        deps.panel?.invalidateDraft(id);
         return { ok: true, value: { removed: id } };
       }
       case 'record.draft': {
         if (!deps.panel || !str(args.id)) return fail('kvmflow/UNAVAILABLE', 'Panel drafting unavailable');
         if (args.mode !== undefined && args.mode !== 'smart' && args.mode !== 'sequence')
           return fail('kvmflow/INVALID_INPUT', 'Unknown draft mode');
-        return { ok: true, value: await deps.panel.draft(str(args.id)!, args.mode as 'smart' | 'sequence' | undefined) };
+        if (args.retryStepId !== undefined && (typeof args.retryStepId !== 'string' || args.retryStepId.trim() === ''))
+          return fail('kvmflow/INVALID_INPUT', 'retryStepId must be a step id');
+        return { ok: true, value: await deps.panel.draft(
+          str(args.id)!, args.mode as 'smart' | 'sequence' | undefined, false, str(args.retryStepId),
+        ) };
+      }
+      case 'record.preflight': {
+        if (!deps.panel || !str(args.id)) return fail('kvmflow/UNAVAILABLE', 'Panel drafting unavailable');
+        return { ok: true, value: await deps.panel.preflight(str(args.id)!, args.mode === 'sequence' ? 'sequence' : 'smart') };
+      }
+      case 'record.draftStatus': {
+        if (!deps.panel || !str(args.id)) return fail('kvmflow/UNAVAILABLE', 'Panel drafting unavailable');
+        return { ok: true, value: await deps.panel.draftStatusOf(str(args.id)!) };
+      }
+      case 'record.supplement': {
+        if (!deps.panel || !str(args.id)) return fail('kvmflow/UNAVAILABLE', 'Panel drafting unavailable');
+        const stepId = str(args.stepId);
+        if (stepId === undefined) return fail('kvmflow/INVALID_INPUT', 'stepId is required');
+        return { ok: true, value: await deps.panel.supplement(str(args.id)!, stepId, {
+          ...(args.target === undefined ? {} : { target: args.target as string }),
+          ...(args.context === undefined ? {} : { context: args.context as string }),
+          ...(args.expect === undefined ? {} : { expect: args.expect as string }),
+          ...(args.area === undefined ? {} : { area: args.area as string }),
+          ...(args.until === undefined ? {} : { until: args.until as string }),
+        }) };
+      }
+      case 'record.cancelDraft': {
+        if (!deps.panel || !str(args.id)) return fail('kvmflow/UNAVAILABLE', 'Panel drafting unavailable');
+        return { ok: true, value: await deps.panel.cancelDraft(str(args.id)!) };
       }
       case 'smart.start': {
         const embedded = args.mode === 'panel';

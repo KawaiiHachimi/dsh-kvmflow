@@ -6,11 +6,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { captureFrame, observe, waitLocally, type WaitFor } from './observation.js';
 import { RECHECK_MS } from './similarity.js';
 import { jpegSize, sha256 } from './image.js';
-import { StoreError, type Store } from './store.js';
+import type { Store } from './store.js';
 import type { FlowService } from './flow/service.js';
-import { linearFlow } from './flow/convert.js';
-import { arrange, type DraftJob } from './orchestration.js';
-import { flowToYaml } from './flow/normalize.js';
+import type { DraftJob } from './orchestration.js';
+import { generateWorkflow } from './workflow-compiler.js';
 import { PATCH_OPS_HELP } from './flow/patch.js';
 import { frameToTarget, isFullFrame, mappingExtent, targetToFrame, type ViewMapping } from './view.js';
 import type { Recorder } from './recorder.js';
@@ -22,9 +21,7 @@ import { actionEvents } from './flow/actions.js';
 import { confirmPointWithVision, locateWithVision, verifyWithVision } from './model.js';
 import type {
   DeviceRecord,
-  RecordingRecord,
   RunRecord,
-  VerifySpec,
 } from './types.js';
 
 export interface ToolsDeps {
@@ -146,85 +143,6 @@ function requireString(value: unknown, name: string): string {
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
-}
-
-function asVerifySpec(value: unknown, fallback: VerifySpec = { mode: 'change' }): VerifySpec {
-  if (!isRecord(value)) return { ...fallback };
-  const mode = typeof value.mode === 'string' ? value.mode : fallback.mode;
-  if (!['change', 'image', 'vision', 'none'].includes(mode as string)) {
-    throw new Error(`unsupported verify mode ${JSON.stringify(mode)}`);
-  }
-  return {
-    mode: mode as VerifySpec['mode'],
-    ...(typeof value.prompt === 'string' ? { prompt: value.prompt } : {}),
-    ...(typeof value.image === 'string' ? { image: value.image } : {}),
-    ...(typeof value.settleMs === 'number' ? { settleMs: value.settleMs } : {}),
-    ...(typeof value.timeoutSec === 'number' ? { timeoutSec: value.timeoutSec } : {}),
-    ...(typeof value.pollMs === 'number' ? { pollMs: value.pollMs } : {}),
-    ...(typeof value.changed === 'boolean' ? { changed: value.changed } : {}),
-    ...(typeof value.maxByteDelta === 'number' ? { maxByteDelta: value.maxByteDelta } : {}),
-  };
-}
-
-function actionFromRecorded(recording: RecordingRecord, stepInput: Record<string, unknown>): { action: any; firstSeq?: number; lastSeq?: number } {
-  if (isRecord(stepInput.action)) {
-    const action = stepInput.action;
-    if ((action.type === 'click' && !optionalString(action.target)) ||
-        (action.type === 'sequence' && hasPointerPress(action.events))) {
-      throw new Error('Recorded clicks require an explicit click action with target and optional context. Do not replay fixed pointer presses.');
-    }
-    return { action };
-  }
-  const explicit = stepInput.events;
-  const range = stepInput.eventRange;
-  const seqs: number[] = [];
-  if (Array.isArray(explicit)) {
-    for (const value of explicit) {
-      if (typeof value !== 'number' || !Number.isInteger(value)) throw new Error('events must be integer sequence numbers');
-      seqs.push(value);
-    }
-  } else if (Array.isArray(range) && range.length === 2 && typeof range[0] === 'number' && typeof range[1] === 'number') {
-    if (!range.every(Number.isSafeInteger) || range[0] < 1 || range[1] - range[0] >= recording.events.length) throw new Error('Invalid event range or excluded events');
-    for (let seq = range[0]; seq <= range[1]; seq++) seqs.push(seq);
-  }
-  if (seqs.length === 0) throw new Error('each generated step needs event sequence numbers or an explicit action');
-  const intents = [];
-  const events: LinkrEvent[] = [];
-  for (const seq of seqs) {
-    const found = recording.events.find(event => event.seq === seq);
-    if (found === undefined) throw new Error(`recording has no event ${seq}`);
-    events.push(found.event);
-    if (found.clickTarget) intents.push(found.clickTarget);
-  }
-  if (hasPointerPress(events)) {
-    const target = optionalString(stepInput.target) ?? (intents.length === 1 ? intents[0].target : undefined);
-    const context = optionalString(stepInput.context) ?? (intents.length === 1 ? intents[0].context : undefined);
-    const presses = events.filter((event): event is Extract<LinkrEvent, ['mouse_abs', ...unknown[]]> => event[0] === 'mouse_abs' && event[1] > 0);
-    const first = presses[0];
-    const buttons = events.filter(e => e[0] === 'mouse_abs').map(e => e[1]);
-    if (buttons[0] === 0) buttons.shift(); // optional hover
-    const simple = first && [1, 2, 4].includes(first[1]) && intents.length <= 1 &&
-      seqs.every((seq, i) => i === 0 || seq === seqs[i - 1] + 1) &&
-      (presses.length === 1 || (presses.length === 2 && (intents.length === 1 || stepInput.count === 2))) &&
-      buttons.length === presses.length * 2 && buttons.every((mask, i) => mask === (i % 2 ? 0 : first[1])) &&
-      events.every(e => e[0] === 'delay' || (e[0] === 'mouse_abs' && !e[4] && !e[5] &&
-        e[2] === first[2] && e[3] === first[3] && (!e[1] || e[1] === first[1])));
-    if (!simple || !target) throw new Error('Split this range into explicit actions. For each click supply target, context (window/row) and a visual verify. Do not copy recorded coordinates.');
-    const button = first[1] === 1 ? 'left' : first[1] === 2 ? 'right' : 'middle';
-    return { action: { type: 'click', target, context, button, count: presses.length }, firstSeq: seqs[0], lastSeq: seqs.at(-1) };
-  }
-  return { action: { type: 'sequence', events }, firstSeq: Math.min(...seqs), lastSeq: Math.max(...seqs) };
-}
-
-function findRecordingReference(recording: RecordingRecord, firstSeq?: number, lastSeq?: number): string | undefined {
-  if (firstSeq === undefined) return undefined;
-  const step = recording.steps.find(entry => firstSeq >= entry.startSeq && firstSeq <= entry.endSeq);
-  const after = recording.events.find(entry => entry.seq === lastSeq)?.after;
-  if (after) return after;
-  if (step?.after !== undefined) return step.after;
-  if (step?.before !== undefined) return step.before;
-  const event = recording.events.find(entry => entry.seq === firstSeq);
-  return event?.before ?? event?.after;
 }
 
 /**
@@ -1129,94 +1047,7 @@ export function registerTools(deps: ToolsDeps): PanelTool {
     },
     async execute(args: any, exec: any) {
       const job: DraftJob | undefined = exec?.[panelHooks]?.draft;
-      const recording = job?.source ?? forAuthoring(await store.getRecording(requireString(args?.recordingId, 'recordingId')));
-      if (!Array.isArray(args?.steps) || args.steps.length === 0) throw new Error('steps must be a non-empty array');
-      const now = Date.now();
-      const workflowId = `wf-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      const taken = new Set<string>();
-      const proposals = new Map(summarizeSteps(recording).map(step => [step.id, step]));
-      const inputs: Record<string, unknown> = {};
-      for (const [key, spec] of Object.entries(args?.inputs ?? {})) {
-        if (!isRecord(spec) || !['string', 'boolean', 'number', 'secret'].includes(String(spec.type))) throw new Error('Invalid input declaration.');
-        if (spec.type === 'secret' && spec.default !== undefined) throw new Error('Never include secret defaults.');
-        inputs[key] = { ...spec };
-      }
-      const nodes: any[] = [];
-      for (let index = 0; index < args.steps.length; index += 1) {
-        const input = args.steps[index];
-        if (!isRecord(input)) throw new Error(`steps[${index}] must be an object`);
-        const step = typeof input.stepId === 'string' ? proposals.get(input.stepId) : undefined;
-        if (input.stepId !== undefined && !step?.proposal) throw new Error('No safe proposal for this step. Inspect the reviewed range and provide an explicit action.');
-        if (step && (input.action || input.events || input.eventRange)) throw new Error('Use either a reviewed stepId or an explicit action/range.');
-        const resolved = step ? { action: step.proposal, firstSeq: step.startSeq, lastSeq: step.endSeq } : actionFromRecorded(recording, input);
-        if (step) {
-          const list = resolved.action.type === 'task' ? resolved.action.actions : [resolved.action];
-          for (const item of list) if (item.type === 'text') {
-            const key = /^\{\{inputs\.(value\d+)\}\}$/.exec(item.text)?.[1];
-            if (key) inputs[key] = { type: 'string', description: item.target, ...(inputs[key] as object), required: true };
-          }
-        }
-        let verify = asVerifySpec(input.verify, { mode: 'change', settleMs: 800, timeoutSec: 12 });
-        if (resolved.action.type === 'scroll' && resolved.action.until && !input.verify) verify = { mode: 'none' };
-        if ((resolved.action.type === 'task' || resolved.action.type === 'click' || (resolved.action.type === 'text' && resolved.action.target)) && verify.mode !== 'vision' && verify.mode !== 'image') {
-          throw new Error(`steps[${index}] needs a visual postcondition (verify.mode vision or image) for its click.`);
-        }
-        const reference = findRecordingReference(recording, resolved.firstSeq, resolved.lastSeq);
-        if (reference !== undefined && verify.mode === 'image' && !verify.image) {
-          try {
-            const data = await store.readRecordingShot(recording.id, reference);
-            const relative = await store.saveWorkflowAsset(workflowId, `step-${index + 1}.jpg`, data);
-            if (verify.mode === 'image' && verify.image === undefined) verify = { ...verify, image: relative };
-          } catch {
-            // Missing evidence does not block workflow authoring.
-          }
-        }
-        const { type, ...config } = resolved.action as Record<string, unknown>;
-        let id = typeof input.id === 'string' && /^[A-Za-z][A-Za-z0-9_-]*$/.test(input.id) ? input.id : `step${index + 1}`;
-        while (taken.has(id)) id = `${id}-x`;
-        taken.add(id);
-        const strategy = isRecord(input.onFailure) ? input.onFailure.strategy : undefined;
-        nodes.push({
-          id,
-          type,
-          name: typeof input.name === 'string' && input.name !== '' ? input.name : step?.name || `Step ${index + 1}`,
-          ...(typeof input.description === 'string' && input.description !== '' ? { description: input.description } : {}),
-          config,
-          ...(input.precondition === undefined ? {} : { precondition: asVerifySpec(input.precondition, { mode: 'none' }) }),
-          verify,
-          ...(strategy === 'retry' ? { retry: { times: Math.max(1, Number((input.onFailure as any).retries ?? 1)), delayMs: 0 } } : {}),
-        });
-      }
-      const arranged = job?.mode === 'smart' ? await arrange(ctx, job, nodes, inputs) : nodes;
-      const { document, issues } = linearFlow({
-        prepare: job?.mode === 'standard',
-        id: workflowId,
-        name: requireString(args?.name, 'name'),
-        ...(optionalString(args?.description) === undefined ? {} : { description: optionalString(args?.description) }),
-        ...(optionalString(args?.deviceId) === undefined ? {} : { deviceId: optionalString(args?.deviceId) }),
-        sourceRecording: recording.id,
-        inputs,
-        ...(isRecord(args?.bios) ? { bios: args.bios } : {}),
-        nodes: arranged,
-      });
-      if (issues.length > 0) throw new Error(issues.map(issue => `${issue.path}: ${issue.message}`).join('; '));
-      document.limits.smartWait = true;
-      if (job) {
-        const latest = await store.getRecording(recording.id);
-        job.signal.throwIfAborted();
-        if (latest.updatedAt !== recording.updatedAt ||
-            (job.progress.automatic ? !!latest.review : latest.review?.at !== recording.review.at ||
-              JSON.stringify(latest.review?.ids) !== JSON.stringify(recording.review.ids))) {
-          throw new StoreError('STALE_REVIEW','审阅已改变，请重新生成 / Review changed.');
-        }
-      }
-      const view = await flows.save({ id: workflowId, document: flowToYaml(document), strict: true });
-      if (recording.ai && recording.review) {
-        await smart.linkDraft(recording.id, view.document.id);
-      }
-      const checks = Object.values(view.document.nodes).filter(node => node.type === 'vision_classify').length;
-      return { id: view.document.id, nodeCount: Object.keys(view.document.nodes).length, checks,
-        parameters: Object.keys(view.document.inputs).length, issues: view.issues, yaml: view.yaml };
+      return generateWorkflow({ ctx, store, flows, smart }, args, job === undefined ? {} : { job });
     },
   });
 

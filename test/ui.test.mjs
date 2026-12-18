@@ -65,16 +65,24 @@ let videoFails = false;
 let linkrAbsolute = true;
 let activeRecording;
 let waitingVideo;
+let draftStates = {};
+let preflightResult;
+let cancelResult;
+let draftHandler;
 async function handle(method, params) {
   calls.push([method, params]);
   switch (method) {
-    case 'state': return { dataDir, nativePlanner: true, activeRecording, settings: await store.getSettings(), devices: panelDevices, defaultDeviceId: 'dev-1', recordings: await store.listRecordings(), workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}), cuaSession };
+    case 'state': return { dataDir, nativePlanner: true, activeRecording, drafts: draftStates, settings: await store.getSettings(), devices: panelDevices, defaultDeviceId: 'dev-1', recordings: await store.listRecordings(), workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}), cuaSession };
     case 'flow.fork': return flows.fork(params.id);
     case 'record.get': {
       const recording = await store.getRecording(params.id);
       return { recording, candidates: keySteps(recording) };
     }
-    case 'record.draft': return {};
+    case 'record.draft': return draftHandler ? await draftHandler(params) : {};
+    case 'record.preflight': return preflightResult ?? { phase: 'review', automatic: false, reason: 'PREFLIGHT', total: 0, items: [] };
+    case 'record.draftStatus': return draftStates[params.id] ?? { phase: 'review', automatic: false, reason: 'NO_DRAFT' };
+    case 'record.supplement': return preflightResult ?? { phase: 'review', automatic: false, reason: 'PREFLIGHT', items: [] };
+    case 'record.cancelDraft': return cancelResult ?? { phase: 'review', automatic: false, reason: 'CANCELLED', items: [] };
     case 'record.review': return { recording: review(await store.getRecording(params.id), params.ids) };
     case 'flow.catalog': return { nodes: flows.catalog() };
     case 'flow.get': return flows.view(params.id);
@@ -1457,6 +1465,169 @@ test('background KVM CUA starts from the AI form and shows its status card witho
   await click(stop);
   await settle(150);
   assert.ok(calls.slice(before).some(([method]) => method === 'cua.stop'), 'cua.stop was called');
+});
+
+test('draft preflight shows blockers without a model call, and a step can be supplemented and continued', async () => {
+  draftStates = {}; preflightResult = undefined; cancelResult = undefined; draftHandler = undefined;
+  await store.saveRecording({ id: 'rec-draft-ui', status: 'stopped', name: 'Draft fixture', createdAt: 1, steps: [],
+    events: [{ seq: 1, at: 1, event: ['text', 'first'] }, { seq: 2, at: 3000, event: ['text', 'second'] }] });
+  await click(byText('.kvmflow-head-right button', '刷新'));
+  await settle(120);
+  await click(byText('[role="tab"]', '录制'));
+  await settle(150);
+  const recItem = byText('.kvmflow-rec-list-item', 'Draft fixture');
+  assert.ok(recItem, 'draft fixture listed');
+  await click(recItem);
+  await settle(150);
+  const items = [
+    { stepId: 'range-1-1', index: 1, status: 'pending' },
+    { stepId: 'range-2-2', index: 2, status: 'pending', reason: 'TARGET_REQUIRED' },
+  ];
+  preflightResult = { phase: 'review', automatic: false, reason: 'PREFLIGHT', total: 2, elapsedMs: 1200, requests: 0, items };
+  const before = calls.length;
+  await click(byText('.kvmflow-card button', '智能编排工作流'));
+  await settle(150);
+  assert.ok(calls.slice(before).some(([method]) => method === 'record.preflight'), 'preflight called');
+  assert.ok(!calls.slice(before).some(([method]) => method === 'record.draft'), 'no draft model call before blockers are handled');
+  assert.ok(byText('.kvmflow-smart-banner', '预检发现待补证步骤'));
+  assert.ok(byText('.kvmflow-draft-item', '缺少点击目标'));
+  assert.ok(byText('.kvmflow-draft-meta', '耗时'));
+  const continueButton = byText('.kvmflow-card button', '继续编排其余步骤');
+  assert.ok(continueButton, 'remaining steps can continue with blockers');
+
+  const successSummary = { phase: 'ready', automatic: false, total: 2, steps: 2, checks: 0, parameters: 0, elapsedMs: 2200 };
+  draftHandler = (params) => params.retryStepId
+    ? { id: 'draft-ui-1', summary: successSummary }
+    : { summary: { phase: 'review', automatic: false, reason: 'PREFLIGHT', total: 2, items } };
+  const callsBeforeContinue = calls.length;
+  await click(continueButton);
+  await settle(150);
+  const continued = calls.slice(callsBeforeContinue).find(([method]) => method === 'record.draft');
+  assert.ok(continued, 'continue calls record.draft');
+  assert.equal(continued[1].id, 'rec-draft-ui');
+  assert.equal(continued[1].mode, 'smart');
+  assert.equal(continued[1].retryStepId, undefined);
+  assert.ok(byText('.kvmflow-draft-item', '缺少点击目标'), 'blocker remains after partial continuation');
+  assert.ok(byText('.kvmflow-card button', '继续编排其余步骤'), 'continuation stays available');
+
+  const targetInput = document.querySelector('input[aria-label="点击目标 #2"]');
+  const contextInput = document.querySelector('input[aria-label="所在窗口 / 行 #2"]');
+  assert.ok(targetInput && contextInput, 'target supplement fields rendered');
+  const setField = async (el, value) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(el, value);
+      el.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+  };
+  await setField(targetInput, '保存按钮');
+  await setField(contextInput, '顶部工具栏');
+  const supplementButton = byText('.kvmflow-draft-item button', '保存补证并续编');
+  assert.ok(supplementButton);
+  const supplementCalls = calls.length;
+  await click(supplementButton);
+  await settle(180);
+  const supplement = calls.slice(supplementCalls).find(([method]) => method === 'record.supplement');
+  assert.ok(supplement, 'supplement called');
+  assert.equal(supplement[1].id, 'rec-draft-ui');
+  assert.equal(supplement[1].stepId, 'range-2-2');
+  assert.equal(supplement[1].target, '保存按钮');
+  assert.equal(supplement[1].context, '顶部工具栏');
+  const retryDraft = calls.slice(supplementCalls).find(([method]) => method === 'record.draft');
+  assert.ok(retryDraft, 'supplement continues drafting');
+  assert.equal(retryDraft[1].retryStepId, 'range-2-2');
+  assert.ok(byText('.kvmflow-smart-banner', '工作流草稿已生成'));
+  preflightResult = undefined; draftHandler = undefined; draftStates = {};
+});
+
+test('recording tab restores persisted draft progress with elapsed time and reasons', async () => {
+  draftStates = {
+    'rec-draft-ui': {
+      phase: 'review', automatic: false, reason: 'PREFLIGHT', total: 2, elapsedMs: 2345, reused: 1, requests: 2,
+      items: [{ stepId: 'range-2-2', index: 2, status: 'pending', reason: 'TARGET_REQUIRED' }],
+    },
+  };
+  await click(byText('[role="tab"]', '实时画面'));
+  await settle(60);
+  await click(byText('[role="tab"]', '录制'));
+  await settle(150);
+  await click(byText('.kvmflow-head-right button', '刷新'));
+  await settle(120);
+  await click(byText('.kvmflow-rec-list-item', 'Draft fixture'));
+  await settle(200);
+  assert.ok(byText('.kvmflow-smart-banner', '预检发现待补证步骤'));
+  assert.ok(byText('.kvmflow-draft-meta', '耗时'));
+  assert.ok(byText('.kvmflow-draft-meta', '2.3 秒'));
+  assert.ok(byText('.kvmflow-draft-meta', '复用 1 步'));
+  assert.ok(byText('.kvmflow-draft-meta', '模型请求 2 次'));
+  assert.ok(byText('.kvmflow-draft-item', '缺少点击目标'));
+  draftStates = {};
+});
+
+test('drafting can be cancelled while busy and resumed afterwards', async () => {
+  preflightResult = {
+    phase: 'review', automatic: false, reason: 'PREFLIGHT', total: 2,
+    items: [{ stepId: 'range-1-1', index: 1, status: 'pending' }, { stepId: 'range-2-2', index: 2, status: 'pending' }],
+  };
+  cancelResult = {
+    phase: 'review', automatic: false, reason: 'CANCELLED', total: 2, elapsedMs: 1500,
+    items: [{ stepId: 'range-1-1', index: 1, status: 'pending', reason: 'CANCELLED' }, { stepId: 'range-2-2', index: 2, status: 'pending' }],
+  };
+  let releaseDraft;
+  const pendingDraft = new Promise(resolve => { releaseDraft = resolve; });
+  draftHandler = () => pendingDraft;
+  await click(byText('[role="tab"]', '实时画面'));
+  await settle(60);
+  await click(byText('[role="tab"]', '录制'));
+  await settle(120);
+  await click(byText('.kvmflow-head-right button', '刷新'));
+  await settle(120);
+  await click(byText('.kvmflow-rec-list-item', 'Draft fixture'));
+  await settle(150);
+  const start = calls.length;
+  await click(byText('.kvmflow-card button', '智能编排工作流'));
+  await settle(120);
+  assert.ok(calls.slice(start).some(([method]) => method === 'record.draft'));
+  const cancel = byText('.kvmflow-card button', '取消编排');
+  assert.ok(cancel, 'cancel offered while drafting');
+  await click(cancel);
+  await settle(120);
+  assert.ok(calls.slice(start).some(([method]) => method === 'record.cancelDraft'));
+  assert.ok(byText('.kvmflow-smart-banner', '已取消编排'));
+  assert.ok(byText('.kvmflow-draft-item', '已取消编排'), 'cancelled step reason shown');
+  assert.ok(byText('.kvmflow-card button', '继续编排工作流'), 'continuation entry after cancel');
+  await act(async () => {
+    releaseDraft({ summary: { phase: 'review', automatic: false, reason: 'PREFLIGHT', items: cancelResult.items } });
+  });
+  await settle(120);
+  assert.ok(byText('.kvmflow-smart-banner', '已取消编排'), 'stays cancelled after the stale response');
+  assert.ok(!byText('.kvmflow-notice', '已生成新草稿'));
+  draftHandler = () => ({ id: 'draft-ui-2', summary: { phase: 'ready', automatic: false, total: 2, steps: 2, checks: 0, parameters: 0 } });
+  const resume = calls.length;
+  await click(byText('.kvmflow-card button', '继续编排工作流'));
+  await settle(150);
+  const resumed = calls.slice(resume).find(([method]) => method === 'record.draft');
+  assert.ok(resumed);
+  assert.equal(resumed[1].retryStepId, undefined);
+  assert.ok(byText('.kvmflow-smart-banner', '工作流草稿已生成'));
+  preflightResult = undefined; cancelResult = undefined; draftHandler = undefined; draftStates = {};
+});
+
+test('background KVM CUA recordings are labelled distinctly in the list and detail', async () => {
+  await store.saveRecording({ id: 'rec-cua-ui', status: 'stopped', name: 'CUA fixture', createdAt: 1, origin: 'kvm-cua', reviewRequired: true, steps: [],
+    events: [{ seq: 1, at: 1, event: ['text', 'public'] }, { seq: 2, at: 3000, event: ['text', 'public two'] }] });
+  await click(byText('.kvmflow-head-right button', '刷新'));
+  await settle(120);
+  await click(byText('[role="tab"]', '实时画面'));
+  await settle(60);
+  await click(byText('[role="tab"]', '录制'));
+  await settle(120);
+  const item = byText('.kvmflow-rec-list-item', 'CUA fixture');
+  assert.ok(item, 'CUA recording listed');
+  assert.ok(byText('.kvmflow-rec-list-item', 'CUA 录制'), 'CUA origin shown in the list');
+  await click(item);
+  await settle(150);
+  assert.ok(byText('.kvmflow-kv', '后台 KVM CUA 录制'));
+  assert.ok(byText('.kvmflow-hint', '后台 KVM CUA 录制包含动作与观察片段'));
 });
 
 test('no React errors were logged', async () => {
