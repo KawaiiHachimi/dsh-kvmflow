@@ -41,7 +41,7 @@ export type PublicDevice = Omit<DeviceRecord, 'token' | 'password'> & {
 };
 
 export interface RecordingEventRecord {
-  /** Semantic intent attached to the first event of a verified click. */
+  /** Named intent on the first event; a CUA suggestion still needs review. */
   clickTarget?: { target: string; context?: string; navigation?: boolean };
   seq: number;
   at: number;
@@ -50,6 +50,18 @@ export interface RecordingEventRecord {
   source?: 'ai' | 'human';
   before?: string;
   after?: string;
+}
+
+/** Whitelisted authoring hints only. Never a replayable action or a predicted result. */
+export interface RecordingSemantic {
+  /** Version of the whitelisted hint schema. Readers ignore unknown versions. */
+  version: 1;
+  action: 'click' | 'press_key' | 'type_text' | 'scroll' | 'drag' | 'move';
+  kind: 'demonstration' | 'exploration' | 'correction';
+  intent?: string;
+  target?: string;
+  context?: string;
+  navigation?: boolean;
 }
 
 export interface RecordingStepRecord {
@@ -64,6 +76,7 @@ export interface RecordingStepRecord {
   after?: string;
   /** An observation from the following stable screen, separate from the predicted effect. */
   observed?: { text: string; shot: string };
+  semantic?: RecordingSemantic;
   createdAt: number;
 }
 
@@ -93,6 +106,8 @@ export interface RecordingAiContext {
 }
 
 export interface RecordingRecord {
+  /** Background CUA is not a SmartRecording session. Older recordings omit this. */
+  origin?: 'kvm-cua';
   draft?: import('./orchestration.js').DraftProgress;
   observation?: ObservationStats;
   reviewRequired?: boolean;
@@ -433,6 +448,7 @@ export interface RecordingSummary {
   updatedAt: number;
   mode?: RecordingMode;
   aiStatus?: SmartRecordingStatus;
+  origin?: 'kvm-cua';
 }
 
 export interface ServerState {
@@ -440,7 +456,7 @@ export interface ServerState {
   devices: PublicDevice[];
   defaultDeviceId?: string;
   recordings: RecordingSummary[];
-  activeRecording?: { id: string; deviceId?: string; name: string; eventCount: number; stepCount: number; startedAt: number; mode?: RecordingMode; aiStatus?: SmartRecordingStatus };
+  activeRecording?: { id: string; deviceId?: string; name: string; eventCount: number; stepCount: number; startedAt: number; mode?: RecordingMode; aiStatus?: SmartRecordingStatus; origin?: 'kvm-cua' };
   smartSession?: SmartSessionView;
   workflows: WorkflowSummary[];
   activeRun?: RunRecord;

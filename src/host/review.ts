@@ -16,6 +16,7 @@ export function keySteps(recording: RecordingRecord): RecordingStepRecord[] {
   const flush = () => {
     if (current && meaningful) {
       current.id = 'range-' + current.startSeq + '-' + current.endSeq;
+      if (mark?.startSeq !== current.startSeq || mark?.endSeq !== current.endSeq) delete current.semantic;
       if (mark?.endSeq === current.endSeq && mark.after) current.after = mark.after;
       if (mark?.endSeq === current.endSeq && mark.startSeq === current.startSeq && mark.observed) {
         current.observed = mark.observed;
@@ -38,7 +39,10 @@ export function keySteps(recording: RecordingRecord): RecordingStepRecord[] {
         id: '', createdAt: entry.at, startSeq: entry.seq, endSeq: entry.seq, source,
         name: mark?.name || '', description: mark?.description,
         before: entry.before ?? mark?.before ?? (entry.seq === 1 ? recording.startShot : undefined),
+        ...(mark?.semantic ? { semantic: mark.semantic } : {}),
       };
+      // A bare semantic move is still just a hover, not a business step.
+      if (mark?.semantic && mark.semantic.action !== 'move') meaningful = true;
     }
     const event = entry.event;
     if (event[0] === 'keyboard') {
@@ -126,6 +130,20 @@ export function summarizeSteps(recording: RecordingRecord, steps = recording.ste
         if (wheelY || wheelX) scrolls++;
       }
     }
+    // Versioned semantic steps are recognized as a whole. Missing hints or a
+    // malformed event sequence produce no proposal rather than a guess; the
+    // legacy recognizer below still covers recordings without semantics.
+    if (step.semantic && (!complete || step.semantic.version !== 1)) return { ...step, activity: { clicks, scrolls, inputs, keys } };
+    if (complete && step.semantic?.version === 1) {
+      const proposal = semanticProposal(step, rows);
+      // A drag contains a press but is not a click; keeping the activity
+      // honest lets offline preflight route it to NEEDS_REVIEW instead of
+      // treating its coordinates as a click target.
+      const semanticActivity = step.semantic.action === 'drag'
+        ? { clicks: 0, scrolls, inputs, keys }
+        : { clicks, scrolls, inputs, keys };
+      return { ...step, activity: semanticActivity, ...(proposal ? { proposal } : {}) };
+    }
     // A single chord is meaningful, while arbitrary typed key streams should stay out of the summary.
     if (complete && keys && events.every(e => e[0] === 'delay' || e[0] === 'keyboard')) {
       const codes = events.flatMap(e => e[0] === 'keyboard' && e[2] ? [e[1]] : []);
@@ -173,4 +191,133 @@ export function summarizeSteps(recording: RecordingRecord, steps = recording.ste
       ? actions.length === 1 ? actions[0] : { type: 'task', actions } : undefined;
     return { ...step, activity: { clicks, scrolls, inputs, keys }, ...(proposal ? { proposal } : {}) };
   });
+}
+
+type RecordedRow = { seq: number; event: LinkrEvent };
+type ProposalAction = Record<string, unknown>;
+
+function semanticClick(semantic: NonNullable<RecordingStepRecord['semantic']>, events: LinkrEvent[]): ProposalAction | undefined {
+  const target = semantic.target?.trim();
+  // Coordinates never become a verified target. Without an explicit label the
+  // operator still has the raw events, but there is no click proposal.
+  if (!target) return undefined;
+  let coords: { x: number; y: number } | undefined;
+  let button: 1 | 2 | 4 | undefined;
+  let count = 0;
+  let down = false;
+  let sawPointer = false;
+  for (const event of events) {
+    if (event[0] === 'delay') {
+      if (typeof event[1] !== 'number' || event[1] < 0) return undefined;
+      continue;
+    }
+    if (event[0] !== 'mouse_abs') return undefined;
+    const [, state, x, y, wheelY, wheelX] = event;
+    if (wheelY || wheelX) return undefined;
+    if (typeof x !== 'number' || typeof y !== 'number') return undefined;
+    if (!coords) coords = { x, y };
+    else if (coords.x !== x || coords.y !== y) return undefined;
+    if (!sawPointer) {
+      if (state !== 0) return undefined;
+      sawPointer = true;
+      continue;
+    }
+    if (!down) {
+      if (state !== 1 && state !== 2 && state !== 4) return undefined;
+      if (button !== undefined && button !== state) return undefined;
+      button = state;
+      down = true;
+      count++;
+    } else {
+      if (state !== 0) return undefined;
+      down = false;
+    }
+  }
+  if (!sawPointer || !coords || down || !button || count < 1) return undefined;
+  if (semantic.navigation === true && (count !== 1 || button !== 1)) return undefined;
+  return {
+    type: 'click',
+    target,
+    ...(semantic.context ? { context: semantic.context } : {}),
+    ...(semantic.navigation === true ? { navigation: true } : {}),
+    button: button === 1 ? 'left' : button === 2 ? 'right' : 'middle',
+    count,
+  };
+}
+
+function semanticKey(events: LinkrEvent[]): ProposalAction | undefined {
+  const downs: string[] = [];
+  const ups: string[] = [];
+  let lastDown = -1;
+  let firstUp = -1;
+  for (const [i, event] of events.entries()) {
+    if (event[0] === 'delay') {
+      if (typeof event[1] !== 'number' || event[1] < 0) return undefined;
+      continue;
+    }
+    if (event[0] !== 'keyboard') return undefined;
+    if (event[2]) {
+      if (ups.length || downs.includes(event[1])) return undefined;
+      downs.push(event[1]);
+      lastDown = i;
+    } else {
+      if (!downs.length) return undefined;
+      if (firstUp < 0) firstUp = i;
+      ups.push(event[1]);
+    }
+  }
+  if (!downs.length || ups.length !== downs.length || firstUp < 0) return undefined;
+  for (let i = 0; i < ups.length; i++) if (ups[i] !== downs[downs.length - 1 - i]) return undefined;
+  // Arbitrary letter/digit taps are a typed stream, not a named key action.
+  if (downs.length === 1 && /^(?:Key|Digit|Numpad)/.test(downs[0])) return undefined;
+  let hold = 0;
+  for (let i = lastDown + 1; i < firstUp; i++) {
+    const event = events[i];
+    if (event[0] === 'delay') hold += Math.max(0, Number(event[1]) || 0);
+  }
+  return downs.length === 1
+    ? { type: 'key', key: downs[0], ...(hold > 0 ? { holdMs: hold } : {}) }
+    : { type: 'shortcut', keys: downs, ...(hold > 0 ? { holdMs: hold } : {}) };
+}
+
+function semanticText(semantic: NonNullable<RecordingStepRecord['semantic']>, rows: RecordedRow[]): ProposalAction | undefined {
+  const target = semantic.target?.trim();
+  // Binding text to a field is required for a proposal. Without an explicit
+  // target the reviewed step goes to preflight as FIELD_REQUIRED.
+  if (!target) return undefined;
+  let firstSeq = 0;
+  let chunks = 0;
+  let maxChunk = 0;
+  for (const row of rows) {
+    const event = row.event;
+    if (event[0] === 'delay') {
+      if (typeof event[1] !== 'number' || event[1] < 0) return undefined;
+      continue;
+    }
+    if (event[0] !== 'text' || typeof event[1] !== 'string' || event[1] === '') return undefined;
+    if (!firstSeq) firstSeq = row.seq;
+    chunks++;
+    maxChunk = Math.max(maxChunk, event[1].length);
+  }
+  if (!chunks || !firstSeq) return undefined;
+  return {
+    type: 'text',
+    target,
+    ...(semantic.context ? { context: semantic.context } : {}),
+    text: '{{inputs.value' + firstSeq + '}}',
+    submit: false,
+    ...(chunks > 1 ? { chunkSize: maxChunk } : {}),
+  };
+}
+
+function semanticProposal(step: RecordingStepRecord, rows: RecordedRow[]): ProposalAction | undefined {
+  const semantic = step.semantic;
+  if (!semantic || semantic.version !== 1) return undefined;
+  const events = rows.map(row => row.event);
+  switch (semantic.action) {
+    case 'click': return semanticClick(semantic, events);
+    case 'press_key': return semanticKey(events);
+    case 'type_text': return semanticText(semantic, rows);
+    default: return undefined;
+  }
 }

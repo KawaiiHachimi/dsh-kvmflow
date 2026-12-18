@@ -3,6 +3,16 @@ import { DeviceControl } from './control.js';
 import { StoreError } from './store.js';
 const BEFORE_MIN_GAP_MS = 900;
 const AFTER_DEBOUNCE_MS = 700;
+function defaultSemanticName(action) {
+    switch (action) {
+        case 'click': return '点击 / Click';
+        case 'press_key': return '按键 / Key';
+        case 'type_text': return '输入文本 / Type text';
+        case 'scroll': return '滚轮 / Scroll';
+        case 'drag': return '拖动 / Drag';
+        case 'move': return '移动 / Move';
+    }
+}
 /** Durable write spacing while events stream in; boundaries always flush. */
 const FLUSH_INTERVAL_MS = 500;
 /** One active recording shared by both entry points. */
@@ -57,7 +67,7 @@ export class Recorder {
      * @param description - optional purpose.
      * @returns the new recording.
      */
-    async start(device, name, description = '', mode = 'manual') {
+    async start(device, name, description = '', mode = 'manual', options) {
         if (this.release) {
             throw new StoreError('RECORDING_ACTIVE', 'a recording is already active or starting');
         }
@@ -69,7 +79,8 @@ export class Recorder {
             deviceId: device.id,
             status: 'recording',
             mode,
-            ...(mode === 'ai' ? { reviewRequired: true } : {}),
+            ...(options?.origin === undefined ? {} : { origin: options.origin }),
+            ...(mode === 'ai' || options?.reviewRequired ? { reviewRequired: true } : {}),
             createdAt: now,
             updatedAt: now,
             observation: observationStats(),
@@ -111,7 +122,7 @@ export class Recorder {
         this.afterTimer = undefined;
     }
     /** One control batch has one before frame. Never record a rejected send. */
-    async send(device, events, actor, guard, capture = true, aim) {
+    async send(device, events, actor, guard, capture = true, aim, options) {
         const recording = this.active?.deviceId === device.id ? this.active : undefined;
         const paused = actor === 'panel' ? this.controls.manualPause(device.id) : undefined;
         const check = () => {
@@ -124,20 +135,31 @@ export class Recorder {
         if (!recording) {
             const release = paused ? undefined : this.controls.acquire(device.id, actor);
             try {
+                options?.onDispatch?.();
                 await this.clientFor(device).control(events, check);
             }
             finally {
                 release?.();
             }
-            return;
+            return {};
         }
-        await this.serial(async () => {
+        return this.serial(async () => {
             check();
             this.cancelAfter();
-            const before = capture && aim
-                ? await this.store.saveRecordingShot(recording.id, aim.data, 'target')
-                : capture && Date.now() - this.lastCaptureAt >= BEFORE_MIN_GAP_MS ? await this.shot(recording, device, 'before') : undefined;
+            let before;
+            if (capture && options?.before !== undefined) {
+                // The actual frame the caller showed the model. Never replace it with
+                // a throttled snapshot taken at a different moment.
+                before = await this.store.saveRecordingShot(recording.id, options.before, 'before');
+            }
+            else if (capture && aim) {
+                before = await this.store.saveRecordingShot(recording.id, aim.data, 'target');
+            }
+            else if (capture && Date.now() - this.lastCaptureAt >= BEFORE_MIN_GAP_MS) {
+                before = await this.shot(recording, device, 'before');
+            }
             check();
+            options?.onDispatch?.();
             await this.clientFor(device).control(events, check);
             for (const event of events) {
                 if (event[0] === 'keyboard') {
@@ -150,13 +172,51 @@ export class Recorder {
                     this.mouseDown = event[1] !== 0;
             }
             if (!capture)
-                return;
+                return {};
             const source = actor === 'panel' ? 'human' : 'ai';
+            const at = Date.now();
+            if (options?.semantic !== undefined) {
+                // One explicit model action is one reviewable step. The after frame
+                // is attached later from the frame the model actually receives; a
+                // missing frame leaves after/observed absent instead of guessing.
+                const semantic = options.semantic;
+                const pureMove = semantic.action === 'move';
+                let stepId;
+                if (!pureMove) {
+                    const name = (options.name ?? semantic.intent ?? '').trim() || defaultSemanticName(semantic.action);
+                    const step = {
+                        id: `st-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                        name,
+                        startSeq: recording.events.length + 1,
+                        endSeq: recording.events.length + events.length,
+                        source,
+                        ...(before === undefined ? {} : { before }),
+                        semantic,
+                        createdAt: at,
+                    };
+                    recording.steps.push(step);
+                    stepId = step.id;
+                }
+                for (const [index, event] of events.entries()) {
+                    recording.events.push({
+                        seq: recording.events.length + 1,
+                        at,
+                        event,
+                        source,
+                        ...(index === 0 && before ? { before } : {}),
+                    });
+                }
+                this.dirty = true;
+                this.flushTimer ??= setTimeout(() => {
+                    void this.serial(() => this.flush()).catch(error => console.error('[kvmflow] recording flush failed', error));
+                }, FLUSH_INTERVAL_MS);
+                // A bare move is not a business step; its raw events stay recorded.
+                return stepId === undefined ? {} : { stepId };
+            }
             if (recording.mode === 'ai' && !this.open) {
                 const previous = recording.steps.at(-1);
                 this.begin(recording, source === 'ai' ? 'AI 操作' : '人工接管', '', source, before ?? (previous ? previous.after : recording.startShot));
             }
-            const at = Date.now();
             for (const [index, event] of events.entries()) {
                 recording.events.push({ seq: recording.events.length + 1, at, event, source, ...(index === 0 && aim ? { clickTarget: aim.intent } : {}), ...(index === 0 && before ? { before } : {}) });
             }
@@ -183,6 +243,44 @@ export class Recorder {
             this.flushTimer ??= setTimeout(() => {
                 void this.serial(() => this.flush()).catch(error => console.error('[kvmflow] recording flush failed', error));
             }, FLUSH_INTERVAL_MS);
+            return {};
+        });
+    }
+    /**
+     * Attach the real post-action frame for a semantic step. Caller-supplied
+     * frames avoid the automatic after debounce. A result arriving after the
+     * recording stopped or switched is discarded.
+     */
+    async attachAfterFrame(recordingId, stepId, data, guard) {
+        return this.serial(async () => {
+            const live = () => {
+                const rec = this.active;
+                if (!rec || rec.id !== recordingId || this.closing || this.disposed)
+                    return undefined;
+                const step = rec.steps.at(-1);
+                if (!step || step.id !== stepId || step.source !== 'ai' || !step.semantic ||
+                    step.after !== undefined || step.endSeq !== rec.events.length || this.open !== undefined)
+                    return undefined;
+                return { rec, step };
+            };
+            if (!live())
+                return false;
+            guard();
+            if (!live())
+                return false;
+            const shot = await this.store.saveRecordingShot(recordingId, data, 'after');
+            // A stop or a new recording may have happened while the shot was saved.
+            guard();
+            const state = live();
+            if (!state)
+                return false;
+            const last = state.rec.events[state.step.endSeq - 1];
+            if (last)
+                last.after = shot;
+            state.step.after = shot;
+            this.dirty = true;
+            await this.flush();
+            return true;
         });
     }
     async flush() {
@@ -245,9 +343,18 @@ export class Recorder {
             if (!rec || rec.id !== id || this.closing || this.open || step?.id !== stepId ||
                 step.source !== 'ai' || step.endSeq !== rec.events.length || step.observed)
                 return;
-            const shot = await this.store.saveRecordingShot(id, data, 'observed');
+            // CUA already persisted the exact frame returned by this action. Its
+            // observation must not create a second copy or fill a missing frame.
+            const shot = step.semantic ? step.after : await this.store.saveRecordingShot(id, data, 'observed');
+            if (!shot)
+                return;
             guard();
             step.observed = { text, shot };
+            // A background CUA step has no predicted result. Its observed text is
+            // the postcondition shown by the real after frame, so reuse it as the
+            // authoring description only when one was explicitly supplied.
+            if (step.semantic !== undefined && !step.description)
+                step.description = text;
             this.dirty = true;
             await this.flush();
         });

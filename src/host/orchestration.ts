@@ -11,6 +11,7 @@ import type { RecordingRecord } from './types.js';
 
 export type DraftMode = 'smart' | 'sequence' | 'standard';
 export interface DraftProgress {
+  mode?: DraftMode;
   phase: 'evidence' | 'planning' | 'validating' | 'review' | 'failed' | 'ready';
   automatic: boolean;
   total?: number;
@@ -23,6 +24,13 @@ export interface DraftProgress {
   merged?: number;
   reason?: string;
   branches?: string[];
+  items?: Array<{
+    stepId: string; index: number; status: 'ready' | 'pending' | 'review' | 'failed' | 'running';
+    reason?: string; target?: string; context?: string; expect?: string; area?: string; until?: string;
+  }>;
+  reused?: number;
+  elapsedMs?: number;
+  requests?: number;
 }
 export interface DraftJob {
   mode: DraftMode;
@@ -141,7 +149,8 @@ function navigation(node: DraftNode) {
  * focus click, so absorbing the preceding click must not duplicate it. */
 function merge(previous: DraftNode, node: DraftNode, selectAll?: 'ctrl' | 'meta'): DraftNode | undefined {
   if (!previous || previous.guard || previous.review || previous.precondition || node.precondition || !navigation(previous)) return;
-  if (node.type === 'text' && !node.config.target && !node.config.submit) {
+  if (node.type === 'text' && !node.config.submit && (!node.config.target ||
+      (node.config.target === previous.config.target && node.config.context === previous.config.context))) {
     const { target, context } = previous.config;
     return { ...node, config: { ...node.config, target, ...(selectAll ? { selectAll } : {}), ...(context ? { context } : {}) } };
   }

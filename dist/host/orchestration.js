@@ -116,7 +116,8 @@ function navigation(node) {
 function merge(previous, node, selectAll) {
     if (!previous || previous.guard || previous.review || previous.precondition || node.precondition || !navigation(previous))
         return;
-    if (node.type === 'text' && !node.config.target && !node.config.submit) {
+    if (node.type === 'text' && !node.config.submit && (!node.config.target ||
+        (node.config.target === previous.config.target && node.config.context === previous.config.context))) {
         const { target, context } = previous.config;
         return { ...node, config: { ...node.config, target, ...(selectAll ? { selectAll } : {}), ...(context ? { context } : {}) } };
     }

@@ -14,7 +14,7 @@ import { observe, observationStats, type ObservationStats } from './observation.
 import { StoreError, type Store } from './store.js';
 import type { Recorder } from './recorder.js';
 import type { ClientFor } from './device.js';
-import type { DeviceRecord } from './types.js';
+import type { DeviceRecord, RecordingSemantic } from './types.js';
 import { normalizeKey, validateEvent, type LinkrEvent } from './linkr.js';
 import { jpegSize } from './image.js';
 import { frameToTarget } from './view.js';
@@ -46,6 +46,12 @@ interface KvmCuaSession {
   stopped: boolean;
   actions: number;
   last?: { data: Uint8Array; width: number; height: number };
+  /** Latest frame actually delivered to the model with its screenshot. */
+  shown?: { data: Uint8Array; width: number; height: number };
+  /** A sent action has no delivered after observation yet; further input is locked. */
+  needsObservation?: boolean;
+  /** Real after frame of the latest semantic action, cleared on the next call. */
+  pendingObservation?: { stepId: string; data: Uint8Array };
   finish?: () => void;
   handle?: { agent: any; dispose(): Promise<void> };
 }
@@ -60,6 +66,22 @@ export interface KvmCuaDeps {
 const MAX_ACTIONS = 80;
 const BUTTONS: Record<string, number> = { left: 1, right: 2, middle: 4 };
 const MODIFIER_KEYS = new Set(['ctrl', 'control', 'shift', 'alt', 'option', 'meta', 'win', 'windows', 'cmd', 'command']);
+const INPUT_ACTIONS = new Set(['click', 'drag', 'move', 'scroll', 'press_key', 'type_text']);
+
+function hintText(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const clean = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ').trim();
+  // Do not let a descriptive hint become a workflow template or an
+  // interpolation. Missing/unsafe hints stay absent.
+  if (clean === '' || clean.includes('{{') || clean.includes('}}')) return undefined;
+  return clean.length > max ? clean.slice(0, max) : clean;
+}
+
+/** Error text is model-visible and logged; never repeat an input's text back. */
+function redactInput(message: string, args: any): string {
+  const text = typeof args?.text === 'string' && args.text !== '' ? args.text : '';
+  return text === '' ? message : message.split(text).join('[redacted]');
+}
 
 const TOOL: VisionTool = {
   name: 'kvm_window',
@@ -82,7 +104,13 @@ const TOOL: VisionTool = {
       ms: { type: 'number', description: 'Milliseconds for wait (max 5000).' },
       reason: { type: 'string', description: 'Why human help is needed (blocked).' },
       summary: { type: 'string', description: 'Final result summary (done).' },
-      description: { type: 'string', description: 'Short note about this step for the recording log.' },
+      target: { type: 'string', description: 'Exact visible label or function of the control for click/drag/scroll, or the field for type_text. Put its window, row or dialog owner in context. Never use coordinates as a target; omit when uncertain.' },
+      context: { type: 'string', description: 'Window, row or dialog that owns the target. Omit when uncertain.' },
+      intent: { type: 'string', description: 'Short reusable name for this step, e.g. Open Settings. Omit when uncertain.' },
+      navigation: { type: 'boolean', description: 'True only for a single left click that reversibly opens a menu/page or focuses a field. Never for submitting or changing state.' },
+      kind: { type: 'string', enum: ['demonstration', 'exploration', 'correction'], description: 'Whether the step belongs to the demonstrated route, is an exploration, or corrects a mistake.' },
+      observed: { type: 'string', description: 'What the PREVIOUS action visibly produced in the screenshot returned by its tool call. Describe the immediate foreground state; never predict later results, copy private values or supply this when the after screenshot was missing.' },
+      sensitive: { type: 'boolean', description: 'True when this input would contain a password, verification code, token or other secret. Never put the secret in text; the Host blocks sensitive input before capture, sending or recording.' },
     },
   },
 };
@@ -95,7 +123,10 @@ function policy(deviceName: string): string {
     'For click/drag/move/scroll use the returned screenshot size. Keyboard: press_key is only for named keys (Enter, Escape, Tab, ArrowDown, Backspace, ...), modifier chords (ctrl+c, alt+tab, or key + modifiers) and navigation. Never use press_key for letters, digits or spaces: type_text is the only supported text entry and sends through the KVM text channel.',
     'INPUT METHOD CHECK (before every type_text): look at the taskbar input indicator in the latest screenshot (bottom-right on Windows). It must show 英 or ENG. If it shows 中, a Chinese punctuation/IME badge, or you cannot tell, switch to English first (Win+Space, or click the indicator and choose English) and take a screenshot to confirm it shows 英/ENG. Never type_text while the indicator is 中/Chinese.',
     'After type_text, read the returned screenshot carefully: the field must contain exactly the intended ASCII text and the input indicator must still show 英/ENG. If characters are missing, garbled, converted to Chinese or reordered, do not submit: switch to English input, clear the whole line (Ctrl+C at a console, Escape, or select-all + Backspace), re-observe, then retry type_text once. If it is still wrong, return blocked.',
-    'Use normal commands, paths, URLs and names you judge non-sensitive. For passwords, verification codes, tokens or other secrets never put them in type_text: return action blocked with a short reason.',
+    'For input actions add optional semantic hints: target (exact visible control label or function, never coordinates), context (window/row/dialog owner), intent (short step name), kind (demonstration, exploration or correction), and navigation:true only for a single reversible left click that opens a menu/page or focuses a field. Omit a hint when you cannot tell; the Host never invents it from coordinates.',
+    'In your NEXT kvm_window call, observed describes what the PREVIOUS action visibly produced in the screenshot that action returned: a short reusable check of the immediate foreground state. Do not predict later steps, include private values, paths or templates. Omit observed if that after screenshot was missing or you cannot tell.',
+    'Use normal commands, paths, URLs and names you judge non-sensitive. For passwords, verification codes, tokens or other secrets never put them in type_text: set sensitive:true (with target/context if known) or return action blocked with a short reason. The Host stops the session before capturing, sending or recording sensitive input; a human must handle it privately.',
+    'If a tool result says the fresh after screenshot could not be captured or delivered, further input is locked: do not retry that action; call kvm_window with action screenshot (or wait) and receive a new image first. If the Host reports a delivery error, the session is blocked for review; never resend it.',
     'If a command or tool is not found or an action does not work, change approach (another installed mechanism, a shorter command, or the system UI) instead of retrying blindly.',
     'Call action done only when the expected result is visibly demonstrated in a fresh screenshot. Call action blocked when you are genuinely stuck, need the user to decide, or action is not allowed.',
   ].join('\n');
@@ -108,7 +139,7 @@ function describe(args: any): string {
   if (a === 'move') return `move ${args.x},${args.y}`;
   if (a === 'scroll') return `scroll ${args.deltaY ?? 0},${args.deltaX ?? 0} at ${args.x},${args.y}`;
   if (a === 'press_key') return `key ${[...(Array.isArray(args.modifiers) ? args.modifiers : []), args.key].join('+')}`;
-  if (a === 'type_text') return `type ${JSON.stringify(String(args.text ?? '').slice(0, 60))}`;
+  if (a === 'type_text') return `type ${String(args.text ?? '').length} chars`;
   if (a === 'wait') return `wait ${args.ms ?? 500}ms`;
   return a;
 }
@@ -144,7 +175,7 @@ export class KvmCuaRunner {
     } catch (error) {
       throw new StoreError('MODEL_REQUIRED', error instanceof Error ? error.message : String(error));
     }
-    const recording = await this.deps.recorder.start(device, name, goal);
+    const recording = await this.deps.recorder.start(device, name, goal, 'manual', { origin: 'kvm-cua', reviewRequired: true });
     const now = Date.now();
     const view: KvmCuaSessionView = {
       id: `cua-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -191,6 +222,67 @@ export class KvmCuaRunner {
     this.session = undefined;
   }
 
+  private checkActive(session: KvmCuaSession, signal?: AbortSignal): void {
+    signal?.throwIfAborted?.();
+    if (session.stopped || this.session !== session || session.view.status !== 'running') {
+      throw new StoreError('CONTROL_EXPIRED', 'Background KVM CUA stopped');
+    }
+    if (this.deps.recorder.current()?.id !== session.view.recordingId) {
+      throw new StoreError('CONTROL_EXPIRED', 'Recording changed. Discard this result.');
+    }
+  }
+
+  private semanticFor(args: any, action: string): {
+    semantic: RecordingSemantic;
+    intent?: string;
+    target?: string;
+    context?: string;
+    navigation?: boolean;
+  } {
+    const target = hintText(args?.target, 200);
+    const context = hintText(args?.context, 200);
+    const intent = hintText(args?.intent, 200);
+    const navigation = action === 'click' && args?.navigation === true;
+    const kind: RecordingSemantic['kind'] = args?.kind === 'exploration' || args?.kind === 'correction' ? args.kind : 'demonstration';
+    const semantic: RecordingSemantic = {
+      version: 1,
+      action: action as RecordingSemantic['action'],
+      kind,
+      ...(intent ? { intent } : {}),
+      ...(target ? { target } : {}),
+      ...(context ? { context } : {}),
+      ...(navigation ? { navigation: true } : {}),
+    };
+    return {
+      semantic,
+      ...(intent ? { intent } : {}),
+      ...(target ? { target } : {}),
+      ...(context ? { context } : {}),
+      ...(navigation ? { navigation: true } : {}),
+    };
+  }
+
+  private sensitiveInput(args: any, action: string): boolean {
+    if (args?.sensitive === true) return true;
+    if (action !== 'type_text') return false;
+    const label = `${typeof args?.target === 'string' ? args.target : ''} ${typeof args?.context === 'string' ? args.context : ''}`;
+    return /密码|口令|验证码|令牌|密钥|隐私|password|passphrase|passcode|secret|\botp\b|\bpin\b|token|verification code/i.test(label);
+  }
+
+  /** Attach observed text to the immediately previous action's real after frame only. */
+  private async attachObserved(session: KvmCuaSession, args: any): Promise<void> {
+    const pending = session.pendingObservation;
+    session.pendingObservation = undefined;
+    if (!pending) return;
+    const observed = hintText(args?.observed, 500);
+    if (!observed) return;
+    try {
+      await this.deps.recorder.observeStep(session.view.recordingId, pending.stepId, observed, pending.data, () => this.checkActive(session));
+    } catch {
+      // A stopped/switched recording or a newer step discards the late result.
+    }
+  }
+
   private log(session: KvmCuaSession, kind: KvmCuaLogEntry['kind'], text: string): void {
     session.view.log.push({ at: Date.now(), kind, text: text.length > 300 ? text.slice(0, 300) + '…' : text });
     if (session.view.log.length > 120) session.view.log = session.view.log.slice(-120);
@@ -200,9 +292,10 @@ export class KvmCuaRunner {
   private finish(session: KvmCuaSession, status: KvmCuaStatus, text: string): void {
     if (session.view.status !== 'running') return;
     session.view.status = status;
+    session.pendingObservation = undefined;
+    session.needsObservation = false;
     if (status === 'blocked') session.view.blockedReason = text;
     if (status === 'failed') session.view.error = text;
-    if (status === 'completed' || status === 'blocked') session.view.observation = session.view.observation;
     this.log(session, status === 'completed' ? 'done' : status === 'blocked' ? 'blocked' : status === 'failed' ? 'failed' : 'stopped', text);
     session.finish?.();
   }
@@ -264,7 +357,7 @@ export class KvmCuaRunner {
   }
 
   private eventsFor(session: KvmCuaSession, device: DeviceRecord, args: any): { events: LinkrEvent[]; note: string } {
-    const last = session.last!;
+    const last = session.shown ?? session.last!;
     const action = String(args?.action ?? '');
     const delayNote = (events: LinkrEvent[]) => events;
     if (action === 'click') {
@@ -289,7 +382,9 @@ export class KvmCuaRunner {
       const steps = 10;
       for (let i = 1; i <= steps; i++) {
         const t = i / steps;
-        events.push(['mouse_abs', 0, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, 0, 0], ['delay', 30]);
+        // Keep the button held while moving; releasing between samples would
+        // turn a drag into a sequence of hover moves.
+        events.push(['mouse_abs', 1, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, 0, 0], ['delay', 30]);
       }
       events.push(['mouse_abs', 0, b.x, b.y, 0, 0]);
       return { events, note: describe(args) };
@@ -381,6 +476,18 @@ export class KvmCuaRunner {
               if (session.view.status !== 'running' || session.stopped) throw new Error('Background KVM CUA is not running');
               exec.signal?.throwIfAborted?.();
               const action = String(args?.action ?? '');
+              // Privacy comes before every other side effect, including
+              // attaching an earlier observation.
+              if (INPUT_ACTIONS.has(action) && this.sensitiveInput(args, action)) {
+                const reason = 'Sensitive input was blocked before capture, sending or recording. A human must enter passwords, verification codes, tokens or other secrets privately.';
+                this.log(session, 'action', '敏感输入已阻止 / Sensitive input withheld');
+                return finishTool('blocked', reason);
+              }
+              // observed belongs to the immediately preceding action's real
+              // after frame. Consume the pending context on every call so a
+              // later description can never be attached to an older frame.
+              await this.attachObserved(session, args);
+              this.checkActive(session, signal);
               if (toolCount >= MAX_ACTIONS) {
                 return finishTool('failed', `已达到最大操作次数 ${MAX_ACTIONS}，停止执行。 / Action limit reached.`);
               }
@@ -390,8 +497,13 @@ export class KvmCuaRunner {
               const fresh = async (settle?: number) => {
                 const frame = await this.stable(session, device, signal, settle);
                 const image = await visionImage(ctx, route, frame.data, stats, signal) as { type: 'image'; attachment: any };
+                session.shown = frame;
+                session.needsObservation = false;
                 return { frame, image };
               };
+              let sent = false;
+              let dispatched = false;
+              let note = '';
               try {
                 if (action === 'done') {
                   const summary = String(args?.summary ?? '').trim() || '模型声明目标已完成';
@@ -403,7 +515,9 @@ export class KvmCuaRunner {
                 if (action === 'blocked') {
                   const reason = String(args?.reason ?? '').trim() || '模型需要人工帮助';
                   let image: { type: 'image'; attachment: any } | undefined;
-                  try { image = (await fresh(150)).image; } catch { /* optional */ }
+                  if (args?.sensitive !== true) {
+                    try { image = (await fresh(150)).image; } catch { /* optional */ }
+                  }
                   this.log(session, 'action', `阻塞：${reason}`);
                   return finishTool('blocked', reason, image);
                 }
@@ -417,30 +531,96 @@ export class KvmCuaRunner {
                   const { image } = await fresh(0);
                   return { content: [{ type: 'text', text: `Fresh screenshot attached (${session.last!.width}×${session.last!.height} px). Coordinates are pixels in this image.` }, image] };
                 }
-                const { events, note } = this.eventsFor(session, device, args);
+                if (!INPUT_ACTIONS.has(action)) throw new Error(`unsupported action ${JSON.stringify(action)}`);
+                if (session.needsObservation) {
+                  this.log(session, 'action', '等待新观察 / Fresh observation required before more input');
+                  return { content: [{ type: 'text', text: 'Action rejected without sending input: the previous input was sent but its fresh screenshot was not delivered. Call kvm_window with action screenshot (or wait) and receive a new image before any further input. Do not resend the previous action blindly.' }] };
+                }
+                const plan = this.eventsFor(session, device, args);
+                note = plan.note;
+                const { events } = plan;
                 for (const event of events) validateEvent(event, 0);
-                this.log(session, 'action', note || String(args?.description ?? action));
-                await recorder.send(device, events, 'agent', () => {
-                  if (signal.aborted || session.stopped || session.view.status !== 'running') throw new StoreError('CONTROL_EXPIRED', 'Background KVM CUA stopped');
-                });
+                const hints = this.semanticFor(args, action);
+                let result: { stepId?: string };
+                try {
+                  result = await recorder.send(device, events, 'agent', () => this.checkActive(session, signal), true, undefined, {
+                    semantic: hints.semantic,
+                    ...(hints.intent ? { name: hints.intent } : {}),
+                    before: (session.shown ?? session.last!).data,
+                    onDispatch: () => { dispatched = true; },
+                  });
+                } catch (error) {
+                  if (signal.aborted || session.stopped || this.session !== session) throw error;
+                  const detail = redactInput(error instanceof Error ? error.message : String(error), args);
+                  if (dispatched) {
+                    const reason = `Input delivery for ${note} was interrupted: ${detail.slice(0, 160)}. Its result is unknown and the input must not be resent blindly. The session is blocked for review.`;
+                    return finishTool('blocked', reason);
+                  }
+                  throw error;
+                }
+                sent = true;
+                this.log(session, 'action', note);
                 const settle = action === 'type_text' ? 380 : action === 'press_key' ? 300 : 260;
-                const { image } = await fresh(settle);
-                const extra = typeof args?.description === 'string' && args.description.trim() !== '' ? ` (${args.description.trim()})` : '';
+                let frame: { data: Uint8Array; width: number; height: number };
+                try {
+                  frame = await this.stable(session, device, signal, settle);
+                } catch (error) {
+                  if (signal.aborted || session.stopped || this.session !== session) throw error;
+                  const detail = redactInput(error instanceof Error ? error.message : String(error), args);
+                  session.needsObservation = true;
+                  this.log(session, 'action', '已发送，后帧不可用 / Sent; screenshot unavailable');
+                  return { content: [{ type: 'text', text: `Action ${note} was sent, but the fresh screenshot could not be captured: ${detail}. The input was NOT rejected and must not be retried blindly. Input is locked until you call kvm_window with action screenshot (or wait) and receive a new image.` }] };
+                }
+                let attached = false;
+                if (result.stepId !== undefined) {
+                  try {
+                    attached = await recorder.attachAfterFrame(session.view.recordingId, result.stepId, frame.data, () => this.checkActive(session, signal));
+                  } catch (error) {
+                    if (signal.aborted || session.stopped || this.session !== session) throw error;
+                    attached = false;
+                  }
+                }
+                // A late after frame after stop/switch must not become evidence
+                // for the next call's observed description.
+                this.checkActive(session, signal);
+                let image: { type: 'image'; attachment: any };
+                try {
+                  image = await visionImage(ctx, route, frame.data, stats, signal) as { type: 'image'; attachment: any };
+                } catch (error) {
+                  if (signal.aborted || session.stopped || this.session !== session) throw error;
+                  const detail = redactInput(error instanceof Error ? error.message : String(error), args);
+                  session.needsObservation = true;
+                  return { content: [{ type: 'text', text: `Action ${note} was sent. The fresh screenshot could not be attached to the tool result: ${detail}. Do not resend it blindly. Input is locked until you call kvm_window with action screenshot (or wait) and receive a new image.` }] };
+                }
+                this.checkActive(session, signal);
+                session.shown = frame;
+                session.needsObservation = false;
+                // Only a delivered image can become the previous action's
+                // observation evidence for the next call.
+                session.pendingObservation = attached && result.stepId !== undefined
+                  ? { stepId: result.stepId, data: frame.data }
+                  : undefined;
                 const reminder = action === 'type_text'
                   ? ' The text was sent through the KVM text channel. Check the screenshot: the field must show exactly the intended ASCII text and the taskbar input indicator must show 英/ENG. If not, do not press Enter: switch to English, clear the line and retry type_text once.'
                   : ' Verify the result in this image before the next action.';
                 return {
                   content: [
-                    { type: 'text', text: `Action ${note}${extra} done. Fresh screenshot attached (${session.last!.width}×${session.last!.height} px).${reminder}` },
+                    { type: 'text', text: `Action ${note} done. Fresh screenshot attached (${frame.width}×${frame.height} px).${reminder}` },
                     image,
                   ],
                 };
               } catch (error) {
-                if (signal.aborted || session.stopped) throw error;
-                const message = error instanceof Error ? error.message : String(error);
+                if (signal.aborted || session.stopped || this.session !== session) throw error;
+                const message = redactInput(error instanceof Error ? error.message : String(error), args);
+                if (sent) {
+                  // The input already reached the device. Never report it as
+                  // rejected/unsent or replay it automatically.
+                  return finishTool('blocked', `Action ${note} was sent, but its post-action step failed: ${message.slice(0, 160)}. The session is blocked for review; do not resend it blindly.`);
+                }
                 this.log(session, 'action', `无效操作：${message.slice(0, 160)}`);
                 let image: { type: 'image'; attachment: any } | undefined;
                 try { image = (await this.stable(session, device, signal, 0)).data ? ((await visionImage(ctx, route, session.last!.data, stats, signal)) as { type: 'image'; attachment: any }) : undefined; } catch { /* optional */ }
+                if (image) session.shown = session.last;
                 return { content: [{ type: 'text', text: `Action rejected without sending input: ${message}. Fresh screenshot attached (${session.last?.width ?? '?'}×${session.last?.height ?? '?'} px).` }, ...(image ? [image] : [])] };
               }
             },
@@ -483,6 +663,7 @@ export class KvmCuaRunner {
       // Initial observation is delivered directly to the model together with the task.
       const first = await this.stable(session, device, signal, 0);
       const firstImage = await visionImage(ctx, route, first.data, stats, signal) as { type: 'image'; attachment: any };
+      session.shown = first;
       const prompt = [
         `Goal: ${session.view.goal}`,
         ...(session.view.expected === '' ? [] : [`Expected result: ${session.view.expected}`]),

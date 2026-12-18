@@ -61,6 +61,7 @@ function recordingSummaryOf(recording: RecordingRecord): RecordingSummary {
     updatedAt: recording.updatedAt,
     ...(recording.mode === undefined ? {} : { mode: recording.mode }),
     ...(recording.ai?.status === undefined ? {} : { aiStatus: recording.ai.status }),
+    ...(recording.origin === undefined ? {} : { origin: recording.origin }),
   };
 }
 
@@ -674,6 +675,28 @@ export class Store {
 
   async readRecordingShot(id: string, relative: string): Promise<Uint8Array> {
     return readFile(this.recordingShotPath(id, relative));
+  }
+
+  /** Draft progress is stored next to the recording evidence, separate from the
+   * review/updated timestamps of the recording itself. */
+  draftPath(id: string): string {
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new StoreError('INVALID_INPUT', 'Invalid recording id');
+    return join(this.recordingDir(id), 'draft.json');
+  }
+
+  async readDraftText(id: string): Promise<string | undefined> {
+    try {
+      return await readFile(this.draftPath(id), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  async writeDraftText(id: string, text: string): Promise<void> {
+    const path = this.draftPath(id);
+    await mkdir(this.recordingDir(id), { recursive: true, mode: 0o700 });
+    await writeStateFile(path, text);
   }
 
   private fixedPath(id: string): string {
