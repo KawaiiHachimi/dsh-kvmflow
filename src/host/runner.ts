@@ -1168,11 +1168,15 @@ export class Runner {
     const device = runtime.device;
     const client = this.clientFor(device);
     const runId = runtime.run.id;
-    // Locating depends only on pixels and the intent. Reuse an answer for a
-    // byte-identical frame (for example a scroll loop or a retried node);
-    // every click still goes through its own motion and point checks.
+    // Never carry a candidate across input, operator intervention or a stage boundary.
     const locateCache = new Map<string, Awaited<ReturnType<typeof locateWithVision>>>();
+    async function timed<T>(key:'locateMs'|'focusMs'|'verifyMs'|'stateMs', work:()=>Promise<T>) {
+      const start = Date.now();
+      try { return await work(); }
+      finally { if (runtime.run.observation) runtime.run.observation[key] += Date.now()-start; }
+    }
     return {
+      invalidate: () => locateCache.clear(),
       signal: runtime.controller.signal,
       observation: runtime.run.observation,
       device: {
@@ -1186,12 +1190,13 @@ export class Runner {
         } : {}),
         snapshot: signal => captureFrame(runtime.run.observation, () => client.snapshot(signal ?? runtime.controller.signal)),
         control: async (events: LinkrEvent[]) => {
+          locateCache.clear();
           if (events.length > 0) await client.control(events, () => runtime.controller.signal.throwIfAborted());
         },
         ...(device.viewMapping === undefined ? {} : { viewMapping: device.viewMapping }),
       },
       vision: {
-        check: async request => verifyWithVision(this.ctx, {
+        check: request => timed('verifyMs', () => verifyWithVision(this.ctx, {
           data: request.data,
           condition: request.condition,
           nextTarget: request.nextTarget,
@@ -1200,8 +1205,8 @@ export class Runner {
           ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
           signal: runtime.controller.signal,
           observation: runtime.run.observation,
-        }),
-        classify: async request => classifyWithVision(this.ctx, {
+        })),
+        classify: request => timed('stateMs', () => classifyWithVision(this.ctx, {
           targets: request.targets, fields: request.fields, strict: request.strict,
           data: request.data,
           labels: request.labels,
@@ -1210,7 +1215,7 @@ export class Runner {
           ...(runtime.reasoningEffort === undefined ? {} : { reasoningEffort: runtime.reasoningEffort }),
           signal: runtime.controller.signal,
           observation: runtime.run.observation,
-        }),
+        })),
         extract: async request => extractWithVision(this.ctx, {
           data: request.data,
           fields: request.fields,
@@ -1220,16 +1225,16 @@ export class Runner {
           signal: runtime.controller.signal,
           observation: runtime.run.observation,
         }),
-        confirmPoint: request => confirmPointWithVision(this.ctx, {
+        confirmPoint: request => timed('locateMs', () => confirmPointWithVision(this.ctx, {
           ...request, model: runtime.visionModel, reasoningEffort: runtime.reasoningEffort,
           signal: runtime.controller.signal, observation: runtime.run.observation,
-        }),
-        locate: async request => {
+        })),
+        locate: request => timed(request.focus ? 'focusMs' : 'locateMs', async () => {
           const key = `${sha256(request.data)}|${JSON.stringify([
             request.target, request.context ?? '', request.navigation === true, request.focus === true,
             request.scrollArea ?? '', request.correction ?? '',
           ])}`;
-          const cached = locateCache.get(key);
+          const cached = request.focus ? undefined : locateCache.get(key);
           if (cached !== undefined) return cached;
           const located = await locateWithVision(this.ctx, {
             correction: request.correction, navigation: request.navigation, focus: request.focus, scrollArea: request.scrollArea,
@@ -1244,7 +1249,7 @@ export class Runner {
           // Only a positive location is memoized. Negative/ambiguous answers
           // may be repeated after an operator repairs the workflow or its
           // conditions on the same frame, where a fresh look is expected.
-          if (located.found && !located.ambiguous) {
+          if (!request.focus && located.found && !located.ambiguous) {
             if (locateCache.size >= 64) {
               const oldest = locateCache.keys().next().value;
               if (oldest !== undefined) locateCache.delete(oldest);
@@ -1252,7 +1257,7 @@ export class Runner {
             locateCache.set(key, located);
           }
           return located;
-        },
+        }),
       },
       saveShot: async (tag, data) => {
         const rel = await this.store.saveRunShot(runId, data, tag);

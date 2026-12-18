@@ -161,7 +161,7 @@ export function linearFlow(options) {
             nodes[check.id] = {
                 type: 'vision_classify', name: check.title,
                 config: {
-                    prompt: 'Identify the exact active window, object and state. Require positive evidence. Unknown for ambiguity, unrelated overlays, incomplete input or loading. ' + (check.context ?? ''),
+                    prompt: 'Identify the exact active window, object and state. Require positive evidence. Unknown for ambiguity, unrelated overlays, disabled controls or incomplete input. Never infer ready from absence or loading. ' + (check.context ?? ''),
                     labels: { ready: check.ready, needed: check.needed }, share: true,
                 },
                 next: { ready, needed: node.id, unknown: check.help }, maxVisits: 4,

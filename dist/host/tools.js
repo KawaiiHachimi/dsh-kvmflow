@@ -975,7 +975,7 @@ export function registerTools(deps) {
     });
     register({
         name: 'kvmflow_workflow_generate',
-        description: 'Build a v2 draft from reviewed key steps. Give each step a proposed stepId, explicit action, or reviewed eventRange. Tasks, targeted fields and clicks need a visual result. Add branches with flow_patch. Use secret inputs for sensitive values.',
+        description: 'Build a v2 draft from reviewed key steps in order. Use a proposed stepId, explicit action, or reviewed eventRange. Bind text to a named field and declared input; use secret without defaults for private values. Never copy raw text or pointer presses. Clicks, fields and tasks require visual results. Add reviewed branches with flow_patch. Do not run the draft.',
         parameters: objectSchema({
             recordingId: { type: 'string' },
             name: { type: 'string' },

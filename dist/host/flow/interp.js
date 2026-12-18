@@ -99,6 +99,7 @@ export class Interpreter {
         }
     }
     clearObservations() {
+        this.host.invalidate?.();
         this.visionCache.clear();
         this.classifyCache.clear();
         this.suggested = undefined;
@@ -118,6 +119,8 @@ export class Interpreter {
     }
     async sendInput(events) {
         this.dispatch = 'pending';
+        if (this.host.observation)
+            this.host.observation.inputBatches++;
         this.visionCache.clear();
         this.classifyCache.clear();
         this.suggested = undefined;
@@ -157,6 +160,7 @@ export class Interpreter {
                 }
                 finally {
                     deadline.at += Date.now() - paused;
+                    this.clearObservations();
                 }
             },
         };
@@ -408,6 +412,8 @@ export class Interpreter {
                 // This can include part of a physical HID sequence. Never implicitly repeat it.
                 const observedScrollStop = node.type === 'scroll' && node.config.until && error instanceof TargetUnavailable && this.dispatch === 'sent';
                 if (error instanceof UncertainInput || (this.dispatch !== 'none' && !observedScrollStop)) {
+                    if (this.host.observation && this.dispatch !== 'none')
+                        this.host.observation.uncertainInputs++;
                     const uncertain = error instanceof UncertainInput ? error : new UncertainInput('Input may have been delivered. Verify the screen before continuing.', undefined, evidence);
                     this.bumpResult(node.id, { status: 'failed' });
                     this.recordVisit(node, 'error', Date.now(), Date.now() - started, { interrupted: true, reason: uncertain.message, before: uncertain.before, after: uncertain.after });
@@ -923,12 +929,28 @@ export class Interpreter {
                 targets[label] = this.clickIntent(next.config);
             }
         }
-        const verdict = await this.visionClassify(frame, labels, String(config.prompt), {
+        // Loading is an internal scheduling hint, never a new routable port. Only
+        // offer it on the existing three-way preparation contract, never on a task.
+        const preparation = node.type === 'vision_classify' && this.document.limits.smartWait &&
+            config.share && labels.ready && labels.needed && Object.keys(labels).length === 2 && node.next.unknown;
+        const states = preparation ? { ...labels, loading: 'Visible progress in the requested window; the view is not ready. Not an error or unrelated dialog.' } : labels;
+        const query = {
             ...(Object.keys(targets).length ? { targets } : {}),
             ...(Array.isArray(config.fields) ? { fields: config.fields } : {}),
             ...(node.type === 'task' || config.share ? { strict: true } : {}),
-        });
-        if (verdict.candidate?.found && Object.hasOwn(targets, verdict.label)) {
+        };
+        let verdict = await this.visionClassify(frame, states, String(config.prompt), query);
+        for (let retry = 0; preparation && verdict.label === 'loading' && retry < 2; retry++) {
+            if (this.host.observation)
+                this.host.observation.loadingChecks++;
+            await this.host.sleep(retry ? 800 : 400);
+            this.host.signal.throwIfAborted();
+            frame = await this.capture(`node-${node.id}-loading`);
+            verdict = await this.visionClassify(frame, states, String(config.prompt), query);
+        }
+        if (preparation && verdict.label === 'loading')
+            verdict = { label: 'unknown', reason: 'Still loading after bounded observation.' };
+        if (verdict.candidate?.found && !verdict.candidate.ambiguous && Object.hasOwn(targets, verdict.label)) {
             this.suggested = { nodeId: node.next[verdict.label], intent: targets[verdict.label], candidate: verdict.candidate, hash: frame.hash };
         }
         return {
@@ -1057,7 +1079,11 @@ export class Interpreter {
                             locate: request => { this.takeVisionBudget(); return this.host.vision.locate(request); },
                             confirmPoint: request => { this.takeVisionBudget(); return this.host.vision.confirmPoint(request); },
                         },
-                        onRetry: reason => this.host.log('warn', `Re-locating ${node.id} before input: ${reason}`),
+                        onRetry: reason => {
+                            if (this.host.observation)
+                                this.host.observation.relocations++;
+                            this.host.log('warn', `Re-locating ${node.id} before input: ${reason}`);
+                        },
                     });
                     before = await saveLatest();
                     relocated = result.attempts > 1;
@@ -1301,6 +1327,7 @@ export class Interpreter {
         };
     }
     async runSubflow(node, config) {
+        this.clearObservations();
         if (this.depth + 1 > MAX_DEPTH)
             throw new NodeFailure(node.id, `subflow depth limit ${MAX_DEPTH} reached`);
         const id = String(config.workflow ?? '');
@@ -1346,6 +1373,7 @@ export class Interpreter {
         }
         finally {
             this.state.visionCalls = childState.visionCalls;
+            this.clearObservations();
         }
         if (outcome.disposition === 'uncertain')
             throw new UncertainInput('Subflow result unconfirmed. Check the screen.');
@@ -1401,18 +1429,18 @@ export class Interpreter {
         if (cached !== undefined) {
             if (this.host.observation)
                 this.host.observation.cacheHits++;
-            return { passed: cached.verdict, reason: `${cached.reason} (cached)` };
+            return { passed: cached.verdict, blocked: cached.blocked, reason: `${cached.reason} (cached)` };
         }
         this.takeVisionBudget();
         try {
             const verdict = await this.host.vision.check({ data: frame.data, condition, ...(context === undefined ? {} : { context }),
                 ...(next ? { nextTarget: next.intent } : {}) });
-            const passed = verdict.passed && (!explicit || /^\s*(?:PASS|通过)[ \t]*(?:\r?\n|$)/i.test(verdict.raw));
+            const passed = !verdict.blocked && verdict.passed && (!explicit || /^\s*(?:PASS|通过)[ \t]*(?:\r?\n|$)/i.test(verdict.raw));
             if (passed && next && verdict.candidate?.found && !verdict.candidate.ambiguous && /^\s*PASS[ \t]*(?:\r?\n|$)/i.test(verdict.raw)) {
                 this.suggested = { ...next, candidate: { ...verdict.candidate, simple: false, navigation: false }, hash: frame.hash };
             }
-            this.visionCache.set(key, { verdict: passed, reason: verdict.reason });
-            return { passed, reason: verdict.reason };
+            this.visionCache.set(key, { verdict: passed, blocked: verdict.blocked, reason: verdict.reason });
+            return { passed, blocked: verdict.blocked, reason: verdict.reason };
         }
         catch (error) {
             throw new Error(`vision check failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1450,7 +1478,10 @@ export class Interpreter {
         const mode = spec.mode ?? 'none';
         if (mode === 'none')
             return { passed: true, reason: 'no verification requested' };
-        const settleMs = Math.max(0, spec.settleMs ?? 800);
+        const smart = mode === 'vision' && this.document.limits.smartWait;
+        const type = this.document.nodes[this.state.currentNodeId ?? '']?.type;
+        const initial = !smart ? 800 : tag.endsWith('-precondition') ? 0 : type === 'text' ? 380 : type === 'click' ? 260 : 300;
+        const settleMs = Math.max(0, spec.settleMs ?? initial);
         if (settleMs > 0)
             await this.host.sleep(settleMs);
         const timeoutSec = Math.max(1, spec.timeoutSec ?? 12);
@@ -1483,8 +1514,16 @@ export class Interpreter {
                 this.host.log('warn', `${tag}: ${message}; checking again`);
                 last = { passed: false, reason: message, frame };
             }
-            if (last.passed)
+            if (last.passed) {
+                if (smart)
+                    this.lastInputAt = undefined;
                 return last;
+            }
+            if (smart && last.blocked) {
+                if (this.host.observation)
+                    this.host.observation.blockedChecks++;
+                break;
+            }
             if (Date.now() + pollMs > deadline)
                 break;
             await this.host.sleep(pollMs);
@@ -1516,7 +1555,7 @@ export class Interpreter {
         }
         if (mode === 'vision') {
             const verdict = await this.visionCheck(frame, spec.prompt?.trim() || 'the screen shows progress away from the previous state', undefined, explicit, next);
-            return { passed: verdict.passed, reason: verdict.reason };
+            return verdict;
         }
         return { passed: false, reason: `unsupported verification mode ${JSON.stringify(mode)}` };
     }

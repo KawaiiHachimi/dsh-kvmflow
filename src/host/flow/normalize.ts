@@ -154,7 +154,7 @@ function normalizeVerify(input: unknown, fallbackMode: VerifySpec['mode'], path:
     mode: mode as VerifySpec['mode'],
     ...(typeof input.prompt === 'string' ? { prompt: input.prompt } : {}),
     ...(typeof input.image === 'string' ? { image: input.image } : {}),
-    settleMs: Math.max(0, asNumber(input.settleMs, 800)),
+    ...(input.settleMs === undefined ? {} : { settleMs: Math.max(0, asNumber(input.settleMs, 800)) }),
     timeoutSec: Math.max(1, asNumber(input.timeoutSec, 12)),
     pollMs: Math.max(100, asNumber(input.pollMs, 600)),
     ...(typeof input.changed === 'boolean' ? { changed: input.changed } : {}),

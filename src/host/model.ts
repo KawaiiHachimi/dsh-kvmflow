@@ -36,6 +36,7 @@ export interface AvailableModel {
 
 export interface VisionVerdict {
   passed: boolean;
+  blocked?: boolean;
   candidate?: Location;
   reason: string;
   raw: string;
@@ -314,6 +315,7 @@ export async function verifyWithVision(ctx: any, request: VisionRequest): Promis
     'A search with an IME candidate popup or unfinished composition is pending even if the list appears empty. Never PASS that search.',
     'For a control required to be visible and actionable, FAIL if clipped, obstructed, disabled, ambiguous or off-screen. Seeing a parent menu, a partial label or a nearby row is insufficient. For presence-only checks require unambiguous evidence. FAIL if still loading, in error or missing the required element.',
     'Call verify_screen exactly once with passed and a short reason. If tools are unavailable, answer PASS or FAIL on the first line and one short reason on the second.',
+    'For a definite blocking error, wrong foreground dialog or disabled required control on a fully loaded page, return passed=false and blocked=true. Never mark loading, animation or uncertainty as blocked.',
     '',
     `Success condition: ${request.condition}`,
     ...(request.context === undefined || request.context === '' ? [] : ['', `Step context: ${request.context}`]),
@@ -330,6 +332,7 @@ export async function verifyWithVision(ctx: any, request: VisionRequest): Promis
       type: 'object', additionalProperties: false, required: ['passed', 'reason'],
       properties: {
         passed: { type: 'boolean' },
+        blocked: { type: 'boolean', description: 'Definite obstacle; more waiting cannot resolve it.' },
         reason: { type: 'string', description: 'Short evidence from the screen.' },
         ...(request.nextTarget ? {
           candidate: {
@@ -346,6 +349,7 @@ export async function verifyWithVision(ctx: any, request: VisionRequest): Promis
   const structured = parseJsonObject(text);
   if (structured !== undefined && typeof structured.passed === 'boolean') {
     const reason = typeof structured.reason === 'string' ? structured.reason.slice(0, 500) : '';
+    if (structured.blocked === true) return { passed:false, blocked:true, reason, raw:`FAIL\n${reason}` };
     const verdict: VisionVerdict = { passed: structured.passed, reason, raw: `${structured.passed ? 'PASS' : 'FAIL'}\n${reason}` };
     if (request.nextTarget && structured.passed && isRecord(structured.candidate)) {
       const candidate = parseLocation({ status: 'unique', ...structured.candidate });

@@ -91,12 +91,29 @@ export function composeFlows(options: ComposeOptions): { document: FlowDocument;
   let maxNodeVisits = 1000;
   let timeoutSec = 7200;
   let maxVisionCalls = 400;
+  const smartWait = options.stages.every(stage => stage.document.limits.smartWait);
+  const handoffs = options.stages.map(({document}, index) => {
+    const first = document.nodes[document.start];
+    if (!index || !first || ['vision','image'].includes(first.precondition?.mode ?? '')) return;
+    // A shortcut alone cannot identify the foreground window left by the last stage.
+    if (!['key','shortcut','sequence'].includes(first.type) && !(first.type === 'task' &&
+        Array.isArray(first.config.actions) && ['key','shortcut'].includes(first.config.actions[0]?.type))) return;
+    return `handoff${index+1}`;
+  });
+  const confirmEntry = (index:number, target:string) => ({
+    type:'human', name:'核对阶段入口 / Check stage entry',
+    config:{operatorOnly:true, message:`请确认目标窗口与输入焦点 / Confirm window and focus: ${options.stages[index].document.name}`,
+      options:[{name:'confirmed',label:'已核对 / Confirmed'}]}, next:{confirmed:target},
+  });
 
   for (const stage of options.stages) {
     const doc = stage.document;
     if (bios === undefined && doc.bios !== undefined) bios = { ...doc.bios };
     if (visionModel === undefined && doc.visionModel !== undefined) visionModel = { ...doc.visionModel };
     for (const [key, spec] of Object.entries(doc.inputs ?? {})) {
+      if (Object.hasOwn(inputs,key) && inputs[key].type !== spec.type && [inputs[key].type,spec.type].includes('secret')) {
+        throw new Error(`Conflicting private input types across stages: ${key}`);
+      }
       if (!Object.hasOwn(inputs, key)) inputs[key] = { ...spec };
     }
     for (const [key, val] of Object.entries(doc.vars ?? {})) {
@@ -117,7 +134,8 @@ export function composeFlows(options: ComposeOptions): { document: FlowDocument;
 
     options.stages.forEach((stage, index) => {
       const id = stageIds[index];
-      const nextTarget = stageIds[index + 1] ?? 'done';
+      const nextTarget = handoffs[index+1] ?? stageIds[index + 1] ?? 'done';
+      if (handoffs[index]) nodes[handoffs[index]] = confirmEntry(index,id);
       const policy = stage.onFailure ?? 'pause';
       const passInputs: Record<string, string> = {};
       for (const key of Object.keys(stage.document.inputs ?? {})) {
@@ -152,7 +170,7 @@ export function composeFlows(options: ComposeOptions): { document: FlowDocument;
       start: stageIds[0],
       inputs,
       vars,
-      limits: { maxNodeVisits, timeoutSec, maxVisionCalls },
+      limits: { maxNodeVisits, timeoutSec, maxVisionCalls, smartWait },
       ...(bios === undefined ? {} : { bios }),
       ...(visionModel === undefined ? {} : { visionModel }),
       nodes,
@@ -174,7 +192,7 @@ export function composeFlows(options: ComposeOptions): { document: FlowDocument;
       const { idMap, stage } = stageMaps[cursor];
       const startNode = stage.document.nodes[stage.document.start];
       if (startNode !== undefined && !isSuccessEnd(startNode)) {
-        return idMap.get(stage.document.start) as string;
+        return handoffs[cursor] ?? idMap.get(stage.document.start)!;
       }
     }
     return 'done';
@@ -187,6 +205,7 @@ export function composeFlows(options: ComposeOptions): { document: FlowDocument;
     const nextEntry = entryOf(index + 1);
     const policy = stage.onFailure ?? 'pause';
     const doc = stage.document;
+    if (handoffs[index]) nodes[handoffs[index]] = confirmEntry(index,idMap.get(doc.start)!);
 
     for (const [oldId, node] of Object.entries(doc.nodes)) {
       // Success end nodes are replaced by a direct transition to the next stage.
@@ -243,7 +262,7 @@ export function composeFlows(options: ComposeOptions): { document: FlowDocument;
     start: entryOf(0),
     inputs,
     vars,
-    limits: { maxNodeVisits, timeoutSec, maxVisionCalls },
+    limits: { maxNodeVisits, timeoutSec, maxVisionCalls, smartWait },
     ...(bios === undefined ? {} : { bios }),
     nodes,
   }, { fallbackId: options.id });

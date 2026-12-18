@@ -18,12 +18,8 @@ export interface FlowLimits {
   maxNodeVisits: number;
   timeoutSec: number;
   maxVisionCalls: number;
-  /**
-   * When an action's verification fails, ask the vision model where the screen
-   * really is (still before the action, at the expected state, or already a few
-   * steps ahead) and repeat the action or jump forward instead of pausing.
-   * Defaults to true.
-   */
+  /** Legacy compatibility flag. Never authorizes a repeat or implicit jump;
+   * optional preparation is expressed by reviewed state branches instead. */
   autoRecover?: boolean;
   /**
    * Before an action, wait up to this long for two identical consecutive frames
