@@ -172,13 +172,17 @@ export class SmartRecorder {
     agent(args, caller, signal) {
         const current = this.session;
         const session = current && !isTerminal(current.status) ? current : undefined;
-        if (!session && args.recordingId !== undefined)
+        const cua = !session && args.recordingId !== undefined && this.recorder.current()?.origin === 'kvm-cua' &&
+            this.recorder.current()?.id === args.recordingId ? this.recorder.current() : undefined;
+        if (!session && args.recordingId !== undefined && cua === undefined)
             throw new StoreError('SMART_ENDED', 'This recording has ended.');
         if (session && args.deviceId && args.deviceId !== session.deviceId)
             throw new StoreError('SMART_DEVICE', 'Wrong recording device.');
+        if (cua && args.deviceId && args.deviceId !== cua.deviceId)
+            throw new StoreError('SMART_DEVICE', 'Wrong recording device.');
         if (session)
             this.bind(args.recordingId, caller);
-        const device = this.store.getDevice(session?.deviceId ?? args.deviceId);
+        const device = this.store.getDevice(session?.deviceId ?? args.deviceId ?? cua?.deviceId);
         const epoch = session?.epoch;
         const activitySignal = session?.observationController.signal;
         const observationSignal = activitySignal && signal ? AbortSignal.any([activitySignal, signal]) : activitySignal ?? signal;
@@ -221,6 +225,10 @@ export class SmartRecorder {
                 return this.drainGuidance(session);
             },
             send: async (events, aim) => {
+                const active = this.recorder.current();
+                if (active?.deviceId === device.id && active.origin === 'kvm-cua') {
+                    throw new StoreError('CUA_ACTIVE', 'Background KVM CUA owns this device. Wait for it to finish or stop it with cua.stop.');
+                }
                 requireObservation();
                 if (!aim && hasPointerPress(events))
                     throw new StoreError('TARGET_REQUIRED', 'A verified target is required for pointer input.');
@@ -266,6 +274,10 @@ export class SmartRecorder {
         const current = this.session;
         const session = current && current.deviceId === device.id && !isTerminal(current.status) ? current : undefined;
         const check = () => {
+            const active = this.recorder.current();
+            if (active?.deviceId === device.id && active.origin === 'kvm-cua') {
+                throw new StoreError('CUA_ACTIVE', 'Background KVM CUA owns this device. Wait for it to finish or stop it with cua.stop.');
+            }
             if (session ? (session !== this.session || session.status !== 'human' || session.transitioning ||
                 recordingId !== session.recordingId || epoch !== session.epoch) :
                 (recordingId !== undefined || (this.recorder.current()?.mode === 'ai' && this.recorder.current()?.deviceId === device.id))) {

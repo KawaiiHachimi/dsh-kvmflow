@@ -1,11 +1,14 @@
+import type { PanelState } from '../shared/panel.js';
 import type { ObservationStats } from './observation.js';
 import type { ModelPreferences } from '../shared/models.js';
+import type { DeviceControlState, RecordingOrigin } from '../shared/ownership.js';
 /** Shared KVMFlow Host vocabulary. */
 import type { LinkrEvent } from './linkr.js';
 import type { ViewMapping } from './view.js';
 
 export type { LinkrEvent };
 export type { ViewMapping };
+export type { DeviceControlState, RecordingOrigin };
 
 export interface DeviceRecord {
   id: string;
@@ -107,7 +110,7 @@ export interface RecordingAiContext {
 
 export interface RecordingRecord {
   /** Background CUA is not a SmartRecording session. Older recordings omit this. */
-  origin?: 'kvm-cua';
+  origin?: RecordingOrigin;
   draft?: import('./orchestration.js').DraftProgress;
   observation?: ObservationStats;
   reviewRequired?: boolean;
@@ -448,15 +451,17 @@ export interface RecordingSummary {
   updatedAt: number;
   mode?: RecordingMode;
   aiStatus?: SmartRecordingStatus;
-  origin?: 'kvm-cua';
+  origin?: RecordingOrigin;
 }
 
-export interface ServerState {
+export interface ServerState extends PanelState {
   dataDir: string;
   devices: PublicDevice[];
   defaultDeviceId?: string;
   recordings: RecordingSummary[];
-  activeRecording?: { id: string; deviceId?: string; name: string; eventCount: number; stepCount: number; startedAt: number; mode?: RecordingMode; aiStatus?: SmartRecordingStatus; origin?: 'kvm-cua' };
+  activeRecording?: { id: string; deviceId?: string; name: string; eventCount: number; stepCount: number; startedAt: number; mode?: RecordingMode; aiStatus?: SmartRecordingStatus; origin?: RecordingOrigin };
+  /** Current owner per busy device; devices without a claim are idle. */
+  controls: Record<string, DeviceControlState>;
   smartSession?: SmartSessionView;
   workflows: WorkflowSummary[];
   activeRun?: RunRecord;

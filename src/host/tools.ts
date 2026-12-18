@@ -1,6 +1,6 @@
 import { deviceCapabilities, type ClientFor } from './device.js';
 /** Agent-facing KVMFlow tools over the same Host operations used by the panel. */
-import { LinkrError, normalizeKey, parseShortcut, validateEvent, type LinkrEvent } from './linkr.js';
+import { normalizeKey, validateEvent, type LinkrEvent } from './linkr.js';
 import { forAuthoring, summarizeSteps } from './review.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { captureFrame, observe, waitLocally, type WaitFor } from './observation.js';
@@ -19,10 +19,7 @@ import type { KvmCuaRunner } from './kvm-cua.js';
 import { groundClick, hasPointerPress, type Location } from './flow/target.js';
 import { actionEvents } from './flow/actions.js';
 import { confirmPointWithVision, locateWithVision, verifyWithVision } from './model.js';
-import type {
-  DeviceRecord,
-  RunRecord,
-} from './types.js';
+import type { RunRecord } from './types.js';
 
 export interface ToolsDeps {
   ctx: any;

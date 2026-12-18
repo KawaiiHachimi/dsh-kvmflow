@@ -666,7 +666,8 @@ test('one reviewed navigation and search step becomes an editable v2 task with a
   const locate = JSON.stringify({ status: 'unique', x: .6, y: .5, simple: true, navigation: true, reason: 'single visible control' });
   const focus = JSON.stringify({ status: 'unique', x: .55, y: .4, focused: true, reason: 'caret visible' });
   const pass = 'PASS\nExpected result visible';
-  const replies = [locate, locate, pass, locate, locate, focus, pass, pass];
+  const confirm = JSON.stringify({ confirmed:true, reason:'exact field under crosshair' });
+  const replies = [locate, locate, pass, locate, locate, confirm, focus, pass, pass];
   services.llm.stream = async function* () { yield { type: 'text-delta', text: replies.shift() }; };
   const scope = await start();
   await tool('snapshot', scope);
@@ -1802,6 +1803,16 @@ test('a sent navigation click with an unconfirmed result pauses for read-only co
   assert.equal(run.trace[0].status,'retried');
 });
 
+test('rerun prefills only public inputs even during the same session', async t=>{
+  const {device,flows,runner,rpc}=await setup(t);
+  await flows.save({id:'public-prefills',strict:true,document:{version:2,name:'Test',start:'done',
+    inputs:{label:{type:'string'},privateField:{type:'secret'}},nodes:{done:{type:'end',config:{result:'success'}}}}});
+  await runner.start('public-prefills',device.id,{inputs:{label:'retain',privateField:'private-fixture'}});
+  await waitFor(()=>!runner.activeRun());
+  assert.deepEqual(runner.rememberedInputs('public-prefills'),{label:'retain'});
+  assert.deepEqual((await rpc('run.lastInputs',{workflowId:'public-prefills'})).value.inputs,{label:'retain'});
+});
+
 test('fixed trials and secret-bearing workflows keep their own pause and never issue a debug ticket', async t=>{
   const {device,flows,runner,rpc,store,services}=await setup(t);
   const {snapshotRoute}=await import('../dist/host/flow/route.js');
@@ -1839,8 +1850,9 @@ async function aiHotFixture(t, document = layoutDraft) {
         prompt.includes('"confirmed"') ? '{"confirmed":true}' : 'PASS\nVisible');
     yield {type:'text-delta', text};
   };
-  const start = async (autoHot = false) => {
-    const result = await f.rpc('run.start',{workflowId:'ai-hot', deviceId:f.device.id,strictReplay:true,expected:'Tools open',autoHot});
+  const start = async (autoHot = false, strict = true) => {
+    const result = await f.rpc('run.start',{workflowId:'ai-hot', deviceId:f.device.id,
+      ...(strict ? {strictReplay:true,expected:'Tools open'} : {}),autoHot});
     assert.ok(result.ok,JSON.stringify(result.error));
     return result.value.run;
   };
@@ -1861,7 +1873,7 @@ test('AI hot repair is opt-in per run, rechecks the already sent shortcut once, 
   reply.screen = prompt => prompt.includes('with Tools visible') ? 'FAIL\nWindow open but sidebar hidden' : undefined;
   let send;
   reply.repair = () => new Promise(resolve => { send = resolve; });
-  const r = await start(true);
+  const r = await start(true, false);
   await waitFor(()=>suspended(runner,r) && send);
   assert.equal(r.awaiting.hot.ai,'pending');
   assert.equal(r.awaiting.analysis,'analyzing');
@@ -1877,7 +1889,7 @@ test('AI hot repair is opt-in per run, rechecks the already sent shortcut once, 
   assert.ok(routes.every(r=>r.tool==='propose_repair'
     ? r.provider==='other' && r.model==='repair' && r.effort==='deep'
     : r.provider==='fixture' && r.model==='run' && r.effort==='fast'),JSON.stringify(routes));
-  assert.equal(r.route.verification.passed,true);
+  assert.equal(r.route,undefined,'assisted debug is not a verifiable strict route');
   assert.equal(r.workflowId,r.repairs[0].candidateId);
   assert.equal(await store.readWorkflowYaml('ai-hot'),original);
   assert.equal((await store.loadFlow(r.workflowId)).nodes.open.verify.prompt,'Preferences window is open');
@@ -2012,7 +2024,7 @@ test('one live AI diagnosis corrects the navigation check and prepares the hidde
     edits:[{id:'open',verify:'Preferences window is open'}]};
   reply.screen=p=>p.startsWith('Classify')?'{"label":"needed","reason":"Narrow window with a maximize control"}':
     p.startsWith('You are a strict') && p.includes('with Tools visible') ? 'FAIL\nWindow open, pane hidden':undefined;
-  const r=await start(true);
+  const r=await start(true, false);
   for(let i=0;i<350 && runner.activeRun() && (!suspended(runner,r)||r.awaiting?.hot?.ai==='pending');i++)
     await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(r.status,'succeeded',r.awaiting?.analysisMessage ?? r.reason);
@@ -2024,7 +2036,7 @@ test('one live AI diagnosis corrects the navigation check and prepares the hidde
   assert.equal(keyPresses(trace),1);
   assert.equal(clicks(),2);
   assert.deepEqual(r.trace.map(t=>t.nodeId),['open','prepare_pick','reveal_pick','pick','done']);
-  assert.equal(r.route.verification.passed,true);
+  assert.equal(r.route,undefined);
   assert.equal(await store.readWorkflowYaml('ai-hot'),initial);
 });
 
@@ -2036,7 +2048,7 @@ test('a generated visibility guard runs before an unclicked target and never cli
     if(p.startsWith('Classify')) return '{"label":"ready","reason":"Panel open"}';
     if(p.startsWith('Find the requested') && missing){missing=false;return '{"status":"blocked"}';}
   };
-  const r=await start(true);
+  const r=await start(true, false);
   for(let i=0;i<350 && runner.activeRun() && (!suspended(runner,r)||r.awaiting?.hot?.ai==='pending');i++)
     await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(r.status,'succeeded',r.awaiting?.analysisMessage ?? r.reason);
@@ -2055,7 +2067,7 @@ test('an unattended proposal cannot undo a previously accepted prerequisite or c
   reply.plan={reason:'Do not need this',edits:[{id:'pick',pathBefore:[]}]};
   reply.screen=prompt=>prompt.startsWith('Classify')?'{"label":"needed","reason":"narrow"}':
     prompt.startsWith('Find the requested')?'{"status":"unique","x":0.5,"y":0.4,"navigation":false}':undefined;
-  const r=await start(true);
+  const r=await start(true, false);
   await waitFor(()=>r.awaiting?.analysis==='none');
   assert.equal(r.status,'paused');
   assert.match(r.awaiting.analysisMessage,/保留确认过的前置步骤/);
@@ -2081,14 +2093,35 @@ test('hot repair can resolve a fourth independent obstruction while retaining th
   let seq=0;
   reply.repair=()=>({reason:'Refine navigation',edits:[{id:'link'+(++seq),verify:'New check '+seq}]});
   reply.screen=p=>p.includes('Success condition: Old check')?'FAIL\nToo specific':undefined;
-  const r=await start(true);
+  const r=await start(true, false);
   for(let i=0;i<450&&runner.activeRun()&&(!suspended(runner,r)||r.awaiting?.hot?.ai==='pending');i++)await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(r.status,'succeeded',r.reason);
   assert.equal(keyPresses(trace),4);
   assert.equal(r.hotChanges.length,4);
-  assert.equal(r.route.expected,'Tools open');
-  assert.equal(r.route.verification.passed,true);
+  assert.equal(r.route,undefined);
   assert.equal(prompts.filter(p=>p.startsWith('Diagnose')).length,4);
+});
+
+test('strict replay refuses automatic hot-repair authorization before a run starts, while assisted debug can opt in', async t => {
+  const {runner,rpc,device,store,reply}=await aiHotFixture(t);
+  const original=await store.readWorkflowYaml('ai-hot');
+  const rejected=await rpc('run.start',{workflowId:'ai-hot',deviceId:device.id,strictReplay:true,expected:'Tools open',autoHot:true});
+  assert.equal(rejected.ok,false);
+  assert.equal(rejected.error.code,'kvmflow/HOT_INCOMPATIBLE');
+  assert.match(rejected.error.message,/严格试跑不接受自动热修复授权/);
+  assert.equal(runner.activeRun(),undefined);
+  assert.equal(await store.readWorkflowYaml('ai-hot'),original);
+  reply.screen=()=> 'FAIL\nUnexpected screen';
+  let release;
+  reply.repair=()=>new Promise(resolve=>{release=resolve;});
+  const r=await runner.start('ai-hot',device.id,{autoHot:true});
+  assert.equal(r.autoHot,true);
+  assert.equal(r.route,undefined);
+  await waitFor(()=>suspended(runner,r)&&!!release);
+  assert.equal(r.awaiting.hot.ai,'pending');
+  await runner.control(r.id,'abort');
+  release({reason:'Obsolete repair',edits:[]});
+  await waitFor(()=>!runner.activeRun());
 });
 
 test('a slow business result can only be rechecked under the unchanged contract, never resubmitted',async t=>{
@@ -2104,14 +2137,14 @@ test('a slow business result can only be rechecked under the unchanged contract,
     prompts.push(request.messages[0].content[0].text);
     yield {type:'text-delta',text:prompts.length===1?'FAIL\nLoading':'PASS\nReady'};
   };
-  const r=await runner.start('slow-submit',device.id,{strictReplay:true,expected:'Submitted',autoHot:true});
+  const r=await runner.start('slow-submit',device.id,{autoHot:true});
   await waitFor(()=>!runner.activeRun() || suspended(runner,r));
   assert.equal(r.status,'succeeded');
   assert.equal(r.hotChanges,undefined);
   assert.equal(keyPresses(trace),1);
   assert.equal(prompts.filter(p=>p.includes('Success condition: Exact response')).length,2);
-  assert.equal(prompts.length,3);
-  assert.equal(r.route.verification.passed,true);
+  assert.equal(prompts.length,2,'assisted debug has no strict-trial final verification');
+  assert.equal(r.route,undefined);
 });
 
 test('an expanded navigation pane that still clips the target can escalate once to maximization without changing the business action', async t=>{
@@ -2124,7 +2157,7 @@ test('an expanded navigation pane that still clips the target can escalate once 
     if(p.startsWith('Find the requested') && p.includes('"target":"Tools"') && diagnosis<2)
       return '{"status":"blocked","reason":"Clipped at bottom"}';
   };
-  const r=await start(true);
+  const r=await start(true, false);
   for(let i=0;i<550&&runner.activeRun()&&(!suspended(runner,r)||r.awaiting?.hot?.ai==='pending');i++)await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(r.status,'succeeded',r.awaiting?.analysisMessage??r.reason);
   assert.equal(diagnosis,2);
@@ -2138,7 +2171,7 @@ test('an expanded navigation pane that still clips the target can escalate once 
   assert.equal(doc.nodes.prepare_pick.next.ready,'pick');
   assert.equal(doc.nodes.prepare_pick.next.unknown,'inspect_pick');
   assert.equal(await store.readWorkflowYaml('ai-hot'),original);
-  assert.equal(r.route.verification.passed,true);
+  assert.equal(r.route,undefined);
   const {viewChoices}=await import('../dist/host/flow/repair-path.js');
   assert.deepEqual(viewChoices(doc,doc.nodes.pick),[],'no reversal to pane or repeated maximization');
 });
@@ -2148,7 +2181,7 @@ test('after cancelling automatic repair, the operator can apply an assisted prev
   let release;
   reply.repair=()=>new Promise(resolve=>{release=resolve});
   reply.screen=prompt=>prompt.includes('Success condition: Preferences open with Tools visible')?'FAIL\nClipped':undefined;
-  const r=await start(true);
+  const r=await start(true, false);
   await waitFor(()=>suspended(runner,r)&&!!release);
   await hot(rpc,'stop',r);
   release({reason:'Obsolete repair',edits:[]});

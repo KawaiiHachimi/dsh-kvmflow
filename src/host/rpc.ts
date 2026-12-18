@@ -20,6 +20,7 @@ import type { SmartRecorder } from './smart.js';
 import type { KvmCuaRunner } from './kvm-cua.js';
 import type { LinkrWebSession } from './session.js';
 import { describeModel, listAvailableModels } from './model.js';
+import { recordingOwnerOf, type ControlSource, type DeviceControlState } from '../shared/ownership.js';
 
 export interface RpcDeps {
   offerSignal?: AbortSignal;
@@ -65,6 +66,41 @@ function describe(error: unknown): RpcResult {
   return fail('kvmflow/internal', error instanceof Error ? error.message : String(error));
 }
 
+/** One authority per busy device: the same source the Host enforces on input and recording calls. */
+function controlStates(deps: RpcDeps): Record<string, DeviceControlState> {
+  const recording = deps.recorder.current();
+  const smart = deps.smart.view();
+  const states: Record<string, DeviceControlState> = {};
+  for (const claim of deps.recorder.controls.snapshot()) {
+    let source: ControlSource = 'idle';
+    let humanInput = claim.paused;
+    let recordingId: string | undefined;
+    switch (claim.kind) {
+      case 'recording': {
+        const current = recording?.deviceId === claim.deviceId ? recording : undefined;
+        source = recordingOwnerOf(current) ?? claim.source ?? 'manual';
+        humanInput = source === 'manual' ||
+          (source === 'smart' && smart?.status === 'human' && smart.deviceId === claim.deviceId);
+        if (current !== undefined) recordingId = current.id;
+        break;
+      }
+      case 'run': source = 'run'; break;
+      case 'test': source = 'test'; break;
+      case 'panel': source = 'manual'; humanInput = true; break;
+      case 'agent': source = 'smart'; break;
+      case 'native': source = 'live'; humanInput = true; break;
+      case 'display': source = 'display'; break;
+    }
+    states[claim.deviceId] = {
+      source,
+      deviceId: claim.deviceId,
+      ...(recordingId === undefined ? {} : { recordingId }),
+      humanInput,
+    };
+  }
+  return states;
+}
+
 /**
  * Handle one KVMFlow RPC endpoint.
  * @param deps - store, recorder, runner, and KVM client factory.
@@ -92,7 +128,7 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         const smartSession = deps.smart.view();
         const cuaSession = deps.cua?.view() ?? null;
         const drafts = deps.panel?.draftStatus();
-        return { ok: true, value: { ...state, nativePlanner: deps.panel?.nativeAvailable() ?? false, drafts, ...(smartSession === undefined ? {} : { smartSession }), cuaSession } };
+        return { ok: true, value: { ...state, controls: controlStates(deps), nativePlanner: deps.panel?.nativeAvailable() ?? false, drafts, ...(smartSession === undefined ? {} : { smartSession }), cuaSession } };
       }
       case 'device.certificate': {
         return { ok: true, value: { fingerprint: await inspectCertificate(args.baseUrl) } };
@@ -216,6 +252,8 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
           return { ok: true, value: { step } };
         } catch (error) {
           const recordingId = str(args.recordingId);
+          if (error instanceof StoreError && error.code === 'CUA_ACTIVE' &&
+              (recordingId === undefined || recordingId === deps.recorder.current()?.id)) throw error;
           if (recordingId === undefined) throw error;
           const recording = await deps.store.getRecording(recordingId);
           const step = recording.steps.find(entry => entry.id === stepId);
@@ -238,7 +276,10 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         return { ok: true, value: { recording, candidates: summarizeSteps(recording, keySteps(recording)) } };
       }
       case 'record.review': {
-        const recording = review(await deps.store.getRecording(str(args.id) ?? ''), args.ids);
+        const id = str(args.id) ?? '';
+        if (deps.recorder.current()?.origin === 'kvm-cua' && deps.recorder.current()?.id === id)
+          return fail('kvmflow/CUA_ACTIVE', 'Background KVM CUA owns this recording. Stop it with cua.stop before reviewing it.');
+        const recording = review(await deps.store.getRecording(id), args.ids);
         await deps.store.saveRecording(recording);
         deps.panel?.invalidateDraft(recording.id);
         return { ok: true, value: { recording } };
@@ -330,7 +371,7 @@ export async function handleRpc(deps: RpcDeps, endpoint: string, payload: unknow
         return { ok: true, value: { session: await deps.cua.stop() ?? null } };
       }
       case 'cua.clear': {
-        deps.cua?.clear();
+        await deps.cua?.clear();
         return { ok: true, value: { session: null } };
       }
       case 'smart.status': {

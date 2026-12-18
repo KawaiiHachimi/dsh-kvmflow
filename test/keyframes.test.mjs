@@ -96,7 +96,7 @@ test('task branches round-trip through v2, route through a single judgment, and 
     const { promise, state } = run(graph(node), fake, { inputs: { app: 'demo' } });
     assert.equal((await promise).result, label === 'unique' ? 'success' : 'failure');
     assert.equal(state.trace[0].port, label === 'unique' ? 'unique' : 'unknown');
-    assert.deepEqual(calls(fake), ['locate', 'locate', 'classify']);
+    assert.deepEqual(calls(fake), ['locate', 'confirm', 'locate', 'classify']);
   }
 });
 

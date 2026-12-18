@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../dist/host/store.js';
-import { Recorder } from '../dist/host/recorder.js';
+import { CUA_WRITE, Recorder } from '../dist/host/recorder.js';
 import { keySteps, summarizeSteps } from '../dist/host/review.js';
 import { analyzeSteps } from '../dist/host/draft-progress.js';
 import { clickEvents } from '../dist/host/linkr.js';
@@ -157,20 +157,20 @@ test('late semantic after frames and observations are discarded after stop or re
   assert.equal(rec.reviewRequired, true);
   assert.equal(rec.mode, 'manual');
   const first = await recorder.send(device, [['text', 'public command']], 'agent', () => {}, true, undefined, {
-    semantic: sem('type_text', { target: 'Search box', context: 'Window', intent: 'Search' }),
+    authority: CUA_WRITE, semantic: sem('type_text', { target: 'Search box', context: 'Window', intent: 'Search' }),
     name: 'Search', before: new Uint8Array([1, 2, 3]),
   });
   assert.ok(first.stepId);
-  assert.equal(await recorder.attachAfterFrame(rec.id, first.stepId, new Uint8Array([4, 5, 6]), () => {}), true);
+  assert.equal(await recorder.attachAfterFrame(rec.id, first.stepId, new Uint8Array([4, 5, 6]), () => {}, CUA_WRITE), true);
   const second = await recorder.send(device, [['text', 'second public command']], 'agent', () => {}, true, undefined, {
-    semantic: sem('type_text', { target: 'Search box', intent: 'Search again' }),
+    authority: CUA_WRITE, semantic: sem('type_text', { target: 'Search box', intent: 'Search again' }),
     name: 'Search again', before: new Uint8Array([4, 5, 6]),
   });
   assert.ok(second.stepId);
 
-  await recorder.stop();
-  assert.equal(await recorder.attachAfterFrame(rec.id, second.stepId, new Uint8Array([7, 8, 9]), () => {}), false);
-  await recorder.observeStep(rec.id, first.stepId, 'Late observation', new Uint8Array([7, 8, 9]), () => {});
+  await recorder.stop(CUA_WRITE);
+  assert.equal(await recorder.attachAfterFrame(rec.id, second.stepId, new Uint8Array([7, 8, 9]), () => {}, CUA_WRITE), false);
+  await recorder.observeStep(rec.id, first.stepId, 'Late observation', new Uint8Array([7, 8, 9]), () => {}, CUA_WRITE);
   const stopped = await store.getRecording(rec.id);
   assert.equal(stopped.steps.length, 2);
   assert.equal(stopped.steps[1].after, undefined);
@@ -180,10 +180,10 @@ test('late semantic after frames and observations are discarded after stop or re
   assert.deepEqual(new Uint8Array(await store.readRecordingShot(rec.id, stopped.steps[0].after)), new Uint8Array([4, 5, 6]));
 
   const next = await recorder.start(device, 'Next', 'next goal', 'manual', { origin: 'kvm-cua', reviewRequired: true });
-  assert.equal(await recorder.attachAfterFrame(rec.id, second.stepId, new Uint8Array([9, 9, 9]), () => {}), false);
-  await recorder.observeStep(rec.id, first.stepId, 'Old observation', new Uint8Array([9, 9, 9]), () => {});
+  assert.equal(await recorder.attachAfterFrame(rec.id, second.stepId, new Uint8Array([9, 9, 9]), () => {}, CUA_WRITE), false);
+  await recorder.observeStep(rec.id, first.stepId, 'Old observation', new Uint8Array([9, 9, 9]), () => {}, CUA_WRITE);
   assert.equal((await store.getRecording(next.id)).steps.length, 0);
   assert.equal((await store.getRecording(next.id)).events.length, 0);
   assert.equal((await store.getRecording(rec.id)).steps[1].after, undefined);
-  await recorder.stop();
+  await recorder.stop(CUA_WRITE);
 });

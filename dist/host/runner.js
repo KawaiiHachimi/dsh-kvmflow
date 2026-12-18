@@ -69,7 +69,7 @@ export class Runner {
     runtimes = new Map();
     starting = false;
     controls;
-    /** Last inputs per workflow, kept in memory so a rerun can prefill without storing secrets on disk. */
+    /** Reusable non-secret inputs only. The worker owns the private values for this run. */
     lastInputs = new Map();
     lastRunId;
     repairs;
@@ -139,7 +139,12 @@ export class Runner {
         const fixed = isFixed(workflowId) ? await this.store.readFixed(workflowId) : undefined;
         const route = fixed?.route ?? (options.strictReplay ? await snapshotRoute(this.store, workflowId, options.expected ?? '') : undefined);
         const document = fixed?.document ?? (route ? strictDocument(route, route.root) : await this.store.loadFlow(workflowId));
-        if (options.autoHot && (fixed || !supportsHot(document))) {
+        if (options.autoHot && (fixed || route)) {
+            throw new StoreError('HOT_INCOMPATIBLE', fixed
+                ? '此工作流不支持 AI 热修复。 / AI hot repair is unavailable for this workflow.'
+                : '严格试跑不接受自动热修复授权。请改用辅助调试运行，或在暂停点逐次审阅修复。 / Strict replay does not accept automatic hot repair authorization. Use an assisted debug run or review each repair at the pause.');
+        }
+        if (options.autoHot && !supportsHot(document)) {
             throw new StoreError('HOT_INCOMPATIBLE', '此工作流不支持 AI 热修复。 / AI hot repair is unavailable for this workflow.');
         }
         if (route && (options.startNode || (document.bios && options.armBios === false))) {
@@ -212,7 +217,8 @@ export class Runner {
             if (hot && (hot.ai === 'pending' || runtime.applying))
                 this.reviewPause(run.id, hot.id);
         });
-        this.lastInputs.set(document.id, { ...inputs.values });
+        this.lastInputs.set(document.id, Object.fromEntries(Object.entries(inputs.values)
+            .filter(([name]) => document.inputs[name]?.type !== 'secret')));
         this.runtimes.set(run.id, runtime);
         this.lastRunId = run.id;
         this.log(runtime, 'info', `Starting workflow "${document.name}" on ${device.name} (${Object.keys(document.nodes).length} nodes)${options.startNode === undefined ? '' : ` from node ${options.startNode}`}${visionModel === undefined ? '' : ` · vision model ${visionModel.provider}/${visionModel.model}`}${reasoningEffort === undefined ? '' : ` (${reasoningEffort})`}`);
@@ -254,7 +260,7 @@ export class Runner {
         }
         return { values };
     }
-    /** Inputs of the latest run of a workflow, including secrets, held only in memory. */
+    /** Public inputs of the latest run, never the live input map. */
     rememberedInputs(workflowId) {
         const values = this.lastInputs.get(workflowId);
         return values === undefined ? undefined : { ...values };

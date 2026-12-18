@@ -104,7 +104,7 @@ export function describeAction(action) {
         case 'shortcut':
             return `shortcut ${action.keys.join('+')}`;
         case 'text':
-            return `text ${JSON.stringify(String(action.text ?? '').slice(0, 60))}`;
+            return 'text';
         case 'click':
             if (action.target !== undefined)
                 return 'click verified control';

@@ -388,18 +388,20 @@ test('interpreter: action verify uses the frame before the action; image_match a
 });
 
 test('interpreter: vision_extract writes outputs that later nodes template into text', async () => {
-  const fake = fakeHost({ extracted: { ip: '10.0.0.7' } });
+  const fake = fakeHost({ extracted: { ip: '10.0.0.7' },
+    locate: { found: true, x: 0.45, y: 0.4, navigation: true, simple: true, focused: true, reason: 'console field' } });
   const doc = {
     version: 2, name: 'x', start: 'read',
     nodes: {
       read: { type: 'vision_extract', config: { prompt: 'Read the IP', fields: ['ip'] }, next: { next: 'type' } },
-      type: { type: 'text', precondition: {mode:'vision',prompt:'Console input has focus'}, config: { text: 'ping {{nodes.read.output.ip}}', submit: false }, next: { next: 'ok' } },
+      type: { type: 'text', config: { target: 'Console input', text: 'ping {{nodes.read.output.ip}}', submit: false },
+        verify: { mode: 'vision', prompt: 'Command typed' }, next: { next: 'ok' } },
       ok: { type: 'end', config: { outputs: { ip: '{{nodes.read.output.ip}}' } } },
     },
   };
   const outcome = await run(doc, fake).promise;
   assert.deepEqual(outcome.outputs, { ip: '10.0.0.7' });
-  assert.deepEqual(fake.sent[0][0], ['text', 'ping 10.0.0.7']);
+  assert.ok(fake.sent.flat().some(event => event[0] === 'text' && event[1] === 'ping 10.0.0.7'));
 });
 
 test('interpreter: set never re-evaluates text that came from the screen', async () => {
@@ -422,11 +424,14 @@ test('interpreter: subflows receive inputs, return outputs, and share the trace'
       'wf-login': {
         version: 2, name: 'login', inputs: { user: { type: 'string' } }, start: 'type',
         nodes: {
-          type: { type: 'text', precondition: {mode:'vision',prompt:'Console input has focus'}, config: { text: '{{inputs.user}}' }, next: { next: 'end' } },
+          type: { type: 'text', precondition: {mode:'vision',prompt:'Console input has focus'},
+            config: { target: 'Console input', text: '{{inputs.user}}' },
+            verify: { mode: 'vision', prompt: 'User name typed' }, next: { next: 'end' } },
           end: { type: 'end', config: { outputs: { typed: '{{inputs.user}}' } } },
         },
       },
     },
+    locate: { found: true, x: 0.45, y: 0.4, navigation: true, simple: true, focused: true, reason: 'console field' },
   });
   const doc = {
     version: 2, name: 'parent', start: 'call',
@@ -576,7 +581,8 @@ test('compose: inline mode prefixes ids, rewrites nodes.<id> references, stitche
   const second = normalizeFlow({
     version: 2, id: 'wf-type', name: 'Type', start: 'read',
     nodes: {
-      read: { type: 'text', precondition: {mode:'vision',prompt:'Console input has focus'}, config: { text: 'ssh {{vars.ip}}' }, next: { next: 'done' } },
+      read: { type: 'text', config: { target: 'Console input', text: 'ssh {{vars.ip}}' },
+        verify: { mode: 'vision', prompt: 'Command typed' }, next: { next: 'done' } },
       done: { type: 'end', config: { result: 'success' } },
     },
   }, { fallbackId: 'wf-type' }).document;
@@ -592,12 +598,13 @@ test('compose: inline mode prefixes ids, rewrites nodes.<id> references, stitche
   assert.equal(document.nodes.s1_save.next.next, 's2_read');
   assert.equal(document.nodes.s2_read.next.next, 'done');
 
-  const fake = fakeHost({ extracted: { ip: '10.1.2.3' } });
+  const fake = fakeHost({ extracted: { ip: '10.1.2.3' },
+    locate: { found: true, x: 0.45, y: 0.4, navigation: true, simple: true, focused: true, reason: 'console field' } });
   const state = freshState();
   state.vars = { ...document.vars };
   const outcome = await new Interpreter(document, fake.host, state).run();
   assert.equal(outcome.result, 'success');
-  assert.deepEqual(fake.sent[0][0], ['text', 'ssh 10.1.2.3']);
+  assert.ok(fake.sent.flat().some(event => event[0] === 'text' && event[1] === 'ssh 10.1.2.3'));
 });
 
 test('service: compose inline copies referenced workflow assets under prefixed names', async () => {
@@ -978,6 +985,33 @@ test('Runner copies the paused subflow to an independent candidate and waits for
     await assert.rejects(runner.control(run.id, 'jump', {nodeId:'parentDone'}), /unavailable at this pause/);
     await runner.control(run.id, 'jump', {nodeId:'childDone'});
     await until(() => runner.activeRun() === undefined);
+    assert.equal(run.status, 'succeeded');
+  } finally {
+    runner.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('strict replay rejects automatic hot-repair authorization while assisted debug runs keep it', async () => {
+  const { Runner } = await import('../dist/host/runner.js');
+  const dir = mkdtempSync(join(tmpdir(), 'kvmflow-run-strict-autohot-'));
+  const store = new Store({ dataDir: dir });
+  store.initSync();
+  const runner = new Runner({ controls: new DeviceControl(), ctx: { get: () => undefined }, store,
+    clientFor: () => ({ snapshot: async () => ({ data: jpeg('setup') }), control: async () => {} }) });
+  try {
+    const device = await store.addDevice({ name: 'Fixture', baseUrl: 'http://fixture.invalid', token: 'fixture' });
+    const flows = new FlowService(store);
+    await flows.save({ id: 'idle', document: { version: 2, start: 'done', nodes: {
+      done: { type: 'end', config: { result: 'success' } },
+    } } });
+    await assert.rejects(runner.start('idle', device.id, { strictReplay: true, expected: 'Ready', autoHot: true }),
+      /自动热修复授权|automatic hot repair authorization/);
+    assert.equal(runner.activeRun(), undefined);
+    const run = await runner.start('idle', device.id, { autoHot: true });
+    assert.equal(run.autoHot, true);
+    const timeout = Date.now() + 5000;
+    while (runner.activeRun() !== undefined && Date.now() < timeout) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(run.status, 'succeeded');
   } finally {
     runner.dispose();

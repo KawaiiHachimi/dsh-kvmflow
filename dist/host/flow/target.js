@@ -83,7 +83,6 @@ export async function groundClick(options) {
             correction = 'Candidate was outside the active display. Locate the centre of the requested control.';
             continue;
         }
-        const navigation = options.navigation && !options.focus && candidate.navigation === true;
         // A confirmed point is valid on the current frame as long as nothing in
         // the inspected full-width band changed. Tiny indicators elsewhere (a
         // blinking caret, a corner icon) must not force a full re-localization,
@@ -100,8 +99,10 @@ export async function groundClick(options) {
         }
         guard();
         // Never use the short path after a correction, on mere JPEG similarity,
-        // or when the model cannot rule out an ambiguous or committing control.
-        if (!icon && !options.confirmIntent && options.navigation && candidate.navigation === true && candidate.simple === true && attempt === 1 && current.hash === frame.hash) {
+        // for a focus field, or when the model cannot rule out an ambiguous or
+        // committing control. A focus click is the start of text input, not a
+        // reversible navigation control, so it always receives point inspection.
+        if (!icon && !options.focus && !options.confirmIntent && options.navigation && candidate.navigation === true && candidate.simple === true && attempt === 1 && current.hash === frame.hash) {
             return { point: { x, y }, frame: current, attempts: attempt, navigation: true };
         }
         const verdict = await vision.confirmPoint({ ...(options.confirmIntent ?? intent), x, y, data: current.data, ...(nearby ? { refine: false } : {}) });

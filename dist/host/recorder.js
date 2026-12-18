@@ -3,6 +3,12 @@ import { DeviceControl } from './control.js';
 import { StoreError } from './store.js';
 const BEFORE_MIN_GAP_MS = 900;
 const AFTER_DEBOUNCE_MS = 700;
+/**
+ * Private capability presented only by the background KVM CUA runner. Generic
+ * RPC/tool/manual callers never have it, so they cannot write to or stop a
+ * CUA-owned recording even though its stored mode stays "manual".
+ */
+export const CUA_WRITE = Symbol('kvmflow.cuaRecordingWrite');
 function defaultSemanticName(action) {
     switch (action) {
         case 'click': return '点击 / Click';
@@ -87,7 +93,8 @@ export class Recorder {
             events: [],
             steps: [],
         };
-        this.release = this.controls.acquire(device.id, 'recording');
+        const source = options?.origin === 'kvm-cua' ? 'kvm-cua' : mode === 'ai' ? 'smart' : 'manual';
+        this.release = this.controls.acquire(device.id, 'recording', undefined, undefined, source);
         this.lastCaptureAt = 0;
         try {
             const shot = await this.shot(recording, device, 'start');
@@ -121,9 +128,26 @@ export class Recorder {
         clearTimeout(this.afterTimer);
         this.afterTimer = undefined;
     }
+    /** A CUA-origin recording is writable only with its private capability. */
+    assertCuaWrite(recording, authority, action) {
+        if (recording?.origin === 'kvm-cua') {
+            if (authority !== CUA_WRITE) {
+                throw new StoreError('CUA_ACTIVE', `Background KVM CUA owns this recording. ${action} is managed by cua.stop until it finishes.`);
+            }
+            return;
+        }
+        if (authority === CUA_WRITE && recording !== undefined) {
+            throw new StoreError('CONTROL_EXPIRED', 'Background KVM CUA recording changed. Discard this result.');
+        }
+    }
     /** One control batch has one before frame. Never record a rejected send. */
     async send(device, events, actor, guard, capture = true, aim, options) {
-        const recording = this.active?.deviceId === device.id ? this.active : undefined;
+        const active = this.active;
+        const recording = active?.deviceId === device.id ? active : undefined;
+        this.assertCuaWrite(recording, options?.authority, 'Input');
+        if (options?.authority === CUA_WRITE && recording === undefined) {
+            throw new StoreError('CONTROL_EXPIRED', 'Background KVM CUA recording changed. Discard this result.');
+        }
         const paused = actor === 'panel' ? this.controls.manualPause(device.id) : undefined;
         const check = () => {
             if (this.disposed || (paused && !paused()) || (recording && (this.active !== recording || this.closing))) {
@@ -251,8 +275,9 @@ export class Recorder {
      * frames avoid the automatic after debounce. A result arriving after the
      * recording stopped or switched is discarded.
      */
-    async attachAfterFrame(recordingId, stepId, data, guard) {
+    async attachAfterFrame(recordingId, stepId, data, guard, authority) {
         return this.serial(async () => {
+            this.assertCuaWrite(this.active, authority, 'Step evidence');
             const live = () => {
                 const rec = this.active;
                 if (!rec || rec.id !== recordingId || this.closing || this.disposed)
@@ -317,6 +342,7 @@ export class Recorder {
         const recording = this.active;
         if (!recording || recording.deviceId !== device.id || this.closing)
             throw new StoreError('NO_RECORDING', 'no recording on this device');
+        this.assertCuaWrite(recording, undefined, 'Marking steps');
         return this.serial(async () => {
             const current = this.open;
             const shot = await this.closeStep(recording, device, 'step-' + recording.steps.length, true);
@@ -335,8 +361,9 @@ export class Recorder {
         });
     }
     /** Attach evidence only to the most recent closed AI step in this recording. */
-    async observeStep(id, stepId, text, data, guard) {
+    async observeStep(id, stepId, text, data, guard, authority) {
         return this.serial(async () => {
+            this.assertCuaWrite(this.active, authority, 'Step evidence');
             guard();
             const rec = this.active;
             const step = rec?.steps.at(-1);
@@ -384,6 +411,7 @@ export class Recorder {
             const recording = this.active;
             if (recording?.deviceId !== device.id)
                 throw new StoreError('NO_RECORDING', 'no recording on this device');
+            this.assertCuaWrite(recording, undefined, 'Control handoff');
             await this.releaseHeld(device);
             const path = await this.closeStep(recording, device, 'handoff-' + recording.steps.length, demo);
             if (direction === 'human' && demo)
@@ -398,6 +426,7 @@ export class Recorder {
     async updateStep(stepId, patch) {
         if (this.active === undefined)
             throw new StoreError('NO_RECORDING', 'no recording is active');
+        this.assertCuaWrite(this.active, undefined, 'Editing steps');
         const step = this.active.steps.find(entry => entry.id === stepId);
         if (step === undefined)
             throw new StoreError('STEP_NOT_FOUND', `step ${JSON.stringify(stepId)} not found`);
@@ -413,6 +442,7 @@ export class Recorder {
     async removeLastStep() {
         if (this.active === undefined)
             throw new StoreError('NO_RECORDING', 'no recording is active');
+        this.assertCuaWrite(this.active, undefined, 'Removing steps');
         const removed = this.active.steps.pop();
         if (removed === undefined)
             return;
@@ -427,6 +457,7 @@ export class Recorder {
     async annotateActive(patch) {
         if (this.active === undefined)
             throw new StoreError('NO_RECORDING', 'no recording is active');
+        this.assertCuaWrite(this.active, undefined, 'Annotating the recording');
         if (patch.mode !== undefined)
             this.active.mode = patch.mode;
         if (patch.ai !== undefined)
@@ -445,9 +476,12 @@ export class Recorder {
      * Stop the active recording.
      * @returns the finished recording.
      */
-    async stop() {
+    async stop(authority) {
         const finished = this.active;
-        if (!finished || this.closing)
+        if (!finished)
+            throw new StoreError('NO_RECORDING', 'no recording is active');
+        this.assertCuaWrite(finished, authority, 'Stopping the recording');
+        if (this.closing)
             throw new StoreError('NO_RECORDING', 'no recording is active');
         this.closing = true;
         try {

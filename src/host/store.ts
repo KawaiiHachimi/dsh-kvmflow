@@ -1,7 +1,7 @@
 /** Durable KVMFlow state: devices, recordings, YAML workflows, and runs. */
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { mkdir, readFile, readdir, rm, stat, writeFile, chmod, rename } from 'node:fs/promises';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { parseYaml, dumpYaml, YamlError, type YamlValue } from './yaml.js';
@@ -11,7 +11,7 @@ import { upgradeV1 } from './flow/convert.js';
 import { analyzeFlow } from './flow/graph.js';
 import type { FlowDocument, FlowLayout } from './flow/schema.js';
 import { secureOrigin, normalizeFingerprint } from './device.js';
-import { validateEvent, type LinkrEvent } from './linkr.js';
+import { validateEvent } from './linkr.js';
 import { normalizeViewMapping } from './view.js';
 import type {
   DeviceRecord,
@@ -20,7 +20,6 @@ import type {
   PublicDevice,
   RecordingRecord,
   RecordingSummary,
-  RecordingStepRecord,
   RunRecord,
   RunSummary,
   ServerState,
@@ -1130,8 +1129,10 @@ export class Store {
           startedAt: active.recording.createdAt,
           ...(active.recording.mode === undefined ? {} : { mode: active.recording.mode }),
           ...(active.recording.ai?.status === undefined ? {} : { aiStatus: active.recording.ai.status }),
+          ...(active.recording.origin === undefined ? {} : { origin: active.recording.origin }),
         },
       } : {}),
+      controls: {},
       workflows,
       ...(active.run !== undefined ? { activeRun: active.run } : {}),
       recentRuns: runs,

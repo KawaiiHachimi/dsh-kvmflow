@@ -12,13 +12,13 @@ import { message, recordingData } from './agent-sdk.js';
 import { recordUsage, visionImage, visionRoute } from './model.js';
 import { observe, observationStats } from './observation.js';
 import { StoreError } from './store.js';
+import { CUA_WRITE } from './recorder.js';
 import { normalizeKey, validateEvent } from './linkr.js';
 import { jpegSize } from './image.js';
 import { frameToTarget } from './view.js';
 import { stageRoute } from '../shared/models.js';
 const MAX_ACTIONS = 80;
 const BUTTONS = { left: 1, right: 2, middle: 4 };
-const MODIFIER_KEYS = new Set(['ctrl', 'control', 'shift', 'alt', 'option', 'meta', 'win', 'windows', 'cmd', 'command']);
 const INPUT_ACTIONS = new Set(['click', 'drag', 'move', 'scroll', 'press_key', 'type_text']);
 function hintText(value, max) {
     if (typeof value !== 'string')
@@ -104,6 +104,9 @@ export class KvmCuaRunner {
     session;
     deps;
     runPromise;
+    starting;
+    stopPromise;
+    clearing;
     constructor(deps) { this.deps = deps; }
     view() {
         const s = this.session;
@@ -112,8 +115,9 @@ export class KvmCuaRunner {
         return { ...s.view, log: s.view.log.map(e => ({ ...e })), ...(s.view.observation ? { observation: { ...s.view.observation } } : {}) };
     }
     async start(args) {
-        if (this.session?.view.status === 'running')
+        if (this.session?.view.status === 'running' || this.starting !== undefined || this.stopPromise !== undefined || this.clearing !== undefined) {
             throw new StoreError('CUA_ACTIVE', 'a background KVM CUA session is already running');
+        }
         if (this.deps.recorder.current() !== undefined)
             throw new StoreError('RECORDING_ACTIVE', 'another recording is already active');
         const device = this.deps.store.getDevice(args.deviceId);
@@ -122,40 +126,85 @@ export class KvmCuaRunner {
             throw new StoreError('INVALID_INPUT', 'goal is required');
         const expected = String(args.expected ?? '').trim();
         const name = String(args.name ?? '').trim() || '后台 KVM CUA';
-        let route;
+        let resolveStarted = () => { };
+        const done = new Promise(resolve => { resolveStarted = resolve; });
+        const starting = { cancelled: false, done };
+        this.starting = starting;
         try {
-            const settings = await this.deps.store.getSettings();
-            const pref = stageRoute(settings, 'execution');
-            const choice = pref.model === undefined ? undefined : { provider: pref.model.provider, model: pref.model.model };
-            const resolved = await visionRoute(this.deps.ctx, choice, pref.reasoningEffort ?? settings.reasoningEffort, AbortSignal.timeout(8000));
-            route = resolved;
+            let route;
+            try {
+                const settings = await this.deps.store.getSettings();
+                const pref = stageRoute(settings, 'execution');
+                const choice = pref.model === undefined ? undefined : { provider: pref.model.provider, model: pref.model.model };
+                const resolved = await visionRoute(this.deps.ctx, choice, pref.reasoningEffort ?? settings.reasoningEffort, AbortSignal.timeout(8000));
+                route = resolved;
+            }
+            catch (error) {
+                throw new StoreError('MODEL_REQUIRED', error instanceof Error ? error.message : String(error));
+            }
+            if (starting.cancelled)
+                throw new StoreError('CUA_STOPPED', 'Background KVM CUA was stopped before it started.');
+            const recording = await this.deps.recorder.start(device, name, goal, 'manual', { origin: 'kvm-cua', reviewRequired: true });
+            const now = Date.now();
+            const view = {
+                id: `cua-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                recordingId: recording.id,
+                recordingName: recording.name,
+                deviceId: device.id,
+                goal,
+                expected,
+                status: 'running',
+                createdAt: now,
+                updatedAt: now,
+                log: [],
+                observation: observationStats(),
+                actions: 0,
+            };
+            const session = { view, stopped: false, actions: 0 };
+            this.session = session;
+            if (starting.cancelled) {
+                // stop() arrived while the recorder was taking its opening frame.
+                session.stopped = true;
+                session.view.status = 'stopped';
+                this.log(session, 'stopped', '启动期间已停止后台 KVM CUA');
+                try {
+                    await this.deps.recorder.stop(CUA_WRITE);
+                }
+                catch (error) {
+                    session.view.error = error instanceof Error ? error.message : String(error);
+                    console.error('[kvmflow] background CUA cancelled-start recording stop failed:', error);
+                }
+                return this.view();
+            }
+            this.log(session, 'action', `开始后台 KVM CUA · ${device.name} · 目标：${goal}${expected === '' ? '' : ` · 预期：${expected}`}`);
+            this.runPromise = this.run(session, device, route).catch(() => undefined);
+            return this.view();
         }
-        catch (error) {
-            throw new StoreError('MODEL_REQUIRED', error instanceof Error ? error.message : String(error));
+        finally {
+            if (this.starting === starting)
+                this.starting = undefined;
+            resolveStarted();
         }
-        const recording = await this.deps.recorder.start(device, name, goal, 'manual', { origin: 'kvm-cua', reviewRequired: true });
-        const now = Date.now();
-        const view = {
-            id: `cua-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-            recordingId: recording.id,
-            recordingName: recording.name,
-            deviceId: device.id,
-            goal,
-            expected,
-            status: 'running',
-            createdAt: now,
-            updatedAt: now,
-            log: [],
-            observation: observationStats(),
-            actions: 0,
-        };
-        const session = { view, stopped: false, actions: 0 };
-        this.session = session;
-        this.log(session, 'action', `开始后台 KVM CUA · ${device.name} · 目标：${goal}${expected === '' ? '' : ` · 预期：${expected}`}`);
-        this.runPromise = this.run(session, device, route).catch(() => undefined);
-        return this.view();
     }
     async stop() {
+        if (this.stopPromise !== undefined)
+            return this.stopPromise;
+        const operation = this.doStop();
+        this.stopPromise = operation;
+        try {
+            return await operation;
+        }
+        finally {
+            if (this.stopPromise === operation)
+                this.stopPromise = undefined;
+        }
+    }
+    async doStop() {
+        const pending = this.starting;
+        if (pending !== undefined) {
+            pending.cancelled = true;
+            await pending.done;
+        }
         const session = this.session;
         if (session === undefined)
             return undefined;
@@ -163,15 +212,49 @@ export class KvmCuaRunner {
             this.finish(session, 'stopped', '用户停止了后台 KVM CUA');
         session.stopped = true;
         session.finish?.();
-        await this.runPromise?.catch(() => undefined);
+        const running = this.runPromise;
+        await running?.catch(() => undefined);
+        const active = this.deps.recorder.current();
+        if (active?.id === session.view.recordingId && active.origin === 'kvm-cua') {
+            // A failed final flush must not leave a CUA-owned recording that generic
+            // stop controls are forbidden to close. Retry the only permitted stop.
+            try {
+                await this.deps.recorder.stop(CUA_WRITE);
+            }
+            catch (error) {
+                session.view.error = error instanceof Error ? error.message : String(error);
+                session.view.updatedAt = Date.now();
+                throw error;
+            }
+        }
         return this.view();
     }
     clear() {
-        if (this.session?.view.status === 'running')
+        if (this.session?.view.status === 'running' || this.starting !== undefined || this.stopPromise !== undefined || this.clearing !== undefined) {
             throw new StoreError('CUA_ACTIVE', 'cannot clear a running background KVM CUA session');
-        this.session = undefined;
+        }
+        const session = this.session;
+        if (session === undefined)
+            return;
+        const active = this.deps.recorder.current();
+        if (active?.id !== session.view.recordingId || active.origin !== 'kvm-cua') {
+            // The normal path stays synchronous for existing callers.
+            this.session = undefined;
+            return;
+        }
+        const operation = Promise.resolve(this.stop()).then(() => {
+            if (this.session === session)
+                this.session = undefined;
+        });
+        this.clearing = operation;
+        return operation.finally(() => {
+            if (this.clearing === operation)
+                this.clearing = undefined;
+        });
     }
     dispose() {
+        if (this.starting !== undefined)
+            this.starting.cancelled = true;
         const session = this.session;
         if (session !== undefined && session.view.status === 'running') {
             this.finish(session, 'stopped', '插件停止');
@@ -229,7 +312,7 @@ export class KvmCuaRunner {
         if (!observed)
             return;
         try {
-            await this.deps.recorder.observeStep(session.view.recordingId, pending.stepId, observed, pending.data, () => this.checkActive(session));
+            await this.deps.recorder.observeStep(session.view.recordingId, pending.stepId, observed, pending.data, () => this.checkActive(session), CUA_WRITE);
         }
         catch {
             // A stopped/switched recording or a newer step discards the late result.
@@ -321,7 +404,6 @@ export class KvmCuaRunner {
     eventsFor(session, device, args) {
         const last = session.shown ?? session.last;
         const action = String(args?.action ?? '');
-        const delayNote = (events) => events;
         if (action === 'click') {
             const p = this.point(device, last, args.x, args.y);
             const button = BUTTONS[String(args.button ?? 'left')] ?? 1;
@@ -532,6 +614,7 @@ export class KvmCuaRunner {
                                         ...(hints.intent ? { name: hints.intent } : {}),
                                         before: (session.shown ?? session.last).data,
                                         onDispatch: () => { dispatched = true; },
+                                        authority: CUA_WRITE,
                                     });
                                 }
                                 catch (error) {
@@ -562,7 +645,7 @@ export class KvmCuaRunner {
                                 let attached = false;
                                 if (result.stepId !== undefined) {
                                     try {
-                                        attached = await recorder.attachAfterFrame(session.view.recordingId, result.stepId, frame.data, () => this.checkActive(session, signal));
+                                        attached = await recorder.attachAfterFrame(session.view.recordingId, result.stepId, frame.data, () => this.checkActive(session, signal), CUA_WRITE);
                                     }
                                     catch (error) {
                                         if (signal.aborted || session.stopped || this.session !== session)
@@ -705,10 +788,11 @@ export class KvmCuaRunner {
             await session.handle?.dispose?.().catch((e) => console.error('CUADBG dispose err', e));
             if (this.deps.recorder.current()?.id === session.view.recordingId) {
                 try {
-                    await this.deps.recorder.stop();
+                    await this.deps.recorder.stop(CUA_WRITE);
                 }
                 catch (error) {
                     console.error('[kvmflow] background CUA recording stop failed:', error);
+                    session.view.error = error instanceof Error ? error.message : String(error);
                 }
             }
             session.view.updatedAt = Date.now();

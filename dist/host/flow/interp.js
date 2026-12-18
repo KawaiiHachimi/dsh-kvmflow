@@ -7,7 +7,7 @@
  * persistence and the pause protocol arrive through `InterpreterHost`, so the
  * whole engine is testable with a fake device and no DSH context.
  */
-import { groundClick, stillCurrent, hasPointerPress, locatorId, TargetUnavailable } from './target.js';
+import { groundClick, hasPointerPress, locatorId, TargetUnavailable } from './target.js';
 import { UncertainInput } from '../device.js';
 import { RECHECK_MS, visuallySimilar } from '../similarity.js';
 import { observe } from '../observation.js';
@@ -15,8 +15,8 @@ import { sha256 } from '../image.js';
 import { FULL_FRAME } from '../view.js';
 import { actionEvents, describeAction, releaseAllEvents } from './actions.js';
 import { deepRender, evaluateExpression, evaluateTruth, parseExpression, parseTemplate } from './expr.js';
-import { portsForNode } from './schema.js';
 import { directSecret, inputIssues } from './input-policy.js';
+import { assertTextField, confirmTypingFocus } from './focus.js';
 import { normalizeCondition } from './normalize.js';
 /** Conditions live in configs in their YAML shape; templates are already rendered. */
 function toCondition(value, path) {
@@ -528,17 +528,15 @@ export class Interpreter {
         return deepRender(node.config, this.scope(extra));
     }
     async runNode(node, previous, attempt = 1) {
-        if (node.type === 'text' && node.config.target === undefined &&
-            (node.precondition?.mode !== 'vision' || !/focus|caret|焦点|光标/i.test(node.precondition.prompt ?? ''))) {
-            throw new TargetUnavailable('Bind text to a field or supply an explicit focus precondition. No text was sent.');
-        }
+        // An old graph stays readable, but a text node without a named field can
+        // never send input. Prompt wording is not a focus or target check.
         if (node.type === 'sequence' && Array.isArray(node.config.events) && node.config.events.some(event => event[0] === 'text')) {
             throw new TargetUnavailable('Review this legacy text sequence and bind its fields. No input was sent.');
         }
         // Render selectors separately so missing qualifiers cannot silently disappear.
         if (this.suggested?.nodeId !== node.id || attempt !== 1)
             this.suggested = undefined;
-        if (node.type === 'task' || (node.type === 'text' && node.config.target !== undefined))
+        if (node.type === 'task' || node.type === 'text')
             return this.runTask(node);
         if (node.type === 'vision_classify' && (node.config.share || node.config.fields)) {
             const prompt = this.visualText(node.config.prompt);
@@ -554,13 +552,12 @@ export class Interpreter {
         switch (node.type) {
             case 'key':
             case 'shortcut':
-            case 'text':
             case 'click':
             case 'move':
             case 'scroll':
             case 'delay':
             case 'sequence':
-                return this.runAction(node, { ...config, type: node.type }, config, previous, attempt);
+                return this.runAction(node, { ...config, type: node.type }, config, attempt);
             case 'if': {
                 const result = await this.evaluateCondition(node, toCondition(config.condition, `${node.id}.condition`), {});
                 return { port: result.passed ? 'true' : 'false', reason: result.reason, output: { result: result.passed } };
@@ -765,6 +762,8 @@ export class Interpreter {
         const reserve = branches || verify?.mode === 'vision' ? 1 : 0;
         // Resolve templates exactly once, and validate the entire step before the first physical input.
         const plan = actions.map((raw) => {
+            if (raw.type === 'text')
+                assertTextField(raw, 'Bind text to a named field before replay. No text was sent.');
             const intent = raw.type === 'click' || raw.type === 'text' ? this.clickIntent(raw) : undefined;
             if (raw.type === 'click')
                 return { raw, intent, events: [], expect: undefined };
@@ -804,7 +803,7 @@ export class Interpreter {
                 if (raw.type === 'click' || focus) {
                     const config = focus ? { target: raw.target, context: raw.context, navigation: true } : raw;
                     const click = { ...node, type: 'click', config, verify: undefined, precondition: first ? node.precondition : undefined };
-                    const result = await this.runAction(click, { ...config, type: 'click' }, config, undefined, 1, {
+                    const result = await this.runAction(click, { ...config, type: 'click' }, config, 1, {
                         intent, intermediate: !last || focus, focus, reserve: reserve + (focus ? 1 : 0) + (plan.length - index),
                     });
                     sent = true;
@@ -964,39 +963,26 @@ export class Interpreter {
     }
     /** A KVM may still be displaying the last pre-click frame after the HID acknowledgement. */
     async confirmFocus(intent, reserve) {
-        const bounds = this.host.device.viewMapping ?? FULL_FRAME;
-        let reason = 'Keyboard focus is unconfirmed.';
-        for (let attempt = 0; attempt < 2; attempt++) {
-            const frame = await this.observedFrame();
-            this.ensureVisionBudget(reserve + 1);
-            this.takeVisionBudget();
-            const field = await this.host.vision.locate({ ...intent, data: frame.data, focus: true });
-            this.host.signal.throwIfAborted();
-            if (field.ambiguous || field.composing) {
-                if (field.composing)
-                    reason = 'An input method is composing text.';
-                break;
-            }
-            const focused = field.found && field.focused && field.x > bounds.left && field.x < bounds.right &&
-                field.y > bounds.top && field.y < bounds.bottom;
-            const current = await stillCurrent(frame, () => this.freshFrame(), this.host.signal, ms => this.host.sleep(ms));
-            if (focused && current.match)
-                return;
-            reason = focused ? 'Screen changed during focus verification.' : 'Keyboard focus is unconfirmed.';
-            if (!attempt) {
-                await this.host.sleep(350);
-                if (!focused && current.match && (await this.freshFrame()).hash === frame.hash)
-                    break;
-            }
-        }
-        throw new TargetUnavailable(reason + ' No text was sent.');
+        await confirmTypingFocus({
+            intent,
+            bounds: this.host.device.viewMapping ?? FULL_FRAME,
+            signal: this.host.signal,
+            observedFrame: () => this.observedFrame(),
+            freshFrame: () => this.freshFrame(),
+            locate: request => this.host.vision.locate(request),
+            sleep: ms => this.host.sleep(ms),
+            takeVision: () => {
+                this.ensureVisionBudget(reserve + 1);
+                this.takeVisionBudget();
+            },
+        });
     }
     async observedFrame() {
         return await this.waitForStableScreen() ?? this.freshFrame();
     }
-    async runAction(node, action, config, previous, attempt = 1, within) {
+    async runAction(node, action, config, attempt = 1, within) {
         const verifying = node.verify !== undefined && (node.verify.mode ?? 'none') !== 'none';
-        const describe = this.describeActionSafely(node, action);
+        const describe = describeAction(action);
         let prior;
         let intent;
         if (action.type === 'click') {
@@ -1032,22 +1018,18 @@ export class Interpreter {
             }
         }
         const looks = verifying || (node.precondition?.mode ?? 'none') !== 'none';
-        const stable = action.type === 'delay' ? undefined : await this.waitForStableScreen(action.type === 'text' || action.type === 'key' ? 1000 : undefined);
+        const stable = action.type === 'delay' ? undefined : await this.waitForStableScreen(action.type === 'key' ? 1000 : undefined);
         let before = intent ? stable : undefined;
         if (looks && (!intent || node.precondition?.mode === 'change'))
             before = await this.capture(`node-${node.id}-before`);
         if (node.precondition !== undefined && (node.precondition.mode ?? 'none') !== 'none') {
-            const precondition = action.type === 'text' ? { ...node.precondition, prompt: 'Require a uniquely identified editable field with a visible caret or focus indicator, no composing IME, and the following condition. Fail if the field is unspecified or uncertain.\n' + this.visualText(node.precondition.prompt) } : node.precondition;
-            const verdict = await this.pollVerify(precondition, before, `node-${node.id}-precondition`, !!intent || action.type === 'text');
+            const verdict = await this.pollVerify(node.precondition, before, `node-${node.id}-precondition`, !!intent);
             if (!verdict.passed) {
                 if (intent)
                     throw new TargetUnavailable('Precondition failed. ' + verdict.reason, verdict.frame?.rel);
                 throw new NodeFailure(node.id, `precondition failed: ${verdict.reason}`, verdict.frame?.rel);
             }
             before = verdict.frame ?? before;
-            if (action.type === 'text' && (!before || !(await stillCurrent(before, () => this.freshFrame(), this.host.signal)).match)) {
-                throw new TargetUnavailable('Input context changed. No text was sent.');
-            }
         }
         let relocated = false;
         const send = async () => {
@@ -1149,12 +1131,6 @@ export class Interpreter {
         if (!verdict.passed)
             throw new NodeFailure(node.id, `verification failed: ${verdict.reason}`, verdict.frame?.rel);
         return { port: 'next', reason: describe, before: before?.rel, after: verdict.frame?.rel };
-    }
-    /** Describe an action for the log without leaking a secret input it types. */
-    describeActionSafely(node, action) {
-        if (action.type === 'text')
-            return 'text';
-        return describeAction(action);
     }
     /**
      * Wait for two stable frames (byte-identical in legacy mode), so an action does not land
@@ -1612,10 +1588,6 @@ export class Interpreter {
                 return { passed: false, reason: 'unsupported condition' };
         }
     }
-}
-/** Ports a node exposes; re-exported for the runner's awaiting UI. */
-export function nodePorts(node) {
-    return portsForNode(node.type, node.config).map(port => port.name);
 }
 /** Release events, re-exported so the runner does not import the action module. */
 export function releaseEvents() {
