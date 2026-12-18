@@ -6,7 +6,8 @@ import { analyzeFlow, hasErrors } from './flow/graph.js';
 import { linearFlow } from './flow/convert.js';
 import { flowToYaml } from './flow/normalize.js';
 import { forAuthoring, keySteps, summarizeSteps } from './review.js';
-import { arrange } from './orchestration.js';
+import { arrange, foldFocusActions } from './orchestration.js';
+import { inputBindingKey, publicSearchLiteral, recordedValueKey, reviewSelectionMatches } from './draft-rules.js';
 import { hasPointerPress } from './flow/target.js';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -41,14 +42,12 @@ function hasRecordedText(events) {
     return Array.isArray(events) && events.some(event => Array.isArray(event) && event[0] === 'text');
 }
 function actionFromRecorded(recording, stepInput) {
+    const namedClick = 'Recorded clicks require an explicit click action with target and optional context. Do not replay fixed pointer presses.';
     if (isRecord(stepInput.action)) {
         const action = stepInput.action;
-        if (action.type === 'click' && !optionalString(action.target)) {
-            throw new Error('Recorded clicks require an explicit click action with target and optional context. Do not replay fixed pointer presses.');
-        }
-        if (action.type === 'sequence' && hasPointerPress(action.events)) {
-            throw new Error('Recorded clicks require an explicit click action with target and optional context. Do not replay fixed pointer presses.');
-        }
+        if ((action.type === 'click' && !optionalString(action.target)) ||
+            (action.type === 'sequence' && hasPointerPress(action.events)))
+            throw new Error(namedClick);
         if (action.type === 'sequence' && hasRecordedText(action.events)) {
             throw new Error('Raw recorded text cannot be copied into a workflow. Bind it to a workflow input.');
         }
@@ -129,13 +128,12 @@ function beforeReferences(recording, firstSeq, lastSeq) {
 }
 /** Only an after/observed frame captured at the final event of this step can
  * satisfy an image postcondition. Earlier frames are not result evidence. */
-function resultReferences(recording, firstSeq, lastSeq) {
+function resultReferences(recording, firstSeq, lastSeq, before = beforeReferences(recording, firstSeq, lastSeq)) {
     if (lastSeq === undefined)
         return [];
     const step = recording.steps.find(entry => entry.endSeq === lastSeq &&
         (firstSeq === undefined || (firstSeq >= entry.startSeq && firstSeq <= entry.endSeq)));
     const event = recording.events.find(entry => entry.seq === lastSeq);
-    const before = beforeReferences(recording, firstSeq, lastSeq);
     const result = [];
     for (const candidate of [step?.observed?.shot, event?.after, step?.after]) {
         if (candidate && !before.has(candidate) && candidate !== step?.before && candidate !== event?.before && !result.includes(candidate)) {
@@ -143,9 +141,6 @@ function resultReferences(recording, firstSeq, lastSeq) {
         }
     }
     return result;
-}
-function findResultReference(recording, firstSeq, lastSeq) {
-    return resultReferences(recording, firstSeq, lastSeq)[0];
 }
 function recordingShotPaths(recording) {
     const paths = new Set();
@@ -210,14 +205,8 @@ function projectedSelection(recording, automatic) {
 function reviewStillMatches(source, latest, automatic) {
     if (latest.status !== source.status || latest.updatedAt !== source.updatedAt)
         return false;
-    if (automatic) {
-        if (latest.review !== undefined)
-            return false;
-    }
-    else if (latest.review?.at !== source.review?.at ||
-        JSON.stringify(latest.review?.ids ?? []) !== JSON.stringify(source.review?.ids ?? [])) {
+    if (!reviewSelectionMatches(latest, source.review, automatic))
         return false;
-    }
     const selection = projectedSelection(latest, automatic);
     if (selection === undefined)
         return false;
@@ -231,7 +220,10 @@ function reviewStillMatches(source, latest, automatic) {
  * text fields, literal pointer replay and raw recorded text.
  */
 export function validateGeneratedDocument(document) {
-    return validateGeneratedDocumentWith(document, {});
+    return [
+        ...analyzeFlow(document),
+        ...validateGeneratedActions(Object.values(document.nodes), document.inputs, {}),
+    ];
 }
 function validateGeneratedActions(nodes, inputs, options) {
     const issues = [];
@@ -243,17 +235,15 @@ function validateGeneratedActions(nodes, inputs, options) {
         if (target === '') {
             add(nodeId, `${path}.target`, 'unbound-text', `${nodeId}: Text needs a named target field before replay. / 文本需要绑定目标输入框。`);
         }
-        const match = typeof action.text === 'string'
-            ? /^\{\{\s*inputs\.([A-Za-z][A-Za-z0-9_-]*)\s*\}\}$/.exec(action.text)
-            : null;
-        if (!match) {
+        const key = inputBindingKey(action.text);
+        if (key === undefined) {
             if (options.publicLiteral?.(nodeId, { ...action, name }, path) === true)
                 return;
             add(nodeId, `${path}.text`, 'raw-text', `${nodeId}: Literal text must be bound to a workflow input; recorded text cannot be copied. / 文本必须绑定为工作流输入。`);
             return;
         }
-        if (!Object.hasOwn(inputs, match[1])) {
-            add(nodeId, `${path}.text`, 'missing-input', `${nodeId}: Text references undeclared input ${JSON.stringify(match[1])}.`);
+        if (!Object.hasOwn(inputs, key)) {
+            add(nodeId, `${path}.text`, 'missing-input', `${nodeId}: Text references undeclared input ${JSON.stringify(key)}.`);
         }
     };
     const checkSequence = (nodeId, action, path) => {
@@ -283,28 +273,24 @@ function validateGeneratedActions(nodes, inputs, options) {
     }
     return issues;
 }
-function validateGeneratedDocumentWith(document, options) {
-    return [
-        ...analyzeFlow(document),
-        ...validateGeneratedActions(Object.values(document.nodes), document.inputs, options),
-    ];
-}
 function publicLiteralAllowed(job, nodeId, action, path) {
     if ((job?.mode !== 'standard' && job?.mode !== 'sequence') || path !== `nodes.${nodeId}.config`)
-        return false;
-    const text = typeof action.text === 'string' ? action.text : '';
-    const target = typeof action.target === 'string' ? action.target.trim() : '';
-    if (text === '' || target === '' || !/搜索|查找|\bsearch\b/i.test(target))
-        return false;
-    if (!/^(?=.*[A-Za-z])[A-Za-z0-9][A-Za-z0-9 ._-]{1,39}$/.test(text))
         return false;
     const ai = job.source?.ai;
     if (!ai)
         return false;
-    const sensitive = /密码|密钥|验证码|令牌|口令|隐私|password|token|secret|passcode|\bpin\b|\botp\b/i;
-    if (sensitive.test([target, action.name, ai.goal, ai.expected].filter(Boolean).join(' ')))
-        return false;
-    return [ai.goal, ai.expected].every(value => typeof value === 'string' && value.toLowerCase().includes(text.toLowerCase()));
+    return publicSearchLiteral({
+        text: action.text, field: action.target, goal: ai.goal, expected: ai.expected, context: [action.name],
+    }) !== undefined;
+}
+const FIELD_ISSUE_CODES = new Set(['unbound-text', 'missing-input']);
+function isFieldIssue(issue) {
+    return FIELD_ISSUE_CODES.has(issue.code) || (issue.code === 'raw-text' && /\.(?:text|target)$/.test(issue.path));
+}
+function throwFieldRequired(issues) {
+    const fields = issues.filter(issue => issue.severity === 'error' && isFieldIssue(issue));
+    if (fields.length > 0)
+        throw new StoreError('FIELD_REQUIRED', fields.map(issue => issue.message).join('; '));
 }
 /**
  * Compile reviewed steps into a v2 draft, arrange if requested, validate the
@@ -325,6 +311,7 @@ export async function generateWorkflow(deps, args, options = {}) {
     const workflowId = `wf-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const taken = new Set();
     const proposals = new Map(summarizeSteps(recording).map(step => [step.id, step]));
+    const shotPaths = recordingShotPaths(recording);
     const inputs = prepareInputs(args?.inputs);
     const nodes = [];
     const assertFresh = async () => {
@@ -352,7 +339,7 @@ export async function generateWorkflow(deps, args, options = {}) {
                 const list = resolved.action.type === 'task' ? resolved.action.actions : [resolved.action];
                 for (const item of list)
                     if (item.type === 'text') {
-                        const key = /^\{\{inputs\.(value\d+)\}\}$/.exec(item.text)?.[1];
+                        const key = recordedValueKey(item.text);
                         if (key)
                             inputs[key] = { type: 'string', description: item.target, ...inputs[key], required: true };
                     }
@@ -365,12 +352,12 @@ export async function generateWorkflow(deps, args, options = {}) {
             }
             if (verify.mode === 'image') {
                 const before = beforeReferences(recording, resolved.firstSeq, resolved.lastSeq);
+                const references = resultReferences(recording, resolved.firstSeq, resolved.lastSeq, before);
                 if (typeof verify.image === 'string' && verify.image.trim() !== '') {
                     const explicit = verify.image.trim();
                     if (before.has(explicit))
                         throw new Error(`steps[${index}] image verification cannot use a pre-action frame.`);
-                    if (recordingShotPaths(recording).has(explicit)) {
-                        const references = resultReferences(recording, resolved.firstSeq, resolved.lastSeq);
+                    if (shotPaths.has(explicit)) {
                         if (!references.includes(explicit)) {
                             throw new Error(`steps[${index}] image verification must use this step's result frame, not another recorded frame.`);
                         }
@@ -385,7 +372,7 @@ export async function generateWorkflow(deps, args, options = {}) {
                     }
                 }
                 else {
-                    const reference = findResultReference(recording, resolved.firstSeq, resolved.lastSeq);
+                    const reference = references[0];
                     if (reference === undefined || before.has(reference)) {
                         throw new Error(`steps[${index}] needs a fresh result frame for image verification; pre-action frames are not accepted.`);
                     }
@@ -416,24 +403,27 @@ export async function generateWorkflow(deps, args, options = {}) {
                 ...(strategy === 'retry' ? { retry: { times: Math.max(1, Number(input.onFailure.retries ?? 1)), delayMs: 0 } } : {}),
             });
         }
-        const arranged = job?.mode === 'smart' ? await arrangeDraft(ctx, job, nodes, inputs) : nodes;
+        let arranged = job?.mode === 'smart' ? await arrangeDraft(ctx, job, nodes, inputs) : nodes;
+        // Non-smart panel drafts do not run the planning model. They still share
+        // the Host-owned focus fold: a reversible click on the same field as the
+        // explicitly bound text action is already performed by that text's focus.
+        if (job !== undefined && job.mode !== 'smart' && job.source.steps.length === arranged.length)
+            arranged = foldFocusActions(arranged, job.source);
         const publicLiteral = (nodeId, action, path) => publicLiteralAllowed(job, nodeId, action, path);
         // Validate binding before normalization: task text actions without a
         // target must surface as FIELD_REQUIRED, not a generic graph error.
         const actionProblems = validateGeneratedActions(arranged, inputs, { publicLiteral });
-        const fieldProblems = actionProblems.filter(issue => issue.code === 'unbound-text' ||
-            issue.code === 'missing-input' || (issue.code === 'raw-text' && /\.(?:text|target)$/.test(issue.path)));
-        if (fieldProblems.length > 0) {
-            throw new StoreError('FIELD_REQUIRED', fieldProblems.map(issue => issue.message).join('; '));
-        }
+        throwFieldRequired(actionProblems);
         if (hasErrors(actionProblems))
             throw new FlowInvalidError(actionProblems);
+        const description = optionalString(args?.description);
+        const deviceId = optionalString(args?.deviceId);
         const { document, issues } = linearFlow({
             prepare: job?.mode === 'standard',
             id: workflowId,
             name: requireString(args?.name, 'name'),
-            ...(optionalString(args?.description) === undefined ? {} : { description: optionalString(args?.description) }),
-            ...(optionalString(args?.deviceId) === undefined ? {} : { deviceId: optionalString(args?.deviceId) }),
+            ...(description === undefined ? {} : { description }),
+            ...(deviceId === undefined ? {} : { deviceId }),
             sourceRecording: recording.id,
             inputs,
             ...(isRecord(args?.bios) ? { bios: args.bios } : {}),
@@ -442,16 +432,12 @@ export async function generateWorkflow(deps, args, options = {}) {
         if (issues.length > 0)
             throw new Error(issues.map(issue => `${issue.path}: ${issue.message}`).join('; '));
         document.limits.smartWait = true;
-        // Arrange first, then validate the final nodes: smart merges and public
-        // search bindings can turn a safe literal into an input placeholder.
-        const validation = validateGeneratedDocumentWith(document, { publicLiteral });
-        const fieldIssues = validation.filter(issue => issue.severity === 'error' && (issue.code === 'unbound-text' || issue.code === 'missing-input' ||
-            (issue.code === 'raw-text' && /\.(?:text|target)$/.test(issue.path))));
-        if (fieldIssues.length > 0) {
-            throw new StoreError('FIELD_REQUIRED', fieldIssues.map(issue => issue.message).join('; '));
-        }
-        if (hasErrors(validation))
-            throw new FlowInvalidError(validation);
+        // Action configs were already validated after arrangement; normalization
+        // keeps those same actions. Only graph structure can add new issues here.
+        const graphProblems = analyzeFlow(document);
+        throwFieldRequired(graphProblems);
+        if (hasErrors(graphProblems))
+            throw new FlowInvalidError(graphProblems);
         await assertFresh();
         view = await flows.save({ id: workflowId, document: flowToYaml(document), strict: true });
         // A review saved while flows.save was running must not become this draft.

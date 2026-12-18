@@ -220,6 +220,12 @@ test('standard and sequential Host drafts may reuse only a reviewed non-sensitiv
 
   const agentLiteral = await errorOf(generateWorkflow(deps, args), /bound to a workflow input/i);
   assert.equal(agentLiteral.code, 'FIELD_REQUIRED');
+  const nonSearch = await errorOf(generateWorkflow(deps, {
+    ...args,
+    steps: [{ name: 'Rename', action: { type: 'text', text: 'Example', target: 'Rename' },
+      verify: { mode: 'vision', prompt: 'Example renamed' } }],
+  }, { job: job() }), /bound to a workflow input/i);
+  assert.equal(nonSearch.code, 'FIELD_REQUIRED', 'a literal is public only for a search field');
   const count = (await store.listWorkflows()).length;
   assert.equal(count, 2, 'only the two Host modes may save the literal draft; rejected variants do not');
   assert.deepEqual(linked, []);

@@ -457,3 +457,207 @@ test('semantic and manual scroll only compile with area, direction and an until 
   assert.equal(manualScroll.config.until, 'Footer visible');
   assert.ok(manualScroll.config.wheelY > 0);
 });
+
+test('smart arrangement folds an explicit field even without context and keeps distinct authorized clicks', async t => {
+  const { store, services, rpc } = await setup(t);
+  const click = [
+    ['mouse_abs', 0, 0.3, 0.4, 0, 0],
+    ['mouse_abs', 1, 0.3, 0.4, 0, 0],
+    ['mouse_abs', 0, 0.3, 0.4, 0, 0],
+  ];
+  const text = [['text', 'Example']];
+  let plans = 0;
+  services.llm.stream = async function* (args) {
+    if (args.tools?.[0]?.name !== 'propose_workflow') throw new Error('unexpected model call');
+    plans += 1;
+    yield { type: 'text-delta', text: JSON.stringify({ steps: [{ index: 1, mode: 'keep' }, { index: 2, mode: 'keep' }] }) };
+  };
+
+  const merged = await seedSemanticRecording(store, 'draft-explicit-merge', [
+    { events: click, semantic: sem('click', { target: 'Search', context: 'Window', navigation: true }) },
+    { events: text, semantic: sem('type_text', { target: 'Search' }), description: 'Example results visible' },
+  ]);
+  const first = await rpc('record.draft', { id: merged.id, mode: 'smart' });
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  assert.equal(plans, 1);
+  const mergedDoc = await store.loadFlow(first.value.id);
+  const actions = Object.values(mergedDoc.nodes).filter(node => node.type === 'click' || node.type === 'text');
+  assert.equal(actions.length, 1, 'the reversible focus click is absorbed into the explicit text field');
+  assert.equal(actions[0].type, 'text');
+  assert.equal(actions[0].config.target, 'Search');
+  assert.equal(actions[0].config.context, 'Window');
+  assert.equal(first.value.summary.merged, 1);
+
+  const distinct = await seedSemanticRecording(store, 'draft-explicit-distinct', [
+    { events: click, semantic: sem('click', { target: 'Search', context: 'Window', navigation: true }) },
+    { events: text, semantic: sem('type_text', { target: 'Search', context: 'Dialog' }), description: 'Example results visible' },
+  ]);
+  const second = await rpc('record.draft', { id: distinct.id, mode: 'smart' });
+  assert.equal(second.ok, true, JSON.stringify(second.error));
+  const distinctDoc = await store.loadFlow(second.value.id);
+  const distinctActions = Object.values(distinctDoc.nodes).filter(node => node.type === 'click' || node.type === 'text');
+  assert.equal(distinctActions.length, 2, 'a click in another context remains an authorized action');
+  assert.equal(distinctActions.find(node => node.type === 'click').config.context, 'Window');
+  assert.equal(distinctActions.find(node => node.type === 'text').config.context, 'Dialog');
+
+  const irreversible = await seedSemanticRecording(store, 'draft-irreversible-keep', [
+    { events: click, semantic: sem('click', { target: 'Search', context: 'Window' }) },
+    { events: text, semantic: sem('type_text', { target: 'Search' }), description: 'Example results visible' },
+  ]);
+  const third = await rpc('record.draft', { id: irreversible.id, mode: 'smart' });
+  assert.equal(third.ok, true, JSON.stringify(third.error));
+  const keptDoc = await store.loadFlow(third.value.id);
+  const keptActions = Object.values(keptDoc.nodes).filter(node => node.type === 'click' || node.type === 'text');
+  assert.equal(keptActions.length, 2, 'a click without reversible navigation is never dropped');
+  assert.equal(keptActions.find(node => node.type === 'click').config.target, 'Search');
+});
+
+test('sequential drafting folds a focus click into its explicitly bound text action', async t => {
+  const { store, services, rpc } = await setup(t);
+  const state = scriptedTargets(services);
+  state.calls = 0;
+  const click = [
+    ['mouse_abs', 0, 0.3, 0.4, 0, 0],
+    ['mouse_abs', 1, 0.3, 0.4, 0, 0],
+    ['mouse_abs', 0, 0.3, 0.4, 0, 0],
+  ];
+  const fixture = await seedSemanticRecording(store, 'draft-sequence-fold', [
+    { events: click, semantic: sem('click', { target: 'Search', context: 'Window', navigation: true }) },
+    { events: [['text', 'Example']], semantic: sem('type_text', { target: 'Search', context: 'Window' }), description: 'Example results visible' },
+  ]);
+  const draft = await rpc('record.draft', { id: fixture.id, mode: 'sequence' });
+  assert.equal(draft.ok, true, JSON.stringify(draft.error));
+  assert.ok(draft.value.id);
+  assert.equal(state.calls, 0, 'proposal fields need no model call');
+  const doc = await store.loadFlow(draft.value.id);
+  const actions = Object.values(doc.nodes).filter(node => node.type === 'click' || node.type === 'text');
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].type, 'text');
+  assert.equal(actions[0].config.target, 'Search');
+  assert.equal(actions[0].config.context, 'Window');
+});
+
+test('field inference follows an operator supplement on the preceding focus click', async t => {
+  const { store, services, rpc } = await setup(t);
+  const click = [
+    ['mouse_abs', 0, 0.3, 0.4, 0, 0],
+    ['mouse_abs', 1, 0.3, 0.4, 0, 0],
+    ['mouse_abs', 0, 0.3, 0.4, 0, 0],
+  ];
+  const fixture = await seedSemanticRecording(store, 'draft-inferred-supplement', [
+    { events: click, semantic: sem('click', { target: 'Old field', context: 'Window', navigation: true }) },
+    { events: [['text', 'Example']], description: 'Example results visible' },
+  ]);
+  const preflight = await rpc('record.preflight', { id: fixture.id });
+  assert.equal(preflight.ok, true, JSON.stringify(preflight.error));
+  assert.equal(preflight.value.items[1].reason, undefined, 'the focus click infers a temporary field');
+  const supplemented = await rpc('record.supplement', {
+    id: fixture.id, stepId: fixture.stepIds[0], target: 'New field', context: 'Dialog',
+  });
+  assert.equal(supplemented.ok, true, JSON.stringify(supplemented.error));
+  const state = scriptedTargets(services);
+  state.calls = 0;
+  const draft = await rpc('record.draft', { id: fixture.id, mode: 'sequence' });
+  assert.equal(draft.ok, true, JSON.stringify(draft.error));
+  assert.ok(draft.value.id);
+  assert.equal(state.calls, 0);
+  const doc = await store.loadFlow(draft.value.id);
+  const actions = Object.values(doc.nodes).filter(node => node.type === 'click' || node.type === 'text');
+  assert.equal(actions.length, 1, 'the click and text follow the same supplemented field');
+  assert.equal(actions[0].type, 'text');
+  assert.equal(actions[0].config.target, 'New field');
+  assert.equal(actions[0].config.context, 'Dialog');
+});
+
+test('a failed arrangement keeps ready step evidence so a later draft can continue without repeating vision', async t => {
+  const { store, services, rpc } = await setup(t);
+  const fixture = await seedRecording(store, 'draft-plan-resume', { count: 1 });
+  const raw = await store.getRecording(fixture.id);
+  raw.steps[0].description = '';
+  await store.saveRecording(raw);
+  let plans = 0;
+  let vision = 0;
+  services.llm.stream = async function* (args) {
+    const prompt = args.messages?.[0]?.content?.[0]?.text ?? '';
+    if (args.tools?.[0]?.name === 'propose_workflow') {
+      plans += 1;
+      yield {
+        type: 'text-delta',
+        text: JSON.stringify(plans === 1
+          ? { steps: [{ index: 1, mode: 'keep', action: { type: 'key', key: 'Enter' } }] }
+          : { steps: [{ index: 1, mode: 'keep' }] }),
+      };
+      return;
+    }
+    vision += 1;
+    yield {
+      type: 'text-delta',
+      text: JSON.stringify(prompt.startsWith('Describe the CURRENT')
+        ? { name: 'Select row', expect: 'Row selected' }
+        : { target: 'Row control', context: 'Fixture window' }),
+    };
+  };
+
+  const first = await rpc('record.draft', { id: fixture.id, mode: 'smart' });
+  assert.equal(first.ok, false, 'an invalid plan is still an error');
+  assert.equal(first.error.code, 'kvmflow/INVALID_PLAN');
+  assert.equal(plans, 1);
+  assert.equal(vision, 2, 'one locate call and one result-description call completed the step');
+  assert.equal((await store.listWorkflows()).length, 0);
+  const persisted = JSON.parse(await store.readDraftText(fixture.id));
+  assert.equal(persisted.progress.phase, 'failed');
+  assert.equal(persisted.progress.items[0].status, 'ready');
+
+  const resumed = await rpc('record.draft', { id: fixture.id, mode: 'smart' });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed.error));
+  assert.ok(resumed.value.id);
+  assert.equal(plans, 2);
+  assert.equal(vision, 2, 'the ready step result was reused from the persisted cache');
+  assert.equal(resumed.value.summary.reused, 1);
+  const doc = await store.loadFlow(resumed.value.id);
+  const click = Object.values(doc.nodes).find(node => node.type === 'click');
+  assert.equal(click.config.target, 'Row control');
+  assert.equal(click.config.context, 'Fixture window');
+  assert.equal(click.verify.prompt, 'Row selected');
+});
+
+test('unchanged preflight and transient running status do not rewrite persisted progress', async t => {
+  const { store, services, rpc } = await setup(t);
+  let writes = 0;
+  const write = store.writeDraftText.bind(store);
+  store.writeDraftText = async (id, text) => { writes += 1; return write(id, text); };
+
+  const fixture = await seedSemanticRecording(store, 'draft-write-once', [{
+    events: [['text', 'fixture-entry']],
+    semantic: sem('type_text', { target: 'Search box', context: 'Apps' }),
+    description: 'The filter contains a query',
+  }]);
+  assert.equal((await rpc('record.preflight', { id: fixture.id })).ok, true);
+  assert.equal(writes, 1);
+  assert.equal((await rpc('record.preflight', { id: fixture.id })).ok, true);
+  assert.equal(writes, 1, 'a preflight with the same progress does not rewrite the file');
+
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const entered = Promise.withResolvers();
+  services.llm.stream = async function* () {
+    entered.resolve();
+    await gate;
+    yield { type: 'text-delta', text: JSON.stringify({ target: 'Row control', context: 'Fixture window' }) };
+  };
+  const gated = await seedRecording(store, 'draft-running-pending', { count: 1 });
+  writes = 0;
+  const running = rpc('record.draft', { id: gated.id, mode: 'sequence' });
+  await entered.promise;
+  const live = await rpc('record.draftStatus', { id: gated.id });
+  assert.equal(live.value.items[0].status, 'running');
+  const during = JSON.parse(await store.readDraftText(gated.id));
+  assert.equal(during.progress.items[0].status, 'pending', 'the transient running flag is not durable progress');
+  release();
+  const done = await running;
+  assert.equal(done.ok, true, JSON.stringify(done.error));
+  assert.ok(done.value.id);
+  assert.ok(writes < 6, `expected coalesced state writes, got ${writes}`);
+  const after = JSON.parse(await store.readDraftText(gated.id));
+  assert.equal(after.progress.items[0].status, 'ready');
+});

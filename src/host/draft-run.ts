@@ -6,13 +6,15 @@ import { clean } from './panel-plan.js';
 import { reviewConfirmedSteps } from './review.js';
 import { StoreError } from './store.js';
 import { targetToFrame } from './view.js';
+import { recordedValueKey } from './draft-rules.js';
 import type { DraftMode, DraftProgress } from './orchestration.js';
 import type { RecordingRecord, RecordingStepRecord } from './types.js';
 import type { PanelTool, ToolsDeps } from './tools.js';
 import {
-  assertReviewCurrent, cleanSupplement, contiguous, DRAFT_REASONS, firstItemReason, isCacheableResult,
-  meaningfulText, persistableResult, prepareItems, preflightProgress, stepFingerprint, suggestionText,
-  type DraftItem, type DraftStepResult, type DraftSupplement, type PersistedDraftState, type PersistedStepCache,
+  assertReviewCurrent, draftStateSignature, DRAFT_REASONS, firstItemReason, isCacheableResult,
+  markDraftCancelled, meaningfulText, prepareItems, preflightProgress, refreshDraftCounts,
+  stepFingerprint, suggestionText,
+  type DraftItem, type DraftStepResult, type PersistedDraftState, type PersistedStepCache,
   type StepAnalysis,
 } from './draft-progress.js';
 import { forAuthoring } from './review.js';
@@ -30,15 +32,14 @@ export interface DraftRuntime {
   analysis: StepAnalysis[];
   reviewed: RecordingStepRecord[];
   rec: RecordingRecord;
-  sourceUpdatedAt: number;
   automatic: boolean;
   mode: DraftMode;
-  modelOptions: Record<string, unknown>;
   startedAt: number;
   elapsedMs: number;
   requests: number;
   revision: number;
   saveChain: Promise<void>;
+  lastSignature?: string;
   persist?: (kind?: 'progress' | 'cancel' | 'final') => Promise<void>;
 }
 
@@ -63,6 +64,30 @@ function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function bindProposalFields(
+  node: Record<string, unknown>, item: DraftItem, check: StepAnalysis, mode: DraftMode, nested: boolean,
+): boolean {
+  if (node.type !== 'click' && node.type !== 'text') return false;
+  let changed = false;
+  const override = suggestionText(item.target);
+  const contextOverride = suggestionText(item.context);
+  if (node.type === 'click') {
+    if (override && override !== node.target) { node.target = override; changed = true; }
+    if (contextOverride && contextOverride !== node.context) { node.context = contextOverride; changed = true; }
+    return changed;
+  }
+  const fill = nested || mode !== 'smart' || override !== undefined;
+  if (override && override !== node.target) { node.target = override; changed = true; }
+  else if (fill && !meaningfulText(node.target) && (override ?? check.field)) {
+    node.target = override ?? check.field; changed = true;
+  }
+  if (contextOverride && contextOverride !== node.context) { node.context = contextOverride; changed = true; }
+  else if (fill && !meaningfulText(node.context) && check.fieldContext) {
+    node.context = check.fieldContext; changed = true;
+  }
+  return changed;
+}
+
 /** Overlay operator supplements onto a reviewed proposal without inventing
  * actions. Smart text keeps relying on arrange to merge the preceding focus. */
 function rewriteProposalAction(
@@ -76,23 +101,22 @@ function rewriteProposalAction(
       for (const sub of node.actions) if (sub && typeof sub === 'object') bind(sub as Record<string, unknown>, true);
       return;
     }
-    if (node.type !== 'click' && node.type !== 'text') return;
-    const override = suggestionText(item.target);
-    if (override && override !== node.target) { node.target = override; changed = true; }
-    else if (node.type === 'text' && !meaningfulText(node.target) &&
-        (nested || mode !== 'smart' || suggestionText(item.target))) {
-      const field = suggestionText(item.target) ?? check.field;
-      if (field) { node.target = field; changed = true; }
-    }
-    const context = suggestionText(item.context);
-    if (context && context !== node.context) { node.context = context; changed = true; }
-    else if (node.type === 'text' && !meaningfulText(node.context) &&
-        (nested || mode !== 'smart' || suggestionText(item.target)) && check.fieldContext) {
-      node.context = check.fieldContext; changed = true;
-    }
+    if (bindProposalFields(node, item, check, mode, nested)) changed = true;
   };
   bind(action, false);
   return changed ? action : undefined;
+}
+
+function boundTextAction(
+  item: DraftItem, check: StepAnalysis, mode: DraftMode,
+): { target?: string; context?: string } {
+  const target = suggestionText(item.target);
+  if (target) {
+    const context = suggestionText(item.context);
+    return { target, ...(context ? { context } : {}) };
+  }
+  if (mode === 'smart' || !check.field) return {};
+  return { target: check.field, ...(check.fieldContext ? { context: check.fieldContext } : {}) };
 }
 
 export async function executeDraft(
@@ -136,7 +160,7 @@ export async function executeDraft(
     for (const [index, step] of reviewed.entries()) {
       fingerprints[step.id] = await stepFingerprint({
         store, recording: rec, reviewed, index, items, analysis: analysis[index], content: prepared.contentKeys[step.id],
-        model: modelOptions, mode, shots: prepared.shots,
+        model: modelOptions, mode, shots: prepared.shots, events: prepared.events,
       });
     }
     const results: Record<string, DraftStepResult> = {};
@@ -163,36 +187,36 @@ export async function executeDraft(
     progress.phase = 'evidence';
     progress.automatic = automatic;
     progress.total = reviewed.length;
-    progress.completed = reused;
     progress.reused = reused;
     progress.items = items;
     progress.requests = persisted?.requests ?? 0;
     progress.elapsedMs = persisted?.elapsedMs ?? 0;
+    refreshDraftCounts(progress, items);
     const controller = new AbortController();
     const runSignal = AbortSignal.any([host.lifetime, controller.signal]);
     runSignal.throwIfAborted();
     const run: DraftRuntime = {
       controller, progress, cancelled: false, items, results, cache,
       contentKeys: prepared.contentKeys, fingerprints, analysis, reviewed, rec,
-      sourceUpdatedAt: source.updatedAt, automatic, mode, modelOptions,
+      automatic, mode,
       startedAt: Date.now(),
       elapsedMs: persisted?.elapsedMs ?? 0,
       requests: persisted?.requests ?? 0,
       revision: persisted?.revision ?? 0,
       saveChain: Promise.resolve(),
+      lastSignature: persisted ? draftStateSignature(persisted) : undefined,
     };
     runtime = run;
     run.persist = async (kind: 'progress' | 'cancel' | 'final' = 'progress') => {
       const next = run.saveChain.then(async () => {
         if (run.cancelled && kind === 'progress') return;
         if (kind !== 'final') await assertReviewCurrent(store, id, rec, source.updatedAt, automatic);
-        run.revision += 1;
         run.elapsedMs = (persisted?.elapsedMs ?? 0) + Date.now() - run.startedAt;
         run.progress.requests = run.requests;
         run.progress.elapsedMs = run.elapsedMs;
         const state: PersistedDraftState = {
           version: 1,
-          revision: run.revision,
+          revision: run.revision + 1,
           reviewAt: rec.review!.at,
           reviewIds: [...rec.review!.ids],
           automatic,
@@ -204,7 +228,11 @@ export async function executeDraft(
           cache: run.cache,
           progress: cloneProgress(run.progress),
         };
+        const signature = draftStateSignature(state);
+        if (kind === 'progress' && signature === run.lastSignature) return;
+        run.revision = state.revision;
         await store.writeDraftText(id, JSON.stringify(state));
+        run.lastSignature = signature;
       });
       run.saveChain = next.catch(() => undefined);
       return next;
@@ -274,15 +302,9 @@ export async function executeDraft(
             },
           };
         }
-        const supplementTarget = meaningfulText(item.target);
-        if (supplementTarget) {
-          action.target = supplementTarget;
-          const context = meaningfulText(item.context);
-          if (context) action.context = context;
-        } else if (mode !== 'smart' && check.field) {
-          action.target = check.field;
-          if (check.fieldContext) action.context = check.fieldContext;
-        }
+        const fields = boundTextAction(item, check, mode);
+        if (fields.target) action.target = fields.target;
+        if (fields.context) action.context = fields.context;
         // Keep the literal/placeholder without a target in smart mode so arrange
         // can merge the preceding reversible focus click first.
         if (mode !== 'smart' && !meaningfulText(action.target))
@@ -362,17 +384,18 @@ export async function executeDraft(
       if (check.reason) { item.status = check.blockedStatus; item.reason = check.reason; return; }
       item.status = 'running';
       delete item.reason;
-      run.progress.completed = items.filter(entry => entry.status === 'ready').length;
-      await run.persist!('progress');
+      refreshDraftCounts(run.progress, items);
+      // The running flag is live UI state, not durable progress. Persisting
+      // only real transitions avoids a write before and after every model call.
       try {
         const result = await draftOne(index);
         if (run.cancelled || runSignal.aborted) return;
         run.results[step.id] = result;
         if (isCacheableResult(result))
-          run.cache[step.id] = { fingerprint: run.fingerprints[step.id], result: persistableResult(result) };
+          run.cache[step.id] = { fingerprint: run.fingerprints[step.id], result };
         item.status = 'ready';
         delete item.reason;
-        run.progress.completed = items.filter(entry => entry.status === 'ready').length;
+        refreshDraftCounts(run.progress, items);
         await run.persist!('progress');
       } catch (error) {
         if (run.cancelled || runSignal.aborted) return;
@@ -385,7 +408,7 @@ export async function executeDraft(
         const pendingCodes = new Set(['BEFORE_REQUIRED', 'FIELD_REQUIRED', 'SCROLL_REQUIRED', 'TARGET_REQUIRED', 'MISSING_RESULT', 'PRIVATE_INPUT']);
         item.status = pendingCodes.has(code) ? 'pending' : 'failed';
         item.reason = code;
-        run.progress.completed = items.filter(entry => entry.status === 'ready').length;
+        refreshDraftCounts(run.progress, items);
         try {
           await run.persist!('progress');
         } catch (persistError) {
@@ -413,13 +436,11 @@ export async function executeDraft(
 
     if (run.fatal) throw run.fatal;
     if (run.cancelled) {
-      progress.phase = 'review';
-      progress.reason = 'CANCELLED';
+      markDraftCancelled(progress, items);
       return { summary: cloneProgress(progress) };
     }
-    progress.completed = items.filter(item => item.status === 'ready').length;
     progress.total = reviewed.length;
-    progress.pending = items.filter(item => item.reason !== undefined).length;
+    refreshDraftCounts(progress, items);
     const incomplete = items.filter(item => item.status !== 'ready');
     if (incomplete.length > 0) {
       progress.phase = items.some(item => item.status === 'failed') ? 'failed' : 'review';
@@ -434,7 +455,7 @@ export async function executeDraft(
       const list = action?.type === 'task' && Array.isArray(action.actions) ? action.actions : action ? [action] : [];
       for (const one of list) {
         if (!one || one.type !== 'text') continue;
-        const key = /^\{\{inputs\.(value\d+)\}\}$/.exec(String(one.text))?.[1];
+        const key = recordedValueKey(one.text);
         if (key) inputs[key] = { type: 'string', description: one.target, ...(inputs[key] as object), required: true };
       }
     };
@@ -466,8 +487,7 @@ export async function executeDraft(
       });
     } catch (error) {
       if (run.cancelled || (error as any)?.name === 'AbortError') {
-        progress.phase = 'review';
-        progress.reason = 'CANCELLED';
+        markDraftCancelled(progress, items);
         return { summary: cloneProgress(progress) };
       }
       if (error instanceof StoreError && error.code === 'FIELD_REQUIRED') {
@@ -485,14 +505,14 @@ export async function executeDraft(
         }
         progress.phase = 'review';
         progress.reason = 'FIELD_REQUIRED';
-        progress.completed = items.filter(item => item.status === 'ready').length;
-        progress.pending = items.filter(item => item.reason !== undefined).length;
+        refreshDraftCounts(progress, items);
         await run.persist('progress').catch(() => undefined);
         return { summary: cloneProgress(progress) };
       }
       if (error instanceof StoreError && DRAFT_REASONS.includes(error.code as any)) {
         progress.phase = error.code === 'MODEL' || error.code === 'CANCELLED' ? 'failed' : 'review';
         progress.reason = error.code;
+        refreshDraftCounts(progress, items);
         await run.persist('progress').catch(() => undefined);
         return { summary: cloneProgress(progress) };
       }
@@ -504,6 +524,7 @@ export async function executeDraft(
     });
     progress.completed = reviewed.length;
     progress.total = reviewed.length;
+    progress.pending = 0;
     delete progress.reason;
     await run.persist('final').catch(() => undefined);
     const saved = await store.getRecording(id);

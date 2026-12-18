@@ -14,9 +14,11 @@ import type { SmartSessionView, PanelPhase, RecordingRecord } from './types.js';
 import type { ToolsDeps, PanelTool } from './tools.js';
 import { clean, decisionTool, distinctConfirmation, inputPlan, parsePanelPlan, plannerPolicy, type Attempt } from './panel-plan.js';
 import {
-  assertReviewCurrent, cleanSupplementPatch, NO_DRAFT, parsePersistedDraft, preflightProgress, prepareItems,
+  ACTIVE_DRAFT_PHASES, assertReviewCurrent, cleanSupplementPatch, draftStateSignature, markDraftCancelled,
+  NO_DRAFT, parsePersistedDraft, preflightProgress, prepareItems,
   type DraftSupplement, type PersistedDraftState,
 } from './draft-progress.js';
+import { reviewSelectionMatches } from './draft-rules.js';
 import { cloneProgress, executeDraft, type DraftRuntime } from './draft-run.js';
 
 function failureReason(stage: PanelPhase): string {
@@ -56,22 +58,23 @@ export class PanelAgent {
     const current = this.drafts.get(id);
     if (current !== undefined) return cloneProgress(current);
     const persisted = await this.readPersisted(id);
-    if (persisted?.progress) {
-      const latest = await this.deps.store.getRecording(id);
-      if (persisted.automatic ? !!latest.review : latest.review?.at !== persisted.reviewAt ||
-          JSON.stringify(latest.review?.ids) !== JSON.stringify(persisted.reviewIds)) return NO_DRAFT();
-      // A persisted in-flight job has no workers after a Host restart. Do not
-      // leave the UI polling forever or reissue a request on the user's behalf.
-      if (['evidence','planning','validating'].includes(persisted.progress.phase)) {
-        persisted.progress.phase = 'review';
-        persisted.progress.reason = 'CANCELLED';
-        for (const item of persisted.progress.items ?? []) if (item.status === 'running') item.status = 'pending';
-      }
-      if (this.drafts.has(id)) return cloneProgress(this.drafts.get(id)!);
-      this.drafts.set(id, persisted.progress);
-      return cloneProgress(persisted.progress);
+    if (!persisted) return NO_DRAFT();
+    const latest = await this.deps.store.getRecording(id);
+    const expected = { at: persisted.reviewAt, ids: persisted.reviewIds };
+    if (latest.status !== 'stopped' || !reviewSelectionMatches(latest, expected, persisted.automatic)) return NO_DRAFT();
+    // A persisted in-flight job has no workers after a Host restart. Do not
+    // leave the UI polling forever or reissue a request on the user's behalf.
+    if ((ACTIVE_DRAFT_PHASES as readonly string[]).includes(persisted.progress.phase)) {
+      const before = draftStateSignature(persisted);
+      markDraftCancelled(persisted.progress, persisted.progress.items ?? []);
+      persisted.revision += 1;
+      persisted.updatedAt = Date.now();
+      if (draftStateSignature(persisted) !== before)
+        await this.deps.store.writeDraftText(id, JSON.stringify(persisted)).catch(() => undefined);
     }
-    return NO_DRAFT();
+    if (this.drafts.has(id)) return cloneProgress(this.drafts.get(id)!);
+    this.drafts.set(id, persisted.progress);
+    return cloneProgress(persisted.progress);
   }
 
   /** Offline preflight and supplement share this path. It never calls a model
@@ -107,7 +110,8 @@ export class PanelAgent {
       cache: prepared.cache,
       progress: cloneProgress(checked.progress),
     };
-    await this.deps.store.writeDraftText(id, JSON.stringify(state));
+    if (!persisted || draftStateSignature(state) !== draftStateSignature(persisted))
+      await this.deps.store.writeDraftText(id, JSON.stringify(state));
     this.drafts.set(id, checked.progress);
     return cloneProgress(checked.progress);
   }
@@ -131,39 +135,32 @@ export class PanelAgent {
     const run = this.runs.get(id);
     if (!run && this.starting.has(id)) {
       this.starting.get(id)!.abort();
-      const current = this.drafts.get(id)!;
-      current.phase = 'review';
-      current.reason = 'CANCELLED';
+      const current = this.drafts.get(id);
+      if (!current) return NO_DRAFT();
+      markDraftCancelled(current, current.items ?? []);
       return cloneProgress(current);
     }
     if (run) {
       if (run.progress.phase === 'ready') return cloneProgress(run.progress);
       run.cancelled = true;
       run.controller.abort();
-      for (const item of run.items) if (item.status === 'running') item.status = 'pending';
-      run.progress.phase = 'review';
-      run.progress.reason = 'CANCELLED';
-      run.progress.total = run.reviewed.length;
-      run.progress.completed = run.items.filter(item => item.status === 'ready').length;
-      run.progress.pending = run.items.filter(item => item.reason !== undefined || item.status !== 'ready').length;
+      markDraftCancelled(run.progress, run.items);
       await run.persist?.('cancel').catch(() => undefined);
       return cloneProgress(run.progress);
     }
     const persisted = await this.readPersisted(id);
     if (!persisted) return NO_DRAFT();
     if (persisted.progress.phase === 'ready') return cloneProgress(persisted.progress);
-    for (const item of persisted.progress.items ?? []) if (item.status === 'running') item.status = 'pending';
-    persisted.progress.phase = 'review';
-    persisted.progress.reason = 'CANCELLED';
-    persisted.progress.completed = (persisted.progress.items ?? []).filter(item => item.status === 'ready').length;
-    persisted.progress.pending = (persisted.progress.items ?? []).filter(item => item.reason !== undefined || item.status !== 'ready').length;
+    const before = draftStateSignature(persisted);
+    markDraftCancelled(persisted.progress, persisted.progress.items ?? []);
     try {
       const latest = await this.deps.store.getRecording(id);
-      if (latest.review?.at === persisted.reviewAt &&
-          JSON.stringify(latest.review.ids) === JSON.stringify(persisted.reviewIds)) {
+      if (latest.status === 'stopped' &&
+          reviewSelectionMatches(latest, { at: persisted.reviewAt, ids: persisted.reviewIds }, persisted.automatic)) {
         persisted.revision += 1;
         persisted.updatedAt = Date.now();
-        await this.deps.store.writeDraftText(id, JSON.stringify(persisted));
+        if (draftStateSignature(persisted) !== before)
+          await this.deps.store.writeDraftText(id, JSON.stringify(persisted));
       }
     } catch { /* a stale review must not be overwritten */ }
     this.drafts.set(id, persisted.progress);
@@ -534,9 +531,9 @@ export class PanelAgent {
       }, id, mode, automatic, retryStepId);
     } catch (error) {
       if (!start.signal.aborted) throw error;
-      const current = this.drafts.get(id)!;
-      current.reason = 'CANCELLED';
-      current.phase = 'review';
+      const current = this.drafts.get(id);
+      if (!current) return { summary: cloneProgress(NO_DRAFT()) };
+      markDraftCancelled(current, current.items ?? []);
       return { summary: cloneProgress(current) };
     } finally {
       this.starting.delete(id);

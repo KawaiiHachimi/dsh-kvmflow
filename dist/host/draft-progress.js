@@ -1,32 +1,28 @@
 import { summarizeSteps } from './review.js';
 import { sha256 } from './image.js';
+import { containsSensitive, inputBindingKey, isSearchField, publicSearchLiteral, reviewSelectionMatches, selectAllModifier, stepsContiguous, } from './draft-rules.js';
 import { StoreError } from './store.js';
-export const DRAFT_COMPILER_VERSION = 'draft-v1';
+const DRAFT_COMPILER_VERSION = 'draft-v1';
+const SUPPLEMENT_FIELDS = ['target', 'context', 'expect', 'area', 'until'];
 export const DRAFT_REASONS = [
     'BEFORE_REQUIRED', 'FIELD_REQUIRED', 'SCROLL_REQUIRED', 'NEEDS_REVIEW',
     'MISSING_RESULT', 'TARGET_REQUIRED', 'MODEL', 'PRIVATE_INPUT', 'CANCELLED',
 ];
+const DRAFT_PHASES = ['evidence', 'planning', 'validating', 'review', 'failed', 'ready'];
+export const ACTIVE_DRAFT_PHASES = ['evidence', 'planning', 'validating'];
+const ITEM_STATUSES = ['ready', 'pending', 'review', 'failed', 'running'];
 export const NO_DRAFT = () => ({ phase: 'review', automatic: false, reason: 'NO_DRAFT' });
-export function reviewSignature(recording) {
-    if (!recording?.review)
-        return undefined;
-    return recording.review.at + ':' + recording.review.ids.join(',');
-}
-export function reviewOf(recording) {
-    return recording.review ? { at: recording.review.at, ids: [...recording.review.ids] } : undefined;
-}
-/** Empty, structurally valid progress for a fresh panel draft. */
-export function emptyProgress(automatic = false) {
-    return { phase: 'evidence', automatic, total: 0, completed: 0, items: [] };
-}
-export function normalizeProgress(value, automatic = false) {
+function normalizeProgress(value, automatic = false) {
     if (!value || typeof value !== 'object' || Array.isArray(value))
         return undefined;
     const raw = value;
-    if (typeof raw.phase !== 'string' || !Array.isArray(raw.items))
+    if (typeof raw.phase !== 'string' || !DRAFT_PHASES.includes(raw.phase) || !Array.isArray(raw.items))
         return undefined;
     const items = raw.items.filter(item => item && typeof item.stepId === 'string' &&
-        Number.isInteger(item.index) && item.index >= 1).map(item => ({ ...item }));
+        Number.isInteger(item.index) && item.index >= 1).map(item => ({
+        ...item,
+        status: ITEM_STATUSES.includes(item.status) ? item.status : 'pending',
+    }));
     return {
         ...raw,
         automatic: raw.automatic ?? automatic,
@@ -79,10 +75,8 @@ export function parsePersistedDraft(text) {
 function hasBareText(action) {
     if (!action)
         return false;
-    if (action.type === 'text') {
-        const text = action.text;
-        return typeof text === 'string' && !/^\{\{\s*inputs\.[A-Za-z][\w-]*\s*\}\}$/.test(text);
-    }
+    if (action.type === 'text')
+        return typeof action.text === 'string' && inputBindingKey(action.text) === undefined;
     if (action.type === 'task' && Array.isArray(action.actions))
         return action.actions.some(a => a && typeof a === 'object' && hasBareText(a));
     return false;
@@ -92,13 +86,7 @@ function hasBareText(action) {
 export function isCacheableResult(result) {
     return !hasBareText(result.action);
 }
-export function persistableResult(result) {
-    const copy = { ...result };
-    if (!isCacheableResult(copy))
-        delete copy.action;
-    return copy;
-}
-export function suggestionText(value) {
+function plainSuggestion(value) {
     if (typeof value !== 'string')
         return undefined;
     const text = value.trim();
@@ -106,10 +94,12 @@ export function suggestionText(value) {
         return undefined;
     return text;
 }
-const sensitive = /密码|密钥|验证码|令牌|口令|隐私|password|token|secret|passcode|\bpin\b|\botp\b/i;
+export function suggestionText(value) {
+    return plainSuggestion(value);
+}
 /** Validate one operator supplement. Sensitive values are rejected and never
  * echoed, persisted or placed in progress. */
-export function cleanSupplement(value, field) {
+function cleanSupplement(value, field) {
     if (value === undefined)
         return undefined;
     if (typeof value !== 'string')
@@ -117,23 +107,43 @@ export function cleanSupplement(value, field) {
     const text = value.trim();
     if (text === '')
         return undefined;
-    if (text.length > 400 || /[\x00-\x1f]/.test(text) || text.includes('{{') || text.includes('}}'))
+    const cleaned = plainSuggestion(text);
+    if (cleaned === undefined)
         throw new StoreError('INVALID_INPUT', `${field} must be a short plain description without templates.`);
-    if (sensitive.test(text))
+    if (containsSensitive(cleaned))
         throw new StoreError('PRIVATE_INPUT', '请移除敏感信息后再补充。 / Remove private information before supplementing.');
-    return text;
+    return cleaned;
 }
 export function cleanSupplementPatch(patch) {
     const out = {};
-    for (const field of ['target', 'context', 'expect', 'area', 'until']) {
+    for (const field of SUPPLEMENT_FIELDS) {
         const cleaned = cleanSupplement(patch[field], field);
         if (cleaned !== undefined)
             out[field] = cleaned;
     }
     return out;
 }
-function eventRows(recording, step) {
-    return recording.events.filter(entry => entry.seq >= step.startSeq && entry.seq <= step.endSeq);
+function indexRecordingEvents(recording) {
+    return new Map(recording.events.map(entry => [entry.seq, entry]));
+}
+function eventRows(step, events) {
+    const rows = [];
+    for (let seq = step.startSeq; seq <= step.endSeq; seq++) {
+        const row = events.get(seq);
+        if (row !== undefined)
+            rows.push(row);
+    }
+    return rows;
+}
+function eventDigest(rows) {
+    return rows.map(entry => ({
+        seq: entry.seq,
+        source: entry.source,
+        event: entry.event,
+        clickTarget: entry.clickTarget,
+        before: entry.before,
+        after: entry.after,
+    }));
 }
 function shotHash(store, recordingId, path, cache) {
     if (!path)
@@ -147,16 +157,8 @@ function shotHash(store, recordingId, path, cache) {
         .then(value => { cache.set(path, value); return value; });
 }
 /** Stable, timestamp-free content of a step for cache invalidation and adjacency. */
-export async function stepContentKey(store, recording, step, index, shots = new Map()) {
-    const rows = eventRows(recording, step);
-    const events = rows.map(entry => ({
-        seq: entry.seq,
-        source: entry.source,
-        event: entry.event,
-        clickTarget: entry.clickTarget,
-        before: entry.before,
-        after: entry.after,
-    }));
+async function stepContentKey(store, recording, step, index, shots = new Map(), events = indexRecordingEvents(recording)) {
+    const rows = eventRows(step, events);
     const before = await shotHash(store, recording.id, step.before ?? rows[0]?.before, shots);
     const after = await shotHash(store, recording.id, step.after ?? step.observed?.shot, shots);
     const observed = await shotHash(store, recording.id, step.observed?.shot, shots);
@@ -176,47 +178,42 @@ export async function stepContentKey(store, recording, step, index, shots = new 
             before: step.before,
             after: step.after,
         },
-        events,
+        events: eventDigest(rows),
         shots: { before, after, observed },
     })));
 }
-function neighborKey(recording, step, item) {
+function neighborKey(step, item, events) {
     if (!step)
         return '';
-    const rows = eventRows(recording, step).map(entry => ({
-        seq: entry.seq, source: entry.source, event: entry.event,
-        clickTarget: entry.clickTarget, before: entry.before, after: entry.after,
-    }));
     return sha256(Buffer.from(JSON.stringify({
         compiler: DRAFT_COMPILER_VERSION,
         step: [step.id, step.startSeq, step.endSeq, step.source, step.name, step.description, step.before, step.after, step.observed, step.semantic],
-        events: rows,
+        events: eventDigest(eventRows(step, events)),
         supplement: item ? [item.target, item.context, item.expect, item.area, item.until] : [],
     })));
 }
 export async function stepFingerprint(options) {
     const { recording, reviewed, index, items, model, mode, content, analysis } = options;
-    const step = reviewed[index];
+    const events = options.events ?? indexRecordingEvents(recording);
     const prev = reviewed[index - 1];
     const next = reviewed[index + 1];
     return sha256(Buffer.from(JSON.stringify({
         content,
         supplement: [items[index]?.target, items[index]?.context, items[index]?.expect, items[index]?.area, items[index]?.until],
-        previous: analysis.fieldSource === 'predecessor' && analysis.kind === 'text' ? neighborKey(recording, prev, items[index - 1]) : '',
-        next: analysis.transition ? [neighborKey(recording, next, items[index + 1]), options.shots?.get(analysis.transition)] : '',
+        previous: analysis.fieldSource === 'predecessor' && analysis.kind === 'text'
+            ? [neighborKey(reviewed[index - 2], items[index - 2], events), neighborKey(prev, items[index - 1], events)]
+            : '',
+        next: analysis.transition ? [neighborKey(next, items[index + 1], events), options.shots?.get(analysis.transition)] : '',
         binding: [analysis.fieldSource, analysis.sensitive, analysis.search, !!analysis.fixedText],
         model,
         mode,
         compiler: DRAFT_COMPILER_VERSION,
     })));
 }
-export function contiguous(recording, a, b) {
-    if (!a || !b || a.source !== b.source || a.endSeq + 1 !== b.startSeq)
-        return false;
-    return !recording.ai?.log.some(entry => (entry.kind === 'takeover' || entry.kind === 'handback') &&
-        entry.at >= a.createdAt && entry.at <= b.createdAt);
+function contiguous(recording, a, b) {
+    return stepsContiguous(recording, a, b);
 }
-export function adjacentAi(recording, reviewed, index) {
+function adjacentAi(recording, reviewed, index) {
     const a = reviewed[index], b = reviewed[index + 1];
     return !!a && !!b && a.source === 'ai' && b.source === 'ai' && contiguous(recording, a, b);
 }
@@ -297,12 +294,13 @@ function pureScrollGesture(rows) {
 /** One pass over all reviewed steps, without any model or device access. */
 export function analyzeSteps(recording, reviewed, items) {
     const summarized = summarizeSteps(recording, reviewed);
+    const events = indexRecordingEvents(recording);
     return reviewed.map((step, index) => {
         const item = items[index] ?? {};
         const summary = summarized[index];
         const activity = summary.activity;
         const proposal = summary.proposal;
-        const rows = eventRows(recording, step);
+        const rows = eventRows(step, events);
         const before = step.before ?? rows[0]?.before ?? (step.startSeq === 1 ? recording.startShot : undefined);
         const after = step.after ?? rows.at(-1)?.after;
         const next = reviewed[index + 1];
@@ -316,12 +314,34 @@ export function analyzeSteps(recording, reviewed, items) {
         const supplementContext = meaningfulText(item.context);
         const prev = reviewed[index - 1];
         const prevProposal = proposalOf(summarized[index - 1]);
-        const prevField = contiguous(recording, prev, step) && prevProposal?.type === 'click' && prevProposal.navigation === true
-            ? meaningfulText(prevProposal.target) : undefined;
-        const field = supplementTarget ?? prevField;
-        const fieldContext = supplementContext ?? (supplementTarget ? undefined :
-            contiguous(recording, prev, step) ? meaningfulText(prevProposal?.context) : undefined);
-        const fieldSource = supplementTarget ? 'supplement' : prevField ? 'predecessor' : undefined;
+        const previous = (() => {
+            if (!contiguous(recording, prev, step))
+                return undefined;
+            if (prevProposal?.type === 'click' && prevProposal.navigation === true) {
+                const prevItem = items[index - 1];
+                return {
+                    target: meaningfulText(prevItem?.target) ?? meaningfulText(prevProposal.target),
+                    context: meaningfulText(prevItem?.context) ?? meaningfulText(prevProposal.context),
+                };
+            }
+            // A Select All shortcut between the focus click and the text belongs to
+            // the same field action. Absorbing it into text.selectAll keeps one focus.
+            if (prevProposal?.type === 'shortcut' && selectAllModifier(prevProposal.keys)
+                && contiguous(recording, reviewed[index - 2], prev)) {
+                const focus = summarized[index - 2]?.proposal;
+                if (focus?.type === 'click' && focus.navigation === true) {
+                    const focusItem = items[index - 2];
+                    return {
+                        target: meaningfulText(focusItem?.target) ?? meaningfulText(focus.target),
+                        context: meaningfulText(focusItem?.context) ?? meaningfulText(focus.context),
+                    };
+                }
+            }
+            return undefined;
+        })();
+        const field = supplementTarget ?? previous?.target;
+        const fieldContext = supplementContext ?? (supplementTarget ? undefined : previous?.context);
+        const fieldSource = supplementTarget ? 'supplement' : previous?.target ? 'predecessor' : undefined;
         const hasResultEvidence = !expect && (!!transition || !!resultShot);
         const hasWheel = activity.scrolls > 0 || rows.some(row => Number(row.event[4] ?? 0) !== 0 || Number(row.event[5] ?? 0) !== 0);
         const scrollOnly = pureScrollGesture(rows);
@@ -359,7 +379,7 @@ export function analyzeSteps(recording, reviewed, items) {
                 : proposal.type === 'task' && Array.isArray(proposal.actions)
                     ? proposal.actions.filter(action => action?.type === 'text' && !meaningfulText(action.target))
                     : [];
-            const unbound = textActions.length > 0 && !supplementTarget && !prevField;
+            const unbound = textActions.length > 0 && !field;
             const reason = unbound ? 'FIELD_REQUIRED'
                 : !expect && !hasResultEvidence ? 'MISSING_RESULT' : undefined;
             return {
@@ -371,17 +391,18 @@ export function analyzeSteps(recording, reviewed, items) {
         }
         if (rows.length > 0 && rows.every(row => row.event[0] === 'text' || row.event[0] === 'delay') && activity.inputs) {
             const text = rows.map(row => row.event[0] === 'text' ? row.event[1] : '').join('');
-            const search = /搜索|查找|\bsearch\b/i.test(field ?? '');
-            const privateText = sensitive.test([field ?? '', step.name, step.description ?? '', recording.ai?.goal ?? '', recording.ai?.expected ?? ''].join(' '));
-            const fixed = search && !privateText && text.length >= 2 && text.length <= 40 &&
-                /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(text) &&
-                [recording.ai?.goal, recording.ai?.expected].every(value => value?.toLowerCase().includes(text.toLowerCase()));
+            const search = isSearchField(field);
+            const privateText = containsSensitive(field, step.name, step.description, recording.ai?.goal, recording.ai?.expected);
+            const fixed = publicSearchLiteral({
+                text, field, goal: recording.ai?.goal, expected: recording.ai?.expected,
+                context: [step.name, step.description],
+            });
             const reason = !field ? 'FIELD_REQUIRED'
                 : !expect && !hasResultEvidence ? 'MISSING_RESULT' : undefined;
             return {
                 kind: 'text', reason, blockedStatus: 'pending',
                 before, after, transition, expect, field, fieldContext, fieldSource,
-                sensitive: privateText, search, fixedText: fixed ? text : undefined,
+                sensitive: privateText, search, fixedText: fixed,
                 name: meaningfulText(step.name),
             };
         }
@@ -409,6 +430,49 @@ export function analyzeSteps(recording, reviewed, items) {
 function proposalOf(summary) {
     const proposal = summary?.proposal;
     return proposal;
+}
+export function refreshDraftCounts(progress, items = progress.items ?? []) {
+    progress.completed = items.filter(item => item.status === 'ready').length;
+    progress.pending = items.filter(item => item.reason !== undefined).length;
+}
+/** Move an in-flight draft to the stable cancelled state. Running items become
+ * pending so a restart never resumes or displays a phantom worker. */
+export function markDraftCancelled(progress, items = progress.items ?? []) {
+    for (const item of items)
+        if (item.status === 'running')
+            item.status = 'pending';
+    progress.items = items;
+    progress.phase = 'review';
+    progress.reason = 'CANCELLED';
+    progress.total = items.length;
+    progress.completed = items.filter(item => item.status === 'ready').length;
+    progress.pending = items.filter(item => item.reason !== undefined || item.status !== 'ready').length;
+    return progress;
+}
+function stableStringify(value) {
+    return JSON.stringify(value, (_key, current) => {
+        if (current && typeof current === 'object' && !Array.isArray(current)) {
+            const sorted = {};
+            for (const key of Object.keys(current).sort()) {
+                sorted[key] = current[key];
+            }
+            return sorted;
+        }
+        return current;
+    });
+}
+/** Content identity of persisted progress, ignoring write timestamps, revisions
+ * and elapsed counters so repeated saves with no state change are skipped. */
+export function draftStateSignature(state) {
+    return stableStringify({
+        version: state.version,
+        reviewAt: state.reviewAt,
+        reviewIds: state.reviewIds,
+        automatic: state.automatic,
+        contentKeys: state.contentKeys,
+        cache: state.cache,
+        progress: { ...state.progress, elapsedMs: 0, requests: 0 },
+    });
 }
 /** Offline preflight: mark blockers while leaving processable items pending. */
 export function preflightProgress(recording, reviewed, previous, automatic = false) {
@@ -445,28 +509,25 @@ export function preflightProgress(recording, reviewed, previous, automatic = fal
         automatic,
         reason: 'PREFLIGHT',
         total: reviewed.length,
-        completed: items.filter(item => item.status === 'ready').length,
-        pending: items.filter(item => item.reason !== undefined).length,
         items,
     };
+    refreshDraftCounts(progress, items);
     for (const key of ['workflowId', 'steps', 'checks', 'parameters', 'branches', 'merged', 'reused'])
         delete progress[key];
     return { progress, items, analysis };
-}
-export function hasBlockingItems(progress) {
-    return (progress.items ?? []).some(item => !!item.reason || item.status !== 'ready');
 }
 export function firstItemReason(progress) {
     return (progress.items ?? []).find(item => item.reason)?.reason ?? 'NEEDS_REVIEW';
 }
 export async function prepareItems(store, rec, reviewed, persisted, patch) {
     const shots = new Map();
+    const events = indexRecordingEvents(rec);
     const contentKeys = {};
     const cache = {};
     const oldItems = new Map((persisted?.progress.items ?? []).map(item => [item.stepId, item]));
     const items = [];
     for (const [index, step] of reviewed.entries()) {
-        const content = await stepContentKey(store, rec, step, index, shots);
+        const content = await stepContentKey(store, rec, step, index, shots, events);
         contentKeys[step.id] = content;
         const old = oldItems.get(step.id);
         const same = persisted?.contentKeys[step.id] === content;
@@ -489,18 +550,17 @@ export async function prepareItems(store, rec, reviewed, persisted, patch) {
             throw new StoreError('STEP_NOT_FOUND', `step ${JSON.stringify(patch.stepId)} not found in the reviewed range`);
         Object.assign(item, patch.fields);
     }
-    return { items, contentKeys, cache, shots };
+    return { items, contentKeys, cache, shots, events };
 }
 export async function assertReviewCurrent(store, id, rec, sourceUpdatedAt, automatic) {
     const latest = await store.getRecording(id);
     if (latest.status !== 'stopped' || latest.updatedAt !== sourceUpdatedAt)
         throw new StoreError('STALE_REVIEW', '审阅已改变，请重新生成 / Review changed.');
     if (automatic) {
-        if (latest.review)
+        if (!reviewSelectionMatches(latest, undefined, true))
             throw new StoreError('STALE_REVIEW', '审阅已改变，请重新生成 / Review changed.');
     }
-    else if (!rec.review || latest.review?.at !== rec.review.at ||
-        JSON.stringify(latest.review.ids) !== JSON.stringify(rec.review.ids)) {
+    else if (!rec.review || !reviewSelectionMatches(latest, rec.review, false)) {
         throw new StoreError('STALE_REVIEW', '审阅已改变，请重新生成 / Review changed.');
     }
 }
