@@ -1,4 +1,4 @@
-/** The node palette beside the step view and the canvas. */
+/** The node palette beside the canvas. */
 import { useMemo, type ReactNode } from 'react';
 import { DRAG_MIME } from './canvas';
 import { Icon } from './icons';

@@ -3,8 +3,11 @@
  * YAML apply/discard and export. Views only project this one document.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { clone } from './model';
 import type { FlowDoc, FlowEditorProps, FlowIssue, FlowView, Point, SaveState, Translate } from './types';
+
+// React state is updated immutably. Retaining both references makes layout-only
+// undo persist through flow.layout instead of replacing the workflow document.
+type Revision = { doc: FlowDoc; positions: Record<string, Point> };
 
 function issuesFromError(error: any): FlowIssue[] | undefined {
   const issues = error?.details?.issues;
@@ -20,7 +23,7 @@ export interface FlowDocumentOptions {
   onDirtyChange?: FlowEditorProps['onDirtyChange'];
   /** Called after a freshly loaded view, for selection and trial-condition hints. */
   onLoaded?: (value: FlowView) => void;
-  /** Called after auto layout succeeds; the editor switches to the canvas. */
+  /** Fit the new layout into the viewport after applying positions. */
   onAutoLayout?: () => void;
 }
 
@@ -41,7 +44,7 @@ export function useFlowDocument(options: FlowDocumentOptions) {
   const [saveError, setSaveError] = useState('');
   const [loadError, setLoadError] = useState('');
   const [fixed, setFixed] = useState<FlowView['fixed']>();
-  const history = useRef<{ past: FlowDoc[]; future: FlowDoc[] }>({ past: [], future: [] });
+  const history = useRef<{ past: Revision[]; future: Revision[] }>({ past: [], future: [] });
   const editSeq = useRef(0);
   const savedDoc = useRef<FlowDoc>();
   const savedIssues = useRef<FlowIssue[]>([]);
@@ -52,6 +55,7 @@ export function useFlowDocument(options: FlowDocumentOptions) {
     return next;
   }, []);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const layoutRequest = useRef(0);
   const latest = useRef<{ doc?: FlowDoc; positions: Record<string, Point> }>({ positions: {} });
   const yamlRef = useRef(yaml);
   yamlRef.current = yaml;
@@ -153,30 +157,30 @@ export function useFlowDocument(options: FlowDocumentOptions) {
     saveTimer.current = setTimeout(() => { saveTimer.current = undefined; void persist(); }, delay);
   }, [persist]);
 
+  const checkpoint = useCallback(() => {
+    const {doc, positions} = latest.current;
+    if (!doc) return;
+    history.current.past.push({doc, positions});
+    if (history.current.past.length > 60) history.current.past.shift();
+    history.current.future = [];
+  }, []);
+
   /** Apply one edit: record undo history, update, and autosave. */
-  const edit = useCallback((next: FlowDoc, nextPositions?: Record<string, Point>) => {
-    const previous = latest.current.doc;
-    if (previous !== undefined) {
-      history.current.past.push(clone(previous));
-      if (history.current.past.length > 60) history.current.past.shift();
-      history.current.future = [];
-    }
+  const edit = useCallback((next: FlowDoc, nextPositions?: Record<string, Point>, delay = 700) => {
+    checkpoint();
     editSeq.current += 1;
     setDoc(next);
     if (nextPositions !== undefined) setPositions(nextPositions);
     latest.current = { doc: next, positions: nextPositions ?? latest.current.positions };
     setSaveState('dirty');
-    scheduleSave();
-  }, [scheduleSave, setSaveState]);
+    scheduleSave(delay);
+  }, [checkpoint, scheduleSave, setSaveState]);
 
   const moveNodes = useCallback((moves: Record<string, Point>) => {
-    editSeq.current++;
-    const next = { ...latest.current.positions, ...moves };
-    setPositions(next);
-    latest.current = { doc: latest.current.doc, positions: next };
-    setSaveState(saveStateRef.current === 'saved' ? 'dirty' : saveStateRef.current);
-    scheduleSave(900);
-  }, [scheduleSave, setSaveState]);
+    const {doc, positions} = latest.current;
+    if (doc && Object.entries(moves).some(([id, point]) =>
+      positions[id]?.x !== point.x || positions[id]?.y !== point.y)) edit(doc, {...positions, ...moves}, 900);
+  }, [edit]);
 
   const undo = useCallback((redo = false): void => {
     const stack = history.current;
@@ -185,10 +189,11 @@ export function useFlowDocument(options: FlowDocumentOptions) {
     const target = from.pop();
     const current = latest.current.doc;
     if (target === undefined || current === undefined) return;
-    to.push(clone(current));
+    to.push({doc: current, positions: latest.current.positions});
     editSeq.current += 1;
-    setDoc(target);
-    latest.current = { doc: target, positions: latest.current.positions };
+    setDoc(target.doc);
+    setPositions(target.positions);
+    latest.current = target;
     setSaveState('dirty');
     scheduleSave(300);
   }, [scheduleSave, setSaveState]);
@@ -201,9 +206,10 @@ export function useFlowDocument(options: FlowDocumentOptions) {
     const current = latest.current.doc;
     if (current === undefined) return;
     const seq = editSeq.current;
+    const request = ++layoutRequest.current;
     try {
       const checked = await rpc('flow.check', { document: current, id: workflowId });
-      if (current !== latest.current.doc || seq !== editSeq.current) return;
+      if (request !== layoutRequest.current || current !== latest.current.doc || seq !== editSeq.current) return;
       if (checked.graph === undefined) {
         notify(t('先修正错误再自动排版。', 'Fix the errors before auto layout.'), 'warn');
         return;
@@ -213,18 +219,12 @@ export function useFlowDocument(options: FlowDocumentOptions) {
         notify(t('排版结果缺少节点坐标，已保留原布局。', 'Layout returned incomplete node positions. Keeping the saved layout.'), 'warn');
         return;
       }
-      editSeq.current++;
-      setPositions(points);
-      latest.current = { doc: current, positions: points };
-      setSaveState('dirty');
-      scheduleSave(200);
-      setYamlDraft(undefined);
-      setYamlOpen(false);
+      edit(current, points, 200);
       options.onAutoLayout?.();
     } catch (error: any) {
       notify(error?.message ?? String(error), 'err');
     }
-  }, [notify, options.onAutoLayout, rpc, scheduleSave, setSaveState, t, workflowId]);
+  }, [edit, notify, options.onAutoLayout, rpc, t, workflowId]);
 
   const applyYaml = useCallback(async () => {
     if (yamlDraft === undefined) return;
@@ -234,7 +234,7 @@ export function useFlowDocument(options: FlowDocumentOptions) {
       const revision = ++editSeq.current;
       const value: FlowView = await enqueue(() => rpc('flow.save', { id: workflowId, yaml: yamlDraft }));
       if (editSeq.current !== revision) return;
-      history.current.past.push(clone(latest.current.doc as FlowDoc));
+      checkpoint();
       applyView(value);
       setSaveState('saved');
       setSaveError('');
@@ -246,7 +246,7 @@ export function useFlowDocument(options: FlowDocumentOptions) {
       setSaveState(structural !== undefined ? 'invalid' : 'error');
       setSaveError(error?.message ?? String(error));
     }
-  }, [applyView, notify, options.onSaved, rpc, setSaveState, t, workflowId, yamlDraft]);
+  }, [applyView, checkpoint, notify, options.onSaved, rpc, setSaveState, t, workflowId, yamlDraft]);
 
   const discardYaml = useCallback(() => {
     // A pending YAML save must not apply after the user discarded the draft.
@@ -258,6 +258,8 @@ export function useFlowDocument(options: FlowDocumentOptions) {
   }, [setSaveState]);
 
   const openYaml = useCallback(async () => {
+    // A late layout result must not close the editor or replace its buffer.
+    layoutRequest.current++;
     if (yamlDraft !== undefined) {
       setYamlOpen(true);
       return;

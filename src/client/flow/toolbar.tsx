@@ -1,6 +1,6 @@
-/** Editor toolbar: view switch, run action, save state and the "More" menu. */
-import { useEffect, useState, type ReactNode } from 'react';
-import { Icon, type IconName } from './icons';
+/** The canvas and its YAML source edit the same document. */
+import type { ReactNode } from 'react';
+import { Icon } from './icons';
 import type { FlowDoc, FlowEditorProps, FlowView, RunRecordLike, SaveState, Translate } from './types';
 
 export interface EditorToolbarProps {
@@ -14,8 +14,8 @@ export interface EditorToolbarProps {
   warningCount: number;
   running: boolean;
   run?: RunRecordLike;
-  view: 'steps' | 'canvas';
-  onView: (view: 'steps' | 'canvas') => void;
+  yamlOpen: boolean;
+  onCanvas: () => void;
   hotEdit?: FlowEditorProps['hotEdit'];
   canUndo: boolean;
   canRedo: boolean;
@@ -37,13 +37,6 @@ export interface EditorToolbarProps {
 
 export function EditorToolbar(props: EditorToolbarProps): ReactNode {
   const { doc, t, fixed } = props;
-  const [moreOpen, setMoreOpen] = useState(false);
-  useEffect(() => {
-    if (!moreOpen) return undefined;
-    const close = (): void => setMoreOpen(false);
-    document.addEventListener('click', close);
-    return () => document.removeEventListener('click', close);
-  }, [moreOpen]);
   const stateLabel: Record<SaveState, string> = {
     saved: t('已保存', 'Saved'),
     dirty: t('未保存', 'Unsaved'),
@@ -56,19 +49,6 @@ export function EditorToolbar(props: EditorToolbarProps): ReactNode {
   const runTitle = props.runDisabledReason ?? (props.yamlDirty
     ? t('请先应用或放弃 YAML 修改', 'Apply or discard the YAML changes first')
     : props.errorCount > 0 ? t('先修正错误', 'Fix the errors first') : undefined);
-  const menuItem = (label: string, icon: IconName, action: () => void, key: string): ReactNode => {
-    return (
-      <button
-        key={key}
-        type="button"
-        role="menuitem"
-        className="kf-menu-item"
-        onClick={() => { setMoreOpen(false); action(); }}
-      >
-        <Icon name={icon} size={13} />{label}
-      </button>
-    );
-  };
   return (
     <div className="kf-toolbar">
       <div className="kf-toolbar-title">
@@ -81,28 +61,18 @@ export function EditorToolbar(props: EditorToolbarProps): ReactNode {
       </div>
       <div className="kf-toolbar-actions">
         <div className="kf-seg" role="tablist" aria-label={t('视图', 'View')}>
-          <button type="button" role="tab" aria-selected={props.view === 'steps'} className={props.view === 'steps' ? 'on' : ''} onClick={() => props.onView('steps')}>{t('步骤', 'Steps')}</button>
-          <button type="button" role="tab" aria-selected={props.view === 'canvas'} className={props.view === 'canvas' ? 'on' : ''} onClick={() => props.onView('canvas')}>{t('画布', 'Canvas')}</button>
+          <button type="button" role="tab" aria-selected={!props.yamlOpen} className={!props.yamlOpen ? 'on' : ''} onClick={props.onCanvas}>{t('画布', 'Canvas')}</button>
+          <button type="button" role="tab" aria-selected={props.yamlOpen} className={props.yamlOpen ? 'on' : ''} onClick={props.onOpenYaml}>YAML</button>
         </div>
-        {fixed ? null : (
+        {fixed || props.yamlOpen ? null : (
           <>
-            <button type="button" className="kf-btn kf-btn-icon" onClick={props.onUndo} disabled={!props.canUndo} title={t('撤销（⌘Z）', 'Undo (⌘Z)')} aria-label={t('撤销', 'Undo')}><Icon name="undo" /></button>
-            <button type="button" className="kf-btn kf-btn-icon" onClick={props.onRedo} disabled={!props.canRedo} title={t('重做（⇧⌘Z）', 'Redo (⇧⌘Z)')} aria-label={t('重做', 'Redo')}><Icon name="redo" /></button>
+            <button type="button" className="kf-btn kf-btn-icon" onClick={props.onUndo} disabled={!props.canUndo} title={t('撤销', 'Undo')} aria-label={t('撤销', 'Undo')}><Icon name="undo" /></button>
+            <button type="button" className="kf-btn kf-btn-icon" onClick={props.onRedo} disabled={!props.canRedo} title={t('重做', 'Redo')} aria-label={t('重做', 'Redo')}><Icon name="redo" /></button>
+            <button type="button" className="kf-btn" onClick={props.onAutoLayout}><Icon name="tune" />{t('自动排版', 'Auto layout')}</button>
           </>
         )}
-        <div className="kf-more">
-          <button type="button" className="kf-btn" aria-haspopup="menu" aria-expanded={moreOpen} onClick={() => setMoreOpen(open => !open)}>
-            {t('更多', 'More')} ▾
-          </button>
-          {moreOpen ? (
-            <div className="kf-menu" role="menu" aria-label={t('更多操作', 'More actions')}>
-              {menuItem(fixed ? t('查看 YAML', 'View YAML') : t('编辑 YAML', 'Edit YAML'), 'workflow', props.onOpenYaml, 'yaml')}
-              {fixed ? null : menuItem(t('AI 编辑', 'Edit with AI'), 'sparkles', props.onAskAi, 'ai')}
-              {menuItem(t('导出 YAML', 'Export YAML'), 'upload', props.onExport, 'export')}
-              {fixed ? null : menuItem(t('自动排版', 'Auto layout'), 'tune', props.onAutoLayout, 'layout')}
-            </div>
-          ) : null}
-        </div>
+        <button type="button" className="kf-btn" onClick={props.onExport} title={t('导出 YAML','Export YAML')}><Icon name="upload" />{t('导出','Export')}</button>
+        {!fixed && <button type="button" className="kf-btn" disabled={props.yamlDirty} onClick={props.onAskAi}><Icon name="sparkles" />{t('AI 编辑','Edit with AI')}</button>}
         {fixed && props.onFork !== undefined ? <button type="button" className="kf-btn" onClick={props.onFork}>{t('复制为草稿', 'Copy to draft')}</button> : null}
         {props.hotEdit ? (
           <button type="button" className="kf-btn kf-btn-primary" disabled={props.hotSaveDisabled} onClick={props.onHotSave}>
@@ -113,7 +83,7 @@ export function EditorToolbar(props: EditorToolbarProps): ReactNode {
             <Icon name="play" />{t('执行', 'Run')}
           </button>
         )}
-        {fixed ? null : (
+        {fixed || props.yamlOpen ? null : (
           <button type="button" className="kf-btn kf-btn-icon" aria-pressed={props.inspectorOpen} onClick={props.onToggleInspector} title={t('显示/隐藏属性面板', 'Toggle the inspector')} aria-label={t('属性面板', 'Inspector')}>
             <Icon name="panel" />
           </button>

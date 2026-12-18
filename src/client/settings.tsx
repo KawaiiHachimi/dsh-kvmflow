@@ -236,13 +236,12 @@ export function DevicesTab(shared: PanelContext) {
             )),
           ),
           h('div', { className: 'kvmflow-actions' },
-            shared.deviceHealth[device.id] === 'err' ? <Btn small icon="refresh" onClick={()=>shared.probe(device.id)} disabled={!!busy}>{t('重试','Retry')}</Btn> : null,
             h(Btn, { small: true, icon: 'tune', onClick: () => openEdit(device) }, t('编辑', 'Edit')),
-            <details className="kvmflow-advanced kvmflow-library-tools">
-              <summary>{t('更多','More')}</summary>
-              {shared.deviceHealth[device.id] !== 'err' && <Btn small icon="link" disabled={!!busy} onClick={()=>shared.probe(device.id)}>{t('测试连接','Test connection')}</Btn>}
-              {
+            <Btn small icon={shared.deviceHealth[device.id] === 'err' ? 'refresh' : 'link'} disabled={!!busy} onClick={()=>shared.probe(device.id)}>
+              {shared.deviceHealth[device.id] === 'err' ? t('重试','Retry') : t('测试连接','Test connection')}
+            </Btn>,
             h(ConfirmButton, {
+              small: true,
               kind: 'danger',
               disabled: busy !== '',
               confirmTitle: t('删除设备', 'Remove device'),
@@ -251,8 +250,7 @@ export function DevicesTab(shared: PanelContext) {
               confirmAction: t('删除', 'Delete'),
               cancelLabel: t('取消', 'Cancel'),
               onConfirm: () => { void remove(device.id); },
-            }, t('删除', 'Remove'))}
-            </details>,
+            }, t('删除', 'Remove')),
           ),
         ))),
     ),

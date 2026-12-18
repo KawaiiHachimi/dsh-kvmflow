@@ -208,8 +208,3 @@ export function runOverlay(run: RunRecordLike | undefined, workflowId: string): 
     ...(run.awaiting?.nodeId === undefined || run.awaiting.nodeId === '' ? {} : { awaitingNode: run.awaiting.nodeId }),
   };
 }
-
-/** Deep clone through JSON: documents are plain data. */
-export function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
-}

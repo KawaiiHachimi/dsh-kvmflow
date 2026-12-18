@@ -50,6 +50,10 @@ store.initSync();
 const flows = new FlowService(store);
 const created = await flows.create({ name: 'OOBE graph' });
 const workflowId = created.document.id;
+const initialLayout = structuredClone(created.graph.layout);
+initialLayout.nodes.begin = {x: 99, y: 123};
+await flows.saveLayout(workflowId,initialLayout);
+let pendingLayout;
 
 const calls = [];
 const runRecords = new Map();
@@ -90,7 +94,7 @@ async function handle(method, params) {
     case 'flow.save': return flows.save({ id: params.id, ...(params.yaml ? { yaml: params.yaml } : {}), ...(params.document ? { document: params.document } : {}), ...(params.layout ? { layout: params.layout } : {}) });
     case 'settings.set': return { settings: await store.saveSettings(params.settings) };
     case 'flow.layout': return flows.saveLayout(params.id, params.layout);
-    case 'flow.check': return flows.check(params);
+    case 'flow.check': if (pendingLayout) await pendingLayout.promise; return flows.check(params);
     case 'flow.compose': return flows.compose(params);
     case 'model.describe': return {supportsImage:true, efforts:params.model==='planner'?[{id:'deep',name:'Deep'}]:[{ id:'fast', name:'Fast' }]};
     case 'model.list': return {
@@ -217,32 +221,30 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   await settle(300);
 
   assert.ok(document.querySelector('.kf-editor'), 'editor mounted');
-  assert.ok(document.querySelector('.kf-steps'), 'step view is the default');
-  assert.equal(document.querySelector('.react-flow'), null, 'canvas is not mounted in the default step view');
-  assert.equal(document.querySelectorAll('.kf-step-list-main .kf-step').length, 2, 'main path follows true to done');
-  assert.equal(document.querySelectorAll('.kf-step').length, 3, 'three starter nodes, each projected once');
-  assert.equal(document.querySelectorAll('.kf-step-group-branch').length, 1, 'branch route shown separately');
-  assert.ok(document.querySelector('.kf-step-group-head .kf-step-group-name'));
-  assert.match(document.querySelector('.kf-step-group-head').textContent, /否/);
-  assert.ok(byText('.kf-step', '起点'), 'start badge shown');
-  assert.equal(document.querySelector('.kf-palette'), null, 'step view hides authoring tools until requested');
-  assert.ok(byText('.kf-steps button', '添加步骤'));
-  assert.ok(byText('.kf-save', '已保存'));
-  assert.equal(byText('.kf-toolbar-actions button', '导出'), undefined, 'export moved into More');
-  await click(byText('.kf-more > button', '更多'));
-  assert.ok(document.querySelector('.kf-menu'), 'More menu opened');
-  for (const label of ['编辑 YAML', 'AI 编辑', '导出 YAML', '自动排版']) {
-    assert.ok(byText('.kf-menu-item', label), label + ' in More');
-  }
-  await click(document.querySelector('.kf-more > button'));
-  assert.equal(document.querySelector('.kf-menu'), null, 'More menu closed');
-  // The complex graph can still be edited on the canvas.
-  await click(byText('.kf-seg button', '画布'));
-  assert.ok(document.querySelector('.react-flow'), 'canvas view mounts React Flow');
-  assert.ok(document.querySelectorAll('.kf-palette-item').length >= 15, 'canvas palette lists node types');
-  assert.equal(document.querySelector('.kf-steps'), null);
-  await click(byText('.kf-seg button', '步骤'));
-  assert.ok(document.querySelector('.kf-steps'), 'step view restored');
+  assert.ok(document.querySelector('.kf-workspace .react-flow'), 'canvas is the default view');
+  assert.equal(document.querySelectorAll('.kf-workspace .react-flow__node').length,3);
+  assert.deepEqual([...document.querySelectorAll('.kf-seg [role="tab"]')].map(b=>b.textContent),['画布','YAML']);
+  assert.equal(document.querySelector('.kf-seg [aria-selected=true]').textContent,'画布');
+  assert.ok(document.querySelectorAll('.kf-palette-item').length >= 15);
+  assert.equal(document.querySelector('.kvmflow-wf-list details,.kf-more,.kf-menu'),null);
+  for(const label of ['新建','导入','组合']) assert.ok(byText('.kvmflow-wf-list button',label));
+  for(const label of ['导出','AI 编辑','自动排版']) assert.ok(byText('.kf-toolbar-actions button',label));
+  const previousCalls=calls.length;
+  await click(byText('.kf-toolbar-actions button','自动排版'));
+  await settle(400);
+  assert.ok(calls.slice(previousCalls).some(([method])=>method==='flow.check'));
+  assert.ok(calls.slice(previousCalls).some(([method,params])=>method==='flow.layout' && Object.keys(params.layout.nodes).length===3));
+  const arranged = (await flows.view(workflowId)).graph.layout.nodes.begin;
+  assert.notDeepEqual(arranged,initialLayout.nodes.begin);
+  await click(document.querySelector('.kf-toolbar-actions button[aria-label="撤销"]'));
+  await settle(400);
+  assert.deepEqual((await flows.view(workflowId)).graph.layout.nodes.begin,initialLayout.nodes.begin);
+  await click(document.querySelector('.kf-toolbar-actions button[aria-label="重做"]'));
+  await settle(400);
+  assert.deepEqual((await flows.view(workflowId)).graph.layout.nodes.begin,arranged);
+  assert.ok(!calls.slice(previousCalls).some(([method])=>method==='flow.save'),'layout history never replaces the document');
+  assert.ok(!calls.slice(previousCalls).some(([method])=>['run.start','flow.testNode','screen.control'].includes(method)));
+  assert.ok(byText('.kf-save','已保存'));
 
   // Workflow settings inspector exposes the DSH vision model selector and persists selection.
   const smartWait = byText('.kf-inspector .kf-check', '智能等待').querySelector('input');
@@ -266,7 +268,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.deepEqual(withModel.visionModel, { provider: 'openai', model: 'gpt-4o' }, 'visionModel persisted to YAML');
 
   // Selecting a node opens the node inspector; renaming it autosaves.
-  await click(document.querySelector('[data-step-id="begin"] .kf-step-card'));
+  await click(document.querySelector('.kf-workspace .react-flow__node[data-id="begin"]'));
   await settle(100);
   assert.ok(byText('.kf-inspector-kind', '画面判断'), 'vision_check inspector');
   const nameInput = document.querySelector('.kf-inspector .kf-field input');
@@ -283,7 +285,6 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
 
   // Clicking a palette item while a node is selected appends after it.
   const before = Object.keys(saved.nodes).length;
-  await click(byText('.kf-steps button','添加步骤'));
   await click([...document.querySelectorAll('.kf-palette-item')].find(item => item.textContent.includes('vision_classify')));
   await settle(1200);
   const grown = await store.loadFlow(workflowId);
@@ -294,7 +295,6 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.ok(byText('.kf-inspector-kind', '状态判断'), 'new node selected in inspector');
 
   // Target clicks require a visible control and a result, with no default coordinates.
-  await click(byText('.kf-steps button','添加步骤'));
   await click(byText('.kf-palette-item', 'click'));
   assert.equal(document.querySelector('select[aria-label="点击方式"]').value, 'target');
   const edit = async (selector, value) => {
@@ -316,7 +316,6 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.equal(clickNode.verify.prompt, '示例应用详情页可见');
 
   // A task edits its fixed sub-actions in one inspector and retains a single result.
-  await click(byText('.kf-steps button','添加步骤'));
   const palette = [...document.querySelectorAll('.kf-palette details')];
   assert.equal(palette.length, 3);
   assert.equal(palette[2].open, false, 'advanced tools collapsed by default');
@@ -343,13 +342,99 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.deepEqual(Object.keys(taskWithBranches.config.labels), ['found', 'absent']);
   assert.equal(taskWithBranches.verify.mode, 'none');
 
-  // YAML opens from More, flushes canvas edits, and keeps an unapplied draft visible.
-  await click(byText('.kf-more > button', '更多'));
-  await click(byText('.kf-menu-item', '编辑 YAML'));
+  // YAML opens directly, flushes canvas edits, and keeps an unapplied draft visible.
+  pendingLayout = Promise.withResolvers();
+  await click(byText('.kf-toolbar-actions button','自动排版'));
+  await click(byText('.kf-seg button', 'YAML'));
   await settle(150);
   const yamlArea = document.querySelector('.kf-yaml-text');
-  assert.ok(yamlArea, 'YAML editor opened from More');
+  assert.ok(yamlArea, 'YAML editor opened from the toolbar');
   assert.match(yamlArea.value, /type: vision_classify/);
+  assert.equal(yamlArea.wrap, 'off');
+  const key = async (key, modifiers={}) => {
+    const event = new dom.window.KeyboardEvent('keydown', { key, bubbles:true, cancelable:true, ...modifiers });
+    await act(async()=>{ yamlArea.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  const setYaml = async value => act(async()=>{
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype,'value').set.call(yamlArea,value);
+    yamlArea.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  const source = yamlArea.value;
+  const highlighted = document.querySelector('.kf-yaml-highlight');
+  assert.equal(highlighted.getAttribute('aria-hidden'),'true');
+  assert.equal(highlighted.textContent,source,'highlighting must preserve source byte for byte');
+  assert.ok(highlighted.querySelector('.kf-token-key'));
+  const colored = [
+    'name: "中文 # not a comment" # note',
+    'flags: [true, false, null, -1.5]',
+    'input: "{{inputs.query}}"',
+    'description: |',
+    '  key: # block text',
+    '- text: |2-',
+    '    indented: # still literal',
+    '  target: input',
+    'next: {ok: done, error: fail}',
+    'example: "<img src=x>"',
+    'unfinished: "typing',
+    '',
+  ].join('\n');
+  await setYaml(colored);
+  assert.equal(highlighted.textContent,colored);
+  assert.deepEqual([...highlighted.querySelectorAll('.kf-token-comment')].map(n=>n.textContent),['# note']);
+  assert.equal(highlighted.querySelector('.kf-token-template').textContent,'{{inputs.query}}');
+  assert.equal(highlighted.querySelectorAll('.kf-token-literal').length,4);
+  assert.ok([...highlighted.querySelectorAll('.kf-token-key')].some(n=>n.textContent==='error'));
+  assert.ok([...highlighted.querySelectorAll('.kf-token-key')].some(n=>n.textContent==='target'));
+  assert.equal(highlighted.querySelector('img'),null,'source text is never markup');
+  await act(async()=>yamlArea.dispatchEvent(new dom.window.CompositionEvent('compositionstart',{bubbles:true})));
+  assert.ok(document.querySelector('.kf-yaml-body.composing'));
+  await act(async()=>yamlArea.dispatchEvent(new dom.window.CompositionEvent('compositionend',{bubbles:true})));
+  assert.equal(document.querySelector('.kf-yaml-body.composing'),null);
+  await setYaml(source);
+  await setYaml(source+'\n# unsaved');
+  await act(async()=>pendingLayout.resolve());
+  pendingLayout=undefined;
+  await settle();
+  assert.equal(document.querySelector('.kf-yaml-text').value,source+'\n# unsaved','a late layout cannot close the editor or discard edits');
+  await setYaml(source);
+  assert.equal(document.querySelector('.kf-yaml-gutter > div').firstChild.textContent.split('\n').length, source.split('\n').length);
+  await act(async()=>{yamlArea.scrollTop=100;yamlArea.scrollLeft=18;yamlArea.dispatchEvent(new dom.window.Event('scroll'));});
+  assert.equal(document.querySelector('.kf-yaml-gutter > div').style.transform, 'translateY(-100px)');
+  assert.equal(highlighted.style.transform,'translate(-18px, -100px)');
+  await act(async()=>yamlArea.focus());
+  await key('g',{ctrlKey:true});
+  const jump=document.querySelector('.kf-yaml-status input');
+  assert.ok(jump);
+  jump.value='2';
+  await click(byText('.kf-yaml-status button','跳转'));
+  assert.equal(yamlArea.selectionStart,source.indexOf('\n')+1);
+  assert.ok(byText('.kf-yaml-status button','行 2，列 1'));
+  await setYaml('nodes:\n  begin:\n');
+  yamlArea.setSelectionRange(0,yamlArea.value.length);
+  assert.ok(await key('Tab'));
+  assert.equal(yamlArea.value,'  nodes:\n    begin:\n');
+  assert.ok(await key('Tab',{shiftKey:true}));
+  assert.equal(yamlArea.value,'nodes:\n  begin:\n');
+  yamlArea.setSelectionRange(6,6);
+  assert.ok(await key('Enter'));
+  assert.equal(yamlArea.value,'nodes:\n  \n  begin:\n');
+  await key('Escape');
+  assert.equal(await key('Tab'),false,'keyboard users can leave the editor');
+  await setYaml('version: 2\nnodes: false');
+  await key('s',{ctrlKey:true});
+  await settle(180);
+  assert.ok(document.querySelector('.kf-yaml [role=alert]'),'an invalid draft shows a validation error');
+  await setYaml(source);
+  assert.equal(document.querySelector('.kf-yaml [role=alert]'),null,'returning to saved text clears stale errors');
+  assert.ok(byText('.kf-save','已保存'));
+  await setYaml(source+'\n# applied');
+  const beforeApply=calls.length;
+  assert.ok(await key('s',{metaKey:true}));
+  await settle(180);
+  assert.equal(calls.slice(beforeApply).filter(([method])=>method==='flow.save').length,1);
+  assert.ok(!calls.slice(beforeApply).some(([method])=>method==='run.start'));
+  assert.ok(byText('.kf-save','已保存'));
   const draftYaml = yamlArea.value + '\n# unapplied';
   await act(async () => {
     Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set.call(yamlArea, draftYaml);
@@ -361,13 +446,13 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.ok(byText('[role=dialog]','未保存的修改'));
   await click(byText('.kvmflow-modal-foot button','继续编辑'));
   assert.equal(document.querySelector('.kf-yaml-text').value,draftYaml);
-  await click(byText('.kf-seg button', '步骤'));
+  await click(byText('.kf-seg button', '画布'));
   assert.ok(document.querySelector('.kf-yaml'), 'dirty YAML is not discarded by a view switch');
   assert.ok(byText('.kf-banner.warn', '请先应用或放弃 YAML 修改'));
   await click(byText('.kf-yaml-actions button', '放弃修改'));
   assert.ok(byText('.kf-save', '已保存'), 'discarding the YAML draft clears the dirty state');
-  await click(byText('.kf-yaml-actions button', '返回'));
-  assert.ok(document.querySelector('.kf-steps'), 'back on the step view');
+  await click(byText('.kf-seg button', '画布'));
+  assert.ok(document.querySelector('.kf-workspace .react-flow'), 'back on the canvas');
 
   // Export triggers the save picker when available.
   let exportedText = '';
@@ -380,8 +465,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
       };
     },
   });
-  await click(byText('.kf-more > button', '更多'));
-  await click(byText('.kf-menu-item', '导出 YAML'));
+  await click(byText('.kf-toolbar-actions button', '导出'));
   await settle(100);
   assert.match(exportedText, /type: vision_classify/, 'exported YAML contains edited node');
 
@@ -400,7 +484,6 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.ok((await store.listWorkflows()).some(w => w.name === 'Imported Flow'), 'imported workflow saved');
 
   // Compose modal: add a workflow, switch to inline mode, and generate.
-  await click(document.querySelector('.kvmflow-library-tools summary'));
   await click(byText('.kvmflow-wf-list button', '组合'));
   await settle(100);
   const composeDialog = document.querySelector('[role="dialog"]');
@@ -462,7 +545,7 @@ test('settings persist and a node can open the run form with the correct start',
   const openSections = [...document.querySelectorAll('.kf-inspector details[open] > summary')].map(node => node.textContent);
   assert.ok(openSections.some(text => text.includes('基本')));
   assert.ok(!openSections.some(text => text.includes('安全上限')), 'advanced workflow settings collapsed by default');
-  const card = document.querySelector('[data-step-id="begin"] .kf-step-card');
+  const card = document.querySelector('.kf-workspace .react-flow__node[data-id="begin"]');
   assert.ok(card);
   await click(card);
   await click(byText('.kf-inspector button', '从此节点开始运行'));
@@ -532,7 +615,9 @@ test('devices tab uses modals for add/edit and delete confirmation, and unifies 
   assert.equal(document.querySelector('[role="dialog"]'), null, 'add modal closed');
 
   // Delete uses a modal dialog portaled to document.body so canvas / container-type never clips it.
-  await click(document.querySelector('.kvmflow-device details > summary'));
+  assert.equal(document.querySelector('.kvmflow-device details'),null);
+  assert.ok(byText('.kvmflow-device button','编辑'));
+  assert.ok(byText('.kvmflow-device button','测试连接') || byText('.kvmflow-device button','重试'));
   await click(byText('.kvmflow-device button', '删除'));
   await settle(80);
   const delDialog = document.querySelector('[role="dialog"]');
@@ -1126,8 +1211,14 @@ test('strict trials require a final condition, fixed versions open read-only and
   await settle(120);
   assert.ok(byText('.kf-save', '只读'));
   assert.equal(document.querySelector('.kf-palette'), null);
-  assert.ok(document.querySelector('.kf-steps'), 'fixed version opens in the read-only step view');
+  assert.ok(document.querySelector('.kf-editor .react-flow'), 'fixed version opens on a read-only canvas');
   assert.equal(document.querySelector('.kf-inspector'), null, 'fixed version exposes no editing inspector');
+  assert.equal(byText('.kf-toolbar-actions button','自动排版'),undefined);
+  await click(byText('.kf-seg button','YAML'));
+  assert.equal(document.querySelector('.kf-yaml-text').readOnly,true);
+  assert.equal(document.querySelector('.kf-yaml-highlight').textContent,document.querySelector('.kf-yaml-text').value);
+  assert.equal(byText('.kf-yaml-actions button','应用 YAML'),undefined);
+  await click(byText('.kf-seg button','画布'));
   await click(byText('.kf-toolbar-actions button', '执行'));
   assert.equal(document.querySelector('.kf-run-form select').disabled, true);
   assert.ok(byText('.kf-run-form', 'Desktop visible'));
@@ -1145,8 +1236,8 @@ test('strict trials require a final condition, fixed versions open read-only and
   await click(byText('.kf-toolbar-actions button', '复制为草稿'));
   await settle(120);
   assert.ok(calls.some(([method, params]) => method === 'flow.fork' && params.id === id));
-  assert.ok(byText('.kf-steps button','添加步骤'));
-  assert.ok(document.querySelector('.kf-steps'), 'forked draft opens in the step view');
+  assert.ok(document.querySelector('.kf-palette'));
+  assert.ok(document.querySelector('.kf-workspace .react-flow'), 'forked draft opens on the canvas');
   await click(byText('.kf-toolbar-actions button', '执行'));
   const modes = [...document.querySelectorAll('.kf-run-form input[type=radio]')];
   assert.equal(modes.length, 3);

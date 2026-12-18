@@ -6,10 +6,10 @@ import type { Translate } from './types';
 export const NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*$/;
 
 /** A text input that commits on blur/Enter, so a half-typed value is not saved per keystroke. */
-export function Text(props: { value: string; onCommit: (value: string) => void; placeholder?: string; mono?: boolean; multiline?: boolean; rows?: number; invalid?: boolean; ariaLabel?: string }): ReactNode {
+export function Text(props: { value: string; onCommit: (value: string) => unknown; placeholder?: string; mono?: boolean; multiline?: boolean; rows?: number; invalid?: boolean; ariaLabel?: string }): ReactNode {
   const [draft, setDraft] = useState(props.value);
   useEffect(() => { setDraft(props.value); }, [props.value]);
-  const commit = (): void => { if (draft !== props.value) props.onCommit(draft); };
+  const commit = (): void => { if (draft !== props.value && props.onCommit(draft) === false) setDraft(props.value); };
   const className = `kf-input${props.mono ? ' kf-mono' : ''}${props.invalid ? ' kf-invalid' : ''}`;
   if (props.multiline) {
     return (
@@ -168,8 +168,17 @@ export function MapEditor(props: {
 }): ReactNode {
   const entries = Object.entries(props.value ?? {});
   const { t } = props;
-  const rename = (index: number, key: string): void => {
-    if (props.keyIsPort && !NAME_PATTERN.test(key)) return;
+  const [rejected, setRejected] = useState<{key:string;message:string}>();
+  const rename = (index: number, key: string): boolean | void => {
+    const oldKey = entries[index][0];
+    if (key === oldKey) return;
+    if (!key.trim() || (props.keyIsPort && !NAME_PATTERN.test(key)) || Object.hasOwn(props.value,key)) {
+      setRejected({key:oldKey,message:Object.hasOwn(props.value,key)
+        ? t('名称重复，已保留原名称。','Name already in use. Kept the previous name.')
+        : t('名称无效，已保留原名称。','Invalid name. Kept the previous name.')});
+      return false;
+    }
+    setRejected(undefined);
     const next: Record<string, any> = {};
     entries.forEach(([oldKey, value], position) => { next[position === index ? key : oldKey] = value; });
     props.onChange(next);
@@ -190,9 +199,10 @@ export function MapEditor(props: {
       {entries.map(([key, value], index) => (
         <div key={`${index}`} className="kf-map-row">
           <div className="kf-map-head">
-            <Text mono value={key} onCommit={next => rename(index, next)} invalid={props.keyIsPort === true && !NAME_PATTERN.test(key)} placeholder={props.keyPlaceholder} ariaLabel={t('名称', 'Name')} />
+            <Text key={key} mono value={key} onCommit={next => rename(index, next)} invalid={props.keyIsPort === true && !NAME_PATTERN.test(key)} placeholder={props.keyPlaceholder} ariaLabel={t('名称', 'Name')} />
             <button type="button" className="kf-icon-btn" onClick={() => remove(key)} aria-label={t(`删除 ${key}`, `Remove ${key}`)}>×</button>
           </div>
+          {rejected?.key===key && <span role="alert" className="kf-banner warn">{rejected.message}</span>}
           {props.renderValue(value, next => setValue(key, next))}
         </div>
       ))}

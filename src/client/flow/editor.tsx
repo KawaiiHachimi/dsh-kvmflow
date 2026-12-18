@@ -1,5 +1,5 @@
 /**
- * The workflow editor: one document shared by the step view, canvas, YAML
+ * The workflow editor: one document shared by the canvas, YAML
  * view, inspector and run form, with debounced autosave and undo/redo.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -10,7 +10,6 @@ import { DocumentInspector, NodeInspector } from './inspector';
 import { defaultConfig, forwardPort, freshId, portsFor, removeNode, renameNode, runOverlay, visionModelName } from './model';
 import { Palette } from './palette';
 import { RunForm } from './run-form';
-import { StepView } from './steps';
 import { EditorToolbar } from './toolbar';
 import { useFlowDocument } from './use-flow-document';
 import { useRunForm } from './use-run-form';
@@ -40,12 +39,10 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   const { rpc, t, workflowId, notify } = props;
   const catalog = useCatalog(rpc);
   const { models, defaultModel } = useModels(rpc);
-  const [view, setView] = useState<'steps' | 'canvas'>('steps');
   const [selected, setSelected] = useState<string | undefined>(undefined);
   const [yamlMessage, setYamlMessage] = useState('');
   const [fitToken, setFitToken] = useState(0);
   const [paletteFilter, setPaletteFilter] = useState('');
-  const [adding, setAdding] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResults, setTestResults] = useState<Record<string, any>>({});
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -65,7 +62,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     onSaved: props.onSaved,
     onDirtyChange: props.onDirtyChange,
     onLoaded,
-    onAutoLayout: () => setView('canvas'),
+    onAutoLayout: () => setFitToken(token => token + 1),
   });
   const { doc, positions, issues, yaml, yamlDraft, setYamlDraft, yamlOpen, setYamlOpen, saveState, saveError, loadError, fixed, yamlDirty, latest, editSeq, canUndo, canRedo, edit, moveNodes, undo, flush, applyYaml, discardYaml, openYaml, autoLayout, exportYaml } = flow;
   const allowAutoHot = doc !== undefined && fixed === undefined
@@ -86,7 +83,6 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   useEffect(() => {
     setSelected(undefined);
     setYamlMessage('');
-    setView('steps');
     setTestResults({});
   }, [workflowId]);
 
@@ -98,7 +94,6 @@ function EditorInner(props: FlowEditorProps): ReactNode {
   const running = overlay !== undefined && props.run !== undefined && !['succeeded', 'failed', 'aborted'].includes(props.run.status);
 
   const addNode = useCallback((type: string, point?: Point) => {
-    setAdding(false);
     const current = latest.current.doc;
     if (current === undefined || catalog === undefined) return;
     const spec = catalog.get(type);
@@ -162,7 +157,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     edit({ ...current, nodes: { ...current.nodes, [source]: { ...current.nodes[source], next } } });
   }, [edit, latest]);
 
-  const viewSwitch = useCallback((next: 'steps' | 'canvas') => {
+  const showCanvas = useCallback(() => {
     if (yamlDirty) {
       setYamlMessage(t('请先应用或放弃 YAML 修改。', 'Apply or discard the YAML changes first.'));
       return;
@@ -170,7 +165,6 @@ function EditorInner(props: FlowEditorProps): ReactNode {
     setYamlMessage('');
     setYamlOpen(false);
     setYamlDraft(draft => (draft !== undefined && draft === yaml ? undefined : draft));
-    setView(next);
   }, [setYamlDraft, setYamlOpen, t, yaml, yamlDirty]);
 
   const askAi = useCallback(async () => {
@@ -234,8 +228,8 @@ function EditorInner(props: FlowEditorProps): ReactNode {
         warningCount={warningCount}
         running={running}
         run={props.run}
-        view={view}
-        onView={viewSwitch}
+        yamlOpen={yamlOpen}
+        onCanvas={showCanvas}
         hotEdit={props.hotEdit}
         canUndo={!fixed && !yamlDirty && canUndo}
         canRedo={!fixed && !yamlDirty && canRedo}
@@ -244,7 +238,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
         onAutoLayout={() => { void autoLayout(); }}
         onExport={() => { void exportYaml(); }}
         onAskAi={() => { void askAi(); }}
-        onOpenYaml={() => { void openYaml(); }}
+        onOpenYaml={() => { if (!yamlOpen) void openYaml(); }}
         yamlDirty={yamlDirty}
         onRun={run.openRunForm}
         runDisabledReason={props.runDisabledReason}
@@ -252,7 +246,7 @@ function EditorInner(props: FlowEditorProps): ReactNode {
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen(open => !open)}
         onHotSave={() => { void saveAndReturn(); }}
-        hotSaveDisabled={yamlDraft !== undefined || saveState === 'saving' || errorCount > 0}
+        hotSaveDisabled={yamlDirty || saveState === 'saving' || errorCount > 0}
       />
 
       {yamlMessage !== '' ? <div className="kf-banner warn" role="alert">{yamlMessage}</div> : null}
@@ -291,30 +285,45 @@ function EditorInner(props: FlowEditorProps): ReactNode {
           saveState={saveState}
           saveError={saveError}
           t={t}
-          onChange={value => { setYamlDraft(value); setYamlMessage(''); }}
+          onChange={value => {
+            // Native undo can get back to the saved text after a failed apply.
+            if (value === yaml) discardYaml();
+            else setYamlDraft(value);
+            setYamlMessage('');
+          }}
           onApply={() => { setYamlMessage(''); void applyYaml(); }}
           onDiscard={() => { setYamlMessage(''); discardYaml(); }}
-          onClose={() => viewSwitch(view)}
         />
       ) : fixed !== undefined ? (
-        view === 'steps' ? (
-          <div className="kf-stage kf-stage-steps" style={{ height: 'var(--kf-h)' }}>
-            <StepView
-              doc={doc}
-              catalog={catalog}
-              issues={issues}
-              {...(overlay === undefined ? {} : { overlay })}
-              selectedId={selected}
-              readOnly
-              t={t}
-              onSelect={id => setSelected(id)}
-              onOpenCanvas={() => viewSwitch('canvas')}
-            />
-          </div>
-        ) : (
-          <div className="kf-stage" style={{ height: 'var(--kf-h)' }}>
+        <div className="kf-stage" style={{ height: 'var(--kf-h)' }}>
+          <FlowCanvas
+            readOnly
+            doc={doc}
+            positions={positions}
+            catalog={catalog}
+            issues={issues}
+            {...(overlay === undefined ? {} : { overlay })}
+            {...(selected === undefined ? {} : { selectedId: selected })}
+            t={t}
+            fitToken={fitToken}
+            onSelect={id => setSelected(id)}
+          />
+        </div>
+      ) : (
+        <div className="kf-workspace">
+          <Palette
+            catalog={catalog}
+            t={t}
+            {...(selected === undefined ? {} : { selected })}
+            filter={paletteFilter}
+            onFilter={setPaletteFilter}
+            onAdd={type => addNode(type)}
+          />
+          <div className="kf-stage">
+            {Object.keys(doc.nodes).length === 0 ? (
+              <div className="kf-stage-empty">{t('从左侧添加任务步骤，或用状态判断选择分支。', 'Add a task step or branch on the current screen.')}</div>
+            ) : null}
             <FlowCanvas
-              readOnly
               doc={doc}
               positions={positions}
               catalog={catalog}
@@ -323,57 +332,13 @@ function EditorInner(props: FlowEditorProps): ReactNode {
               {...(selected === undefined ? {} : { selectedId: selected })}
               t={t}
               fitToken={fitToken}
-              onSelect={id => setSelected(id)}
+              onSelect={id => { setSelected(id); if (id !== undefined) setInspectorOpen(true); }}
+              onConnect={(source, port, target) => connect(source, port, target)}
+              onDisconnect={(source, port) => connect(source, port, undefined)}
+              onDeleteNodes={deleteNodes}
+              onMove={moveNodes}
+              onDropType={(type, point) => addNode(type, point)}
             />
-          </div>
-        )
-      ) : (
-        <div className={`kf-workspace${view==='steps' && !adding ? ' kf-outline-only' : ''}`}>
-          {(view==='canvas' || adding) && <Palette
-            catalog={catalog}
-            t={t}
-            {...(selected === undefined ? {} : { selected })}
-            filter={paletteFilter}
-            onFilter={setPaletteFilter}
-            onAdd={type => addNode(type)}
-          />}
-          <div className="kf-stage">
-            {view === 'steps' ? (
-              <StepView
-                doc={doc}
-                catalog={catalog}
-                issues={issues}
-                {...(overlay === undefined ? {} : { overlay })}
-                {...(selected === undefined ? {} : { selectedId: selected })}
-                t={t}
-                onSelect={id => { setSelected(id); if (id !== undefined) setInspectorOpen(true); }}
-                onOpenCanvas={() => viewSwitch('canvas')}
-                adding={adding}
-                onToggleAdd={()=>setAdding(open=>!open)}
-              />
-            ) : (
-              <>
-                {Object.keys(doc.nodes).length === 0 ? (
-                  <div className="kf-stage-empty">{t('从左侧添加任务步骤，或用状态判断选择分支。', 'Add a task step or branch on the current screen.')}</div>
-                ) : null}
-                <FlowCanvas
-                  doc={doc}
-                  positions={positions}
-                  catalog={catalog}
-                  issues={issues}
-                  {...(overlay === undefined ? {} : { overlay })}
-                  {...(selected === undefined ? {} : { selectedId: selected })}
-                  t={t}
-                  fitToken={fitToken}
-                  onSelect={id => { setSelected(id); if (id !== undefined) setInspectorOpen(true); }}
-                  onConnect={(source, port, target) => connect(source, port, target)}
-                  onDisconnect={(source, port) => connect(source, port, undefined)}
-                  onDeleteNodes={deleteNodes}
-                  onMove={moveNodes}
-                  onDropType={(type, point) => addNode(type, point)}
-                />
-              </>
-            )}
           </div>
           <aside className="kf-inspector" aria-label={t('属性', 'Inspector')} aria-hidden={!inspectorOpen}>
             {selectedNode !== undefined && selected !== undefined ? (

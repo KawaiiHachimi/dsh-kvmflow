@@ -382,10 +382,8 @@
   .kvmflow-compose-grid, .kvmflow-compose-modes { grid-template-columns: minmax(0, 1fr); }
 }
 
-.kvmflow-library-tools { display: inline-block; }
-.kvmflow-library-tools > summary { list-style: revert; line-height: var(--kvmflow-control-h); }
-.kvmflow-library-tools[open] { display: flex; flex-wrap: wrap; gap: 6px; }
-.kvmflow-library-tools[open] > summary { margin: 0; }
+.kvmflow-wf-list > .kvmflow-actions { gap: 4px; flex-wrap: wrap; }
+.kvmflow-wf-list > .kvmflow-actions > .kvmflow-btn { flex: 1 0 auto; padding-inline: 6px; }
 .kvmflow-grid > *, .kvmflow-rec > * { min-width: 0; }
 .kvmflow-head-right { max-width: 100%; }
 .kvmflow-device-wrap .kvmflow-device-select { min-width: 0; }

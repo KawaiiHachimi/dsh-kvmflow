@@ -18,6 +18,7 @@ export function WorkflowsTab(shared: PanelContext) {
     shared.setEditorDirty(value);
   }, [shared.setEditorDirty]);
   const [listOpen, setListOpen] = useState(true);
+  useEffect(() => { if (!selectedId) setListOpen(true); }, [selectedId]);
   const [pendingSwitchId, setPendingSwitchId] = useState('');
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeName, setComposeName] = useState('');
@@ -201,15 +202,13 @@ export function WorkflowsTab(shared: PanelContext) {
     h('aside', { className: 'kvmflow-wf-list', 'aria-label': t('工作流列表', 'Workflows') },
       h('div', { className: 'kvmflow-wf-list-head' },
         h('span', { className: 'kvmflow-wf-list-title kvmflow-inline-icon' }, icon('workflow', 15), t('工作流', 'Workflows'), h('span', { className: 'kvmflow-hint' }, ` ${workflows.length}`)),
-        h('button', { type: 'button', className: 'kvmflow-icon-btn kvmflow-icon-btn-sm', onClick: () => setListOpen(false), title: t('收起列表', 'Collapse the list'), 'aria-label': t('收起列表', 'Collapse the list') }, icon('back', 14)),
+        selectedId && h('button', { type: 'button', className: 'kvmflow-icon-btn kvmflow-icon-btn-sm', onClick: () => setListOpen(false), title: t('收起列表', 'Collapse the list'), 'aria-label': t('收起列表', 'Collapse the list') }, icon('back', 14)),
       ),
       h('div', { className: 'kvmflow-actions' },
         <Btn kind="primary" small icon="plus" onClick={create} disabled={!!busy || dirty}>{t('新建', 'New')}</Btn>,
-        <details className="kvmflow-advanced kvmflow-library-tools">
-          <summary>{t('更多','More')}</summary>
-          <Btn small icon="download" onClick={()=>importInputRef.current?.click()} disabled={!!busy || dirty}>{t('导入 YAML','Import YAML')}</Btn>
-          {validWorkflows.length > 0 && <Btn small icon="layers" onClick={openCompose} disabled={!!busy || dirty}>{t('组合','Compose')}</Btn>}
-        </details>,
+        <Btn small icon="download" title={t('导入 YAML','Import YAML')} onClick={()=>importInputRef.current?.click()} disabled={!!busy || dirty}>{t('导入','Import')}</Btn>,
+        <Btn small icon="layers" onClick={openCompose} disabled={!!busy || dirty || !validWorkflows.length}
+          title={!validWorkflows.length ? t('需要可编辑的工作流','Requires an editable workflow') : undefined}>{t('组合','Compose')}</Btn>,
         h('input', {
           ref: importInputRef,
           type: 'file',
@@ -223,11 +222,12 @@ export function WorkflowsTab(shared: PanelContext) {
           },
         }),
       ),
-      workflows.length > 4 ? h('div', { className: 'kvmflow-search' }, icon('search', 13), h('input', { className: 'kvmflow-input', placeholder: t('搜索工作流…', 'Search workflows…'), value: filter, onChange: (event: any) => setFilter(event.target.value) })) : null,
+      workflows.length > 4 || filter ? h('div', { className: 'kvmflow-search' }, icon('search', 13), h('input', { type:'search', className: 'kvmflow-input', placeholder: t('搜索工作流…', 'Search workflows…'), value: filter, onChange: (event: any) => setFilter(event.target.value) })) : null,
+      workflows.length > 0 && !visible.length ? <Empty>{t('没有匹配的工作流。','No matching workflows.')}</Empty> : null,
       workflows.length === 0
         ? h('div', { className: 'kvmflow-wf-empty' },
           h('p', null, t('还没有工作流。', 'No workflows yet.')),
-          h('p', { className: 'kvmflow-hint' }, t('新建一个空白工作流在画布上搭建，或者先在“实时画面”录一遍操作，让 AI 生成。', 'Create one and build it on the canvas, or record a run-through from the Live screen and let the agent generate it.')),
+          h('p', { className: 'kvmflow-hint' }, t('在画布上新建，或从“实时控制”录制后生成。', 'Build on the canvas or record a demonstration in Live.')),
           h(Btn, { small: true, icon: 'record', onClick: () => setTab('live') }, t('去录制', 'Go record')),
         )
         : h('div', { className: 'kvmflow-wf-items' }, visible.map((entry: any) => h('div', {
