@@ -126,6 +126,8 @@ export interface RecordingRecord {
   updatedAt: number;
   events: RecordingEventRecord[];
   steps: RecordingStepRecord[];
+  /** Display labels edited on a reviewed key-step range. Evidence is separate. */
+  stepAnnotations?: Record<string, { name?: string; description?: string }>;
   startShot?: string;
   error?: string;
 }

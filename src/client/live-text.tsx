@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { createElement as h, useEffect, useState } from 'react';
+import { createElement as h, useEffect, useRef, useState } from 'react';
 import { Btn, ConfirmButton } from './ui';
 import type { LiveContext } from './live-context';
 
@@ -8,13 +8,14 @@ interface LiveTextInputProps {
   rpc: LiveContext['rpc'];
   deviceId: string;
   keyboardLocked: boolean;
+  notify: LiveContext['notify'];
   privateInput: boolean;
   unrecorded: boolean;
   isNano: boolean;
   isGl: boolean;
   /** Resets the draft and its history popover on takeover or hand-off. */
   resetKey: string;
-  onSendText: (text: string) => void;
+  onSendText: (text: string) => Promise<boolean> | boolean;
 }
 
 /**
@@ -22,11 +23,13 @@ interface LiveTextInputProps {
  * the field; sending is always one deliberate action in the input row above.
  */
 export function LiveTextInput(props: LiveTextInputProps): any {
-  const { t, rpc, deviceId, keyboardLocked, privateInput, unrecorded, isNano, isGl, resetKey, onSendText } = props;
+  const { t, rpc, deviceId, keyboardLocked, privateInput, unrecorded, isNano, isGl, resetKey, onSendText, notify } = props;
   const [text, setText] = useState('');
   const [textHistory, setTextHistory] = useState<string[]>([]);
   const [historyCursor, setHistoryCursor] = useState(-1);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
 
   useEffect(() => {
     setText('');
@@ -48,29 +51,40 @@ export function LiveTextInput(props: LiveTextInputProps): any {
         const legacy = raw ? JSON.parse(raw) : [];
         if (Array.isArray(legacy) && legacy.length > 0) {
           const cleaned = legacy.filter((item: unknown) => typeof item === 'string' && item !== '');
+          let migrated = true;
           for (const item of [...cleaned].reverse()) {
-            await rpc('history.add', { text: item }).catch(() => {});
+            try { await rpc('history.add', { text: item }); } catch { migrated = false; break; }
           }
-          if (!cancelled) setTextHistory(cleaned);
-          window.localStorage.removeItem('kvmflow.textHistory');
+          if (!cancelled && migrated) {
+            setTextHistory(cleaned);
+            window.localStorage.removeItem('kvmflow.textHistory');
+          } else if (!cancelled && !migrated) {
+            notify(t('旧输入历史尚未完全迁移，原记录仍保留在本机。', 'Legacy history was not fully migrated; its local copy was kept.'), 'warn');
+          }
         }
       } catch {
         /* ignore */
       }
     }).catch(() => {});
     return () => { cancelled = true; };
-  }, [rpc]);
+  }, [rpc, notify, t]);
 
-  const send = (): void => {
-    if (keyboardLocked || text === '') return;
+  const send = async (): Promise<void> => {
+    if (keyboardLocked || text === '' || sendingRef.current) return;
     const raw = text;
-    onSendText(raw);
+    sendingRef.current = true;
+    setSending(true);
+    let delivered = false;
+    try { delivered = await onSendText(raw); }
+    finally { sendingRef.current = false; setSending(false); }
+    if (!delivered) return;
     setText('');
     if (unrecorded) return;
     setTextHistory((current: string[]) => [raw, ...current.filter(item => item !== raw)].slice(0, 100));
-    void rpc('history.add', { text: raw }).then((value: any) => {
+    try {
+      const value = await rpc('history.add', { text: raw });
       if (Array.isArray(value?.items)) setTextHistory(value.items);
-    }).catch(() => {});
+    } catch { notify(t('文本已发送，但输入历史未能保存。', 'Text was sent, but input history could not be saved.'), 'warn'); }
     setHistoryCursor(-1);
   };
 
@@ -102,7 +116,7 @@ export function LiveTextInput(props: LiveTextInputProps): any {
           }
         },
       }),
-      h(Btn, { icon: 'send', onClick: send, disabled: keyboardLocked || text === '' || deviceId === '' }, t('输入', 'Type')),
+      h(Btn, { icon: 'send', onClick: () => { void send(); }, disabled: sending || keyboardLocked || text === '' || deviceId === '' }, sending ? t('发送中…','Sending…') : t('输入', 'Type')),
       h(Btn, {
         icon: 'history',
         onClick: () => setHistoryOpen((open: boolean) => !open),
@@ -121,11 +135,15 @@ export function LiveTextInput(props: LiveTextInputProps): any {
           confirmLabel: t(`确定要清空全部 ${textHistory.length} 条历史输入吗？`, `Clear all ${textHistory.length} saved text entries?`),
           confirmAction: t('清空', 'Clear'),
           cancelLabel: t('取消', 'Cancel'),
-          onConfirm: () => {
-            setTextHistory([]);
-            setHistoryCursor(-1);
-            setHistoryOpen(false);
-            void rpc('history.clear').catch(() => {});
+          onConfirm: async () => {
+            try {
+              const value = await rpc('history.clear');
+              setTextHistory(Array.isArray(value?.items) ? value.items : []);
+              setHistoryCursor(-1);
+              setHistoryOpen(false);
+            } catch (error: any) {
+              notify(error?.message ?? String(error), 'err');
+            }
           },
         }, t('清空全部', 'Clear all')),
       ),
@@ -141,13 +159,15 @@ export function LiveTextInput(props: LiveTextInputProps): any {
           kind: 'danger',
           title: t('删除此条', 'Remove entry'),
           'aria-label': t(`删除 ${item}`, `Remove ${item}`),
-          onClick: () => {
+          onClick: async () => {
             const next = textHistory.filter((entry: string) => entry !== item);
-            setTextHistory(next);
-            if (next.length === 0) setHistoryOpen(false);
-            void rpc('history.remove', { text: item }).then((value: any) => {
-              if (Array.isArray(value?.items)) setTextHistory(value.items);
-            }).catch(() => {});
+            try {
+              const value = await rpc('history.remove', { text: item });
+              setTextHistory(Array.isArray(value?.items) ? value.items : next);
+              if (next.length === 0) setHistoryOpen(false);
+            } catch (error: any) {
+              notify(error?.message ?? String(error), 'err');
+            }
           },
         }, t('删除', 'Delete')),
       ))),

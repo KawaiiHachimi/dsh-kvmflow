@@ -277,10 +277,10 @@ export function LiveTab(shared: PanelContext & LiveTabBindings): any {
   const smart = useSmartSession({ shared, deviceId, smartSession });
   const { smartTarget, privateInput, unrecorded } = smart;
 
-  const send = useCallback(async (events: any[], label: string, quiet = false) => {
+  const send = useCallback(async (events: any[], label: string, quiet = false): Promise<boolean> => {
     if (deviceId === '') {
       shared.notify(t('请先选择设备。', 'Select a device first.'), 'warn');
-      return;
+      return false;
     }
     if (inputLocked) {
       if (smartLocked) {
@@ -295,15 +295,17 @@ export function LiveTab(shared: PanelContext & LiveTabBindings): any {
       } else {
         shared.notify(t('目标机当前由其他任务占用，输入暂不可用。', 'The target is busy with another task; input is unavailable.'), 'warn');
       }
-      return;
+      return false;
     }
     const done = beginInput();
     try {
       if (liveInput && !events.some(e => e[0] === 'text')) await sendLive!(events);
       else await rpc('screen.control', { deviceId, events, ...(smartHuman ? smartTarget : {}) });
       if (!quiet && !unrecorded) log('info', label);
+      return true;
     } catch (error: any) {
       shared.notify(error.message ?? String(error), 'err');
+      return false;
     } finally { done?.(); }
   }, [deviceId, rpc, log, shared, t, inputLocked, smartLocked, smartSession, cuaRunning, beginInput, liveInput, sendLive, smartHuman, smartTarget, unrecorded]);
 
@@ -338,7 +340,7 @@ export function LiveTab(shared: PanelContext & LiveTabBindings): any {
           textBar: deviceId === ''
             ? null
             : h(LiveTextInput, {
-              t, rpc, deviceId, keyboardLocked, privateInput, unrecorded, isNano, isGl,
+              t, rpc, notify: shared.notify, deviceId, keyboardLocked, privateInput, unrecorded, isNano, isGl,
               resetKey: `${deviceId}|${smartSession?.controlEpoch ?? ''}|${smartHuman ? 1 : 0}`,
               onSendText: input.sendTextValue,
             }),

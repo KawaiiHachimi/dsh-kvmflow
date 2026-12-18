@@ -18,6 +18,7 @@ export interface FlowDocumentOptions {
   rpc: FlowEditorProps['rpc'];
   t: Translate;
   workflowId: string;
+  remoteUpdatedAt?: number;
   notify: FlowEditorProps['notify'];
   onSaved: FlowEditorProps['onSaved'];
   onDirtyChange?: FlowEditorProps['onDirtyChange'];
@@ -43,10 +44,15 @@ export function useFlowDocument(options: FlowDocumentOptions) {
   }, []);
   const [saveError, setSaveError] = useState('');
   const [loadError, setLoadError] = useState('');
+  const [conflict, _setConflict] = useState(false);
+  const conflictRef = useRef(false);
+  const setConflict = useCallback((value: boolean): void => { conflictRef.current = value; _setConflict(value); }, []);
+  const [loadNonce, setLoadNonce] = useState(0);
   const [fixed, setFixed] = useState<FlowView['fixed']>();
   const history = useRef<{ past: Revision[]; future: Revision[] }>({ past: [], future: [] });
   const editSeq = useRef(0);
   const savedDoc = useRef<FlowDoc>();
+  const savedUpdatedAt = useRef<number>();
   const savedIssues = useRef<FlowIssue[]>([]);
   const writes = useRef<Promise<unknown>>(Promise.resolve());
   const enqueue = useCallback(<T,>(write: () => Promise<T>) => {
@@ -69,6 +75,7 @@ export function useFlowDocument(options: FlowDocumentOptions) {
   const applyView = useCallback((value: FlowView) => {
     setFixed(value.fixed);
     savedDoc.current = value.document;
+    savedUpdatedAt.current = value.document.updatedAt;
     savedIssues.current = value.issues ?? [];
     setDoc(value.document);
     setPositions(value.graph.layout.nodes ?? {});
@@ -76,6 +83,14 @@ export function useFlowDocument(options: FlowDocumentOptions) {
     setYaml(value.yaml);
     setYamlDraft(undefined);
   }, []);
+
+  const reload = useCallback(() => {
+    setConflict(false);
+    setYamlDraft(undefined);
+    setYamlOpen(false);
+    setLoadError('');
+    setLoadNonce(n => n + 1);
+  }, [setConflict]);
 
   // Load whenever the workflow changes; edits in flight for the old one are dropped.
   useEffect(() => {
@@ -89,6 +104,7 @@ export function useFlowDocument(options: FlowDocumentOptions) {
     setSaveState('saved');
     setIssues([]);
     setFixed(undefined);
+    setConflict(false);
     history.current = { past: [], future: [] };
     void rpc('flow.get', { id: workflowId }).then((value: FlowView) => {
       if (!live) return;
@@ -100,11 +116,23 @@ export function useFlowDocument(options: FlowDocumentOptions) {
       editSeq.current++;
       if (saveTimer.current !== undefined) clearTimeout(saveTimer.current);
     };
-  }, [workflowId, rpc, applyView, setSaveState]);
+  }, [workflowId, loadNonce, rpc, applyView, setSaveState, setConflict]);
+
+  // If another view changes the file while this one is clean, follow it. Any
+  // local edits stay in memory and will hit the version check instead of
+  // silently replacing the other session's copy.
+  useEffect(() => {
+    const known = savedUpdatedAt.current;
+    if (!doc || known === undefined || options.remoteUpdatedAt === undefined || saveState === 'saving') return;
+    if (options.remoteUpdatedAt <= known) return;
+    if (saveState !== 'saved' || yamlDirtyRef.current) setConflict(true);
+    else reload();
+  }, [options.remoteUpdatedAt, saveState, doc, reload, setConflict]);
 
   const persist = useCallback(async (): Promise<boolean> => {
     const current = latest.current;
     if (current.doc?.id !== workflowId) return false;
+    if (conflictRef.current) return false;
     const seq = editSeq.current;
     setSaveState('saving');
     try {
@@ -114,21 +142,30 @@ export function useFlowDocument(options: FlowDocumentOptions) {
           await rpc('flow.layout', { id: workflowId, layout });
           return;
         }
-        return rpc('flow.save', { id: workflowId, document: current.doc, layout });
+        return rpc('flow.save', { id: workflowId, document: current.doc, layout,
+          ...(savedUpdatedAt.current === undefined ? {} : { expectedUpdatedAt: savedUpdatedAt.current }) });
       });
       if (seq !== editSeq.current) return false;
       if (value) {
+        if (value.document.updatedAt > savedUpdatedAt.current!) savedUpdatedAt.current = value.document.updatedAt;
         savedDoc.current = current.doc;
         savedIssues.current = value.issues ?? [];
         setIssues(value.issues ?? []);
         setYaml(value.yaml);
       }
+      setConflict(false);
       setSaveState('saved');
       setSaveError('');
       options.onSaved();
       return true;
     } catch (error: any) {
       if (seq !== editSeq.current) return false;
+      if (error?.code === 'STALE_WORKFLOW') {
+        setConflict(true);
+        setSaveState('error');
+        setSaveError(error.message);
+        return false;
+      }
       const structural = issuesFromError(error);
       if (structural !== undefined) {
         setIssues(structural);
@@ -140,7 +177,7 @@ export function useFlowDocument(options: FlowDocumentOptions) {
       }
       return false;
     }
-  }, [rpc, workflowId, options.onSaved, t, enqueue, setSaveState]);
+  }, [rpc, workflowId, options.onSaved, t, enqueue, setSaveState, setConflict]);
 
   const flush = useCallback(async (): Promise<boolean> => {
     if (saveTimer.current !== undefined) {
@@ -205,6 +242,10 @@ export function useFlowDocument(options: FlowDocumentOptions) {
     }
     const current = latest.current.doc;
     if (current === undefined) return;
+    if (conflictRef.current) {
+      notify(t('工作流已在其他位置更新，请先加载最新版本。', 'The workflow changed elsewhere. Reload it first.'), 'warn');
+      return;
+    }
     const seq = editSeq.current;
     const request = ++layoutRequest.current;
     try {
@@ -232,21 +273,29 @@ export function useFlowDocument(options: FlowDocumentOptions) {
     try {
       clearTimeout(saveTimer.current);
       const revision = ++editSeq.current;
-      const value: FlowView = await enqueue(() => rpc('flow.save', { id: workflowId, yaml: yamlDraft }));
+      const value: FlowView = await enqueue(() => rpc('flow.save', { id: workflowId, yaml: yamlDraft,
+        ...(savedUpdatedAt.current === undefined ? {} : { expectedUpdatedAt: savedUpdatedAt.current }) }));
       if (editSeq.current !== revision) return;
       checkpoint();
       applyView(value);
+      setConflict(false);
       setSaveState('saved');
       setSaveError('');
       options.onSaved();
       notify(t('已从 YAML 更新工作流。', 'Workflow updated from YAML.'), 'ok');
     } catch (error: any) {
+      if (error?.code === 'STALE_WORKFLOW') {
+        setConflict(true);
+        setSaveState('error');
+        setSaveError(error.message);
+        return;
+      }
       const structural = issuesFromError(error);
       if (structural !== undefined) setIssues(structural);
       setSaveState(structural !== undefined ? 'invalid' : 'error');
       setSaveError(error?.message ?? String(error));
     }
-  }, [applyView, checkpoint, notify, options.onSaved, rpc, setSaveState, t, workflowId, yamlDraft]);
+  }, [applyView, checkpoint, notify, options.onSaved, rpc, setSaveState, setConflict, t, workflowId, yamlDraft]);
 
   const discardYaml = useCallback(() => {
     // A pending YAML save must not apply after the user discarded the draft.
@@ -322,11 +371,11 @@ export function useFlowDocument(options: FlowDocumentOptions) {
     notify(t(`已导出 ${suggestedName}`, `Exported ${suggestedName}`), 'ok');
   }, [fixed, flush, notify, rpc, t, workflowId, yamlDirty, yamlDraft]);
 
-  const dirty = saveState !== 'saved' || yamlDirty;
+    const dirty = saveState !== 'saved' || yamlDirty || conflict;
   useEffect(() => { options.onDirtyChange?.(dirty); }, [dirty, options.onDirtyChange]);
 
   return {
-    doc, positions, issues, yaml, yamlDraft, setYamlDraft, yamlOpen, setYamlOpen,
+    doc, positions, issues, yaml, yamlDraft, setYamlDraft, yamlOpen, setYamlOpen, conflict, reload,
     saveState, saveError, loadError, fixed, yamlDirty, dirty, latest, editSeq,
     canUndo: history.current.past.length > 0, canRedo: history.current.future.length > 0,
     publishView: applyView, persist, flush, scheduleSave, edit, moveNodes, undo,

@@ -193,14 +193,25 @@ test('44-step preflight finds missing before frames and a manual scroll offline 
   state.calls = 0; state.maxActive = 0;
   const resumed = await rpc('record.draft', { id: fixture.id, retryStepId: fixture.stepIds[4] });
   assert.equal(resumed.ok, true, JSON.stringify(resumed.error));
-  assert.ok(resumed.value.id, 'all resolved steps now compile through shared workflow_generate');
+  assert.equal(resumed.value.id, undefined);
+  assert.equal(resumed.value.summary.items.filter(item=>item.status==='pending').length,2,'other pending steps stay pending');
+  for (const index of [15,20]) {
+    const retried = await rpc('record.draft', { id: fixture.id, retryStepId: fixture.stepIds[index] });
+    assert.equal(retried.ok, true, JSON.stringify(retried.error));
+    assert.equal(retried.value.summary.items.find(item=>item.stepId===fixture.stepIds[index]).status,'ready');
+  }
+  state.calls = 0;
+  const final = await rpc('record.draft', { id: fixture.id });
+  assert.equal(final.ok, true, JSON.stringify(final.error));
+  const compiled = final.value;
+  assert.ok(compiled.id, 'all resolved steps now compile through shared workflow_generate: '+JSON.stringify(compiled.summary));
   assert.equal(state.calls, 0, 'independent click neighbours do not consume supplemented fields');
   assert.ok(state.maxActive <= 3);
-  assert.equal(resumed.value.summary.reused, 41);
-  assert.equal(resumed.value.summary.phase, 'ready');
-  assert.equal(resumed.value.summary.items.filter(item => item.status === 'ready').length, 44);
-  assert.equal((await store.listWorkflows()).length, 1);
-  const doc = await store.loadFlow(resumed.value.id);
+  assert.equal(compiled.summary.reused, 44);
+  assert.equal(compiled.summary.phase, 'ready');
+  assert.equal(compiled.summary.items.filter(item => item.status === 'ready').length, 44);
+  assert.equal((await store.listWorkflows()).length, 2, 'individual successful drafts and the cached final compile each persist their result');
+  const doc = await store.loadFlow(compiled.id);
   const scrollNode = Object.values(doc.nodes).find(node => node.type === 'scroll');
   assert.equal(scrollNode.config.area, 'Fixture results list');
   assert.equal(scrollNode.config.until, 'Row 21 visible');
@@ -209,14 +220,55 @@ test('44-step preflight finds missing before frames and a manual scroll offline 
   assert.equal(scrollNode.verify.mode, 'none');
 
   // Re-reviewing the very same step content changes timestamps, not hashes.
-  await rpc('record.review', { id: fixture.id, ids: fixture.stepIds });
+  // The existing generated draft did not change; a later review is a distinct
+  // source snapshot and must not reuse a projection tied to a stale timestamp.
+  const reviewedAgain = await rpc('record.review', { id: fixture.id, ids: fixture.stepIds });
+  assert.equal(reviewedAgain.ok, true, JSON.stringify(reviewedAgain.error));
+  const afterReview = await rpc('record.draftStatus', { id: fixture.id });
+  assert.equal(afterReview.value.reason, 'NO_DRAFT');
   state.calls = 0;
   const again = await rpc('record.draft', { id: fixture.id });
   assert.equal(again.ok, true, JSON.stringify(again.error));
   assert.ok(again.value.id);
   assert.equal(state.calls, 0, 'step content fingerprints survive review timestamps');
   assert.equal(again.value.summary.reused, 44);
-  assert.equal((await store.listWorkflows()).length, 2);
+  assert.equal((await store.listWorkflows()).length, 3, 're-generating after review adds a new workflow without re-running model calls');
+});
+
+test('editing narration invalidates status and a cancelled work item can be retried alone',async t=>{
+  const {store,services,rpc}=await setup(t);
+  const {id,stepIds}=await seedRecording(store,'draft-stale',{count:2});
+  const state=scriptedTargets(services);
+  const gate=Promise.withResolvers(), started=Promise.withResolvers();
+  const original=services.llm.stream;
+  let first=true;
+  services.llm.stream=async function*(...args){
+    if(first){first=false;started.resolve();await gate.promise;return;}
+    yield* original.apply(this,args);
+  };
+  const running=rpc('record.draft',{id});
+  await started.promise;
+  const cancelled=await rpc('record.cancelDraft',{id});
+  assert.equal(cancelled.value.items.some(i=>i.reason==='CANCELLED'),true);
+  gate.resolve();
+  await running;
+  state.calls=0;
+  const only=await rpc('record.draft',{id,retryStepId:stepIds[0]});
+  assert.equal(state.calls,1,'retrying one item cannot start other pending calls');
+  assert.equal(only.value.id,undefined);
+  const before=await rpc('record.draftStatus',{id});
+  assert.equal(before.value.reason,'NEEDS_REVIEW');
+  const saved=await store.getRecording(id);
+  const previousUpdatedAt=saved.updatedAt;
+  const updated=await rpc('record.updateStep',{id,recordingId:id,stepId:stepIds[0],name:saved.steps[0].name,description:'Changed from screen'});
+  assert.equal(updated.ok,true,JSON.stringify(updated.error));
+  const stale=await rpc('record.draftStatus',{id});
+  assert.equal(stale.value.reason,'NO_DRAFT');
+  assert.equal(stale.value.workflowId,undefined);
+  const renamed=await rpc('record.get',{id});
+  assert.equal(renamed.value.candidates[0].description,'Changed from screen');
+  assert.equal(renamed.value.recording.review.ids[0],stepIds[0],'narration edit keeps reviewed range ids');
+  assert.notEqual((await store.getRecording(id)).updatedAt,previousUpdatedAt,'saved narration has a new timestamp');
 });
 
 test('cancelDraft aborts in-flight model calls and a later draft resumes from the persisted progress', async t => {
@@ -265,7 +317,7 @@ test('cancelDraft aborts in-flight model calls and a later draft resumes from th
   state.calls = 0;
   const retried = await rpc('record.draft', { id: fixture.id, retryStepId: fixture.stepIds[0] });
   assert.equal(retried.ok, true, JSON.stringify(retried.error));
-  assert.ok(retried.value.id);
+  assert.ok(retried.value.id, JSON.stringify(retried.value.summary));
   assert.equal(state.calls, 1, 'one explicit retry recomputes only the requested step');
   assert.equal(retried.value.summary.reused, 1, 'the other step is reused from the persistent cache');
 

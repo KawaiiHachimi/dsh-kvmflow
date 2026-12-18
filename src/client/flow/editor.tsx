@@ -59,12 +59,13 @@ function EditorInner(props: FlowEditorProps): ReactNode {
 
   const flow = useFlowDocument({
     rpc, t, workflowId, notify,
+    remoteUpdatedAt: props.remoteUpdatedAt,
     onSaved: props.onSaved,
     onDirtyChange: props.onDirtyChange,
     onLoaded,
     onAutoLayout: () => setFitToken(token => token + 1),
   });
-  const { doc, positions, issues, yaml, yamlDraft, setYamlDraft, yamlOpen, setYamlOpen, saveState, saveError, loadError, fixed, yamlDirty, latest, editSeq, canUndo, canRedo, edit, moveNodes, undo, flush, applyYaml, discardYaml, openYaml, autoLayout, exportYaml } = flow;
+  const { doc, positions, issues, yaml, yamlDraft, setYamlDraft, yamlOpen, setYamlOpen, saveState, saveError, loadError, fixed, yamlDirty, conflict, reload, latest, editSeq, canUndo, canRedo, edit, moveNodes, undo, flush, applyYaml, discardYaml, openYaml, autoLayout, exportYaml } = flow;
   const allowAutoHot = doc !== undefined && fixed === undefined
     && !Object.values(doc.inputs ?? {}).some(spec => spec.type === 'secret')
     && !Object.values(doc.nodes).some(node => node.type === 'subflow');
@@ -250,6 +251,11 @@ function EditorInner(props: FlowEditorProps): ReactNode {
       />
 
       {yamlMessage !== '' ? <div className="kf-banner warn" role="alert">{yamlMessage}</div> : null}
+      {conflict ? <div className="kf-banner err kf-conflict" role="alert">
+        <span>{t('工作流已在其他位置更新，当前修改没有覆盖服务器版本。','This workflow changed elsewhere; your edits did not overwrite it.')}</span>
+        <button type="button" className="kf-btn" onClick={reload}>{t('加载最新版本','Reload latest')}</button>
+        <span className="kf-hint">{t('加载会丢弃当前尚未保存的修改。','Reloading discards unsaved local edits.')}</span>
+      </div> : saveState==='error' && saveError!=='' ? <div className="kf-banner err" role="alert">{saveError}</div> : null}
 
       {run.showRunForm ? (
         <RunForm

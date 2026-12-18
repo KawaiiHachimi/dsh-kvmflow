@@ -13,7 +13,7 @@ export interface LiveInputOptions {
   deviceId: string;
   screenRef: RefObject<HTMLDivElement>;
   rpc: LiveContext['rpc'];
-  send: (events: any[], label: string, quiet?: boolean) => Promise<void>;
+  send: (events: any[], label: string, quiet?: boolean) => Promise<boolean | void>;
   /** Whether the Linkr DataChannel carries keyboard and pointer input. */
   liveInput: boolean;
   relative: boolean;
@@ -44,7 +44,8 @@ export function useLiveInput(options: LiveInputOptions): any {
   useEffect(() => {
     setPressed({});
   }, [resetKey]);
-  const relativeMouse = useRelativeMouse(screenRef, relative && !pointerLocked && activeTab && previewActive, send);
+  const relativeMouse = useRelativeMouse(screenRef, relative && !pointerLocked && activeTab && previewActive,
+    async (...args) => { await send(...args); });
 
   // Measure the rendered image, never the padded/bordered wrapper, and then
   // convert the image point into the target's absolute HID space.
@@ -255,12 +256,11 @@ export function useLiveInput(options: LiveInputOptions): any {
     for (const key of [...keys].reverse()) events.push(['keyboard', key, false]);
     void send(events, `shortcut ${keys.join('+')}`);
   };
-  const sendTextValue = (raw: string): void => {
-    if (keyboardLocked) return;
-    if (raw === '') return;
+  const sendTextValue = async (raw: string): Promise<boolean> => {
+    if (keyboardLocked || raw === '') return false;
     const events: any[] = [];
     for (let index = 0; index < raw.length; index += 120) events.push(['text', raw.slice(index, index + 120)]);
-    void send(events, `text ${Math.min(raw.length, 60)}${raw.length > 60 ? '…' : ''}`);
+    return (await send(events, `text ${Math.min(raw.length, 60)}${raw.length > 60 ? '…' : ''}`)) === true;
   };
 
   return {

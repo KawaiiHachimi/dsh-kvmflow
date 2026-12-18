@@ -7,7 +7,7 @@ import { reviewConfirmedSteps } from './review.js';
 import { StoreError } from './store.js';
 import { targetToFrame } from './view.js';
 import { recordedValueKey } from './draft-rules.js';
-import { assertReviewCurrent, draftStateSignature, DRAFT_REASONS, firstItemReason, isCacheableResult, markDraftCancelled, meaningfulText, prepareItems, preflightProgress, refreshDraftCounts, stepFingerprint, suggestionText, } from './draft-progress.js';
+import { assertReviewCurrent, draftStateSignature, DRAFT_REASONS, firstItemReason, isCacheableResult, recordingDraftSourceKey, markDraftCancelled, meaningfulText, prepareItems, preflightProgress, refreshDraftCounts, stepFingerprint, suggestionText, } from './draft-progress.js';
 import { forAuthoring } from './review.js';
 export function cloneProgress(progress) {
     return {
@@ -186,6 +186,7 @@ export async function executeDraft(host, id, mode, automatic, retryStepId) {
                 run.progress.elapsedMs = run.elapsedMs;
                 const state = {
                     version: 1,
+                    sourceRevision: recordingDraftSourceKey(source),
                     revision: run.revision + 1,
                     reviewAt: rec.review.at,
                     reviewIds: [...rec.review.ids],
@@ -340,16 +341,10 @@ export async function executeDraft(host, id, mode, automatic, retryStepId) {
             }
             throw new StoreError('NEEDS_REVIEW', '复杂步骤请使用会话生成 / Use session drafting for complex steps.');
         };
-        const queue = reviewed.map((_, index) => index).filter(index => {
-            if (items[index].status === 'ready' || analysis[index].reason)
-                return false;
-            if (!retryStepId || reviewed[index].id === retryStepId)
-                return true;
-            // A single-step retry must not also restart other pending model calls.
-            const check = analysis[index];
-            return !check.transition && (check.kind === 'scroll' || (!!check.expect &&
-                (check.kind !== 'click' || !!(items[index].target && items[index].context))));
-        });
+        const retryAt = retryStepId === undefined ? undefined : reviewed.findIndex(step => step.id === retryStepId);
+        const queue = retryAt !== undefined
+            ? (items[retryAt].status === 'ready' || analysis[retryAt].reason ? [] : [retryAt])
+            : reviewed.map((_, index) => index).filter(index => items[index].status !== 'ready' && !analysis[index].reason);
         let cursor = 0;
         const processStep = async (index) => {
             const step = reviewed[index];
@@ -526,7 +521,9 @@ export async function executeDraft(host, id, mode, automatic, retryStepId) {
         delete progress.reason;
         await run.persist('final').catch(() => undefined);
         const saved = await store.getRecording(id);
-        await store.saveRecording({ ...saved, draft: cloneProgress(progress) });
+        // Attaching generated progress is not a source change; retain the timestamp
+        // that the draft's sourceUpdatedAt was recorded against.
+        await store.saveRecording({ ...saved, draft: cloneProgress(progress) }, { keepTimestamp: true });
         return { ...compiled, summary: cloneProgress(progress) };
     }
     catch (error) {

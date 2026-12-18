@@ -117,7 +117,11 @@ export function NodeInspector(props: NodeInspectorProps): ReactNode {
       ) : null}
       <Section title={t('标识、重试与上限', 'Identifier, retries and limits')} open={node.retry.times > 0 || node.maxVisits !== 100}>
         <Row label="ID" help={t('字母开头，可含数字、- 和 _；被表达式 nodes.<id> 引用。', 'Starts with a letter; letters, digits, - and _. Referenced as nodes.<id>.')}>
-          <Text mono value={nodeId} onCommit={to => { if (NAME_PATTERN.test(to) && !Object.hasOwn(doc.nodes, to)) props.onRename(to); }} />
+          <Text mono value={nodeId} onCommit={to => {
+            if (to === nodeId) return;
+            if (!NAME_PATTERN.test(to) || Object.hasOwn(doc.nodes,to)) return false;
+            props.onRename(to);
+          }} />
         </Row>
         <div className="kf-grid2">
           <Row label={t('失败重试次数', 'Retries')}><NumberInput value={node.retry.times} onCommit={times => props.onChange({ ...node, retry: { ...node.retry, times: Math.max(0, Math.floor(Number(times ?? 0))) } })} /></Row>

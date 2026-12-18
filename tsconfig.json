@@ -23,6 +23,7 @@
     ]
   },
   "include": [
-    "src/host/**/*.ts"
+    "src/host/**/*.ts",
+    "src/shared/**/*.ts"
   ]
 }

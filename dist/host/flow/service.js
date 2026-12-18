@@ -167,14 +167,18 @@ export class FlowService {
             throw new FlowInvalidError(result.issues);
         const document = result.document;
         document.id = id;
+        let previous;
         try {
-            const previous = await this.store.loadFlow(id);
+            previous = await this.store.loadFlow(id);
+        }
+        catch { /* new workflow */ }
+        if (input.expectedUpdatedAt !== undefined && previous?.updatedAt !== input.expectedUpdatedAt) {
+            throw new StoreError('STALE_WORKFLOW', '工作流已被其他位置修改，请加载最新版本。 / Workflow changed elsewhere; reload before saving.');
+        }
+        if (previous !== undefined) {
             document.createdAt = previous.createdAt;
             if (document.sourceRecording === undefined && previous.sourceRecording !== undefined)
                 document.sourceRecording = previous.sourceRecording;
-        }
-        catch {
-            // A new workflow keeps the creation time normalization assigned.
         }
         const path = await this.store.saveFlow(document);
         if (input.layout !== undefined)

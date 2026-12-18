@@ -91,8 +91,11 @@ export function RecorderTab(shared: PanelContext): any {
   // Prefer the live root snapshot; never let an older local response mask it.
   const status = selectionDirty ? undefined
     : (liveStatus ?? fallbackStatus ?? usableDraft(selected?.draft));
+  const working = arranging(status) || draftRunning || preflightRunning;
+  const lockSelection = working || cancelling;
 
   useEffect(() => {
+    if (lockSelection) return;
     if (shared.recordDraft.reviewId) {
       setSelectedId(shared.recordDraft.reviewId);
       shared.setRecordDraft((draft: any) => ({ ...draft, reviewId: '' }));
@@ -101,7 +104,7 @@ export function RecorderTab(shared: PanelContext): any {
     } else if (selectedId === '' && recordings.length > 0) {
       setSelectedId(recordings[0].id);
     }
-  }, [active?.id, recordings.length]);
+  }, [active?.id, recordings.length, lockSelection]);
   useEffect(() => {
     if (selectedId === '' || active?.id === selectedId) return;
     if (recordings.some((recording: any) => recording.id === selectedId)) return;
@@ -158,7 +161,6 @@ export function RecorderTab(shared: PanelContext): any {
     void fetchDraftStatus(selectedId);
   }, [selectedId, liveStatus?.phase, liveStatus?.updatedAt, fetchDraftStatus]);
 
-  const working = arranging(status) || draftRunning;
   const mutateLocked = loading || working || preflightRunning || busy !== '';
   const openWorkflow = (id: string | undefined): void => {
     if (typeof id !== 'string' || id === '') return;
@@ -174,6 +176,9 @@ export function RecorderTab(shared: PanelContext): any {
       description: mark.description,
     });
     if (value === undefined) return false;
+    // Host invalidates progress tied to the old recording timestamp. Drop any
+    // local saved response before showing the refreshed state.
+    setFetchedStatus(undefined);
     await load(selectedId, true);
     await refresh();
     return true;
@@ -373,10 +378,11 @@ export function RecorderTab(shared: PanelContext): any {
                 : filteredRecordings.map((recording: any) => h('div', {
                   key: recording.id,
                   role: 'button',
+                  'aria-disabled': lockSelection || undefined,
                   tabIndex: 0,
                   className: cn('kvmflow-rec-list-item', recording.id === selectedId ? 'selected' : ''),
-                  onClick: () => setSelectedId(recording.id),
-                  onKeyDown: (event: any) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedId(recording.id); } },
+                  onClick: () => { if (!lockSelection) setSelectedId(recording.id); },
+                  onKeyDown: (event: any) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); if (!lockSelection) setSelectedId(recording.id); } },
                 },
                   h('div', { className: 'kvmflow-rec-list-main' },
                     h('div', { className: 'kvmflow-rec-list-name' }, recording.name),

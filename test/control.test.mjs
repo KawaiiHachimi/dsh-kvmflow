@@ -846,6 +846,7 @@ test('in-panel manual draft describes one reviewed click from its before frame a
   await rpc('record.review',{id,ids:[candidates[0].id]});
   const draft=await rpc('record.draft',{id});
   assert.ok(draft.ok, JSON.stringify(draft.error));
+  assert.ok(draft.value.id, JSON.stringify(draft.value));
   const doc=await store.loadFlow(draft.value.id);
   const first=doc.nodes[doc.start];
   assert.equal(first.type,'click');
@@ -1102,6 +1103,7 @@ test('a panel draft uses the observed foreground state, not the predicted later 
   await f.rpc('record.review',{id:f.id,ids:candidates.map(c=>c.id)});
   const draft=await f.rpc('record.draft',{id:f.id});
   assert.ok(draft.ok,JSON.stringify(draft.error));
+  assert.ok(draft.value.id,JSON.stringify(draft.value));
   const doc=await f.store.loadFlow(draft.value.id);
   assert.equal(doc.nodes.step1.verify.prompt,rec.steps[0].observed.text);
   assert.equal(doc.nodes.step2.verify.prompt,'Editor is visible');

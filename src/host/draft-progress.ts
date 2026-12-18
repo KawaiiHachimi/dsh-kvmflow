@@ -40,6 +40,8 @@ export interface PersistedStepCache {
 
 export interface PersistedDraftState {
   version: 1;
+  /** Hash of evidence and narration, excluding volatile review timestamps. */
+  sourceRevision?: string;
   revision: number;
   reviewAt: number;
   reviewIds: string[];
@@ -93,6 +95,7 @@ export function parsePersistedDraft(text: string | undefined): PersistedDraftSta
     }
     return {
       version: 1,
+      ...(typeof raw.sourceRevision === 'string' ? { sourceRevision: raw.sourceRevision } : {}),
       revision: Math.max(0, Math.floor(raw.revision)),
       reviewAt: raw.reviewAt,
       reviewIds: raw.reviewIds.filter((id): id is string => typeof id === 'string'),
@@ -525,7 +528,10 @@ export function refreshDraftCounts(progress: DraftProgress, items: DraftItem[] =
 /** Move an in-flight draft to the stable cancelled state. Running items become
  * pending so a restart never resumes or displays a phantom worker. */
 export function markDraftCancelled(progress: DraftProgress, items: DraftItem[] = progress.items ?? []): DraftProgress {
-  for (const item of items) if (item.status === 'running') item.status = 'pending';
+  for (const item of items) if (item.status !== 'ready') {
+    if (item.status === 'running') item.status = 'pending';
+    if (!item.reason) item.reason = 'CANCELLED';
+  }
   progress.items = items;
   progress.phase = 'review';
   progress.reason = 'CANCELLED';
@@ -533,6 +539,17 @@ export function markDraftCancelled(progress: DraftProgress, items: DraftItem[] =
   progress.completed = items.filter(item => item.status === 'ready').length;
   progress.pending = items.filter(item => item.reason !== undefined || item.status !== 'ready').length;
   return progress;
+}
+
+export function recordingDraftSourceKey(recording: RecordingRecord): string {
+  return sha256(Buffer.from(stableStringify({
+    status: recording.status,
+    reviewRequired: recording.reviewRequired ?? false,
+    events: recording.events,
+    steps: recording.steps,
+    stepAnnotations: recording.stepAnnotations ?? {},
+    ai: recording.ai ?? null,
+  })));
 }
 
 function stableStringify(value: unknown): string {
@@ -553,6 +570,7 @@ function stableStringify(value: unknown): string {
 export function draftStateSignature(state: PersistedDraftState): string {
   return stableStringify({
     version: state.version,
+    sourceRevision: state.sourceRevision,
     reviewAt: state.reviewAt,
     reviewIds: state.reviewIds,
     automatic: state.automatic,

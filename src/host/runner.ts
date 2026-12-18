@@ -181,14 +181,10 @@ export class Runner {
   async latestRun(): Promise<RunRecord | undefined> {
     const active = this.activeRun();
     if (active !== undefined) return active;
-    if (this.lastRunId !== undefined) {
-      try {
-        return await this.store.getRun(this.lastRunId);
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
+    try {
+      const id = this.lastRunId ?? (await this.store.listRunSummaries(1))[0]?.id;
+      return id === undefined ? undefined : await this.store.getRun(id);
+    } catch { return undefined; }
   }
 
   /**

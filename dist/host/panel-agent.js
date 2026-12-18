@@ -10,7 +10,7 @@ import { captureFrame, observe, waitLocally } from './observation.js';
 import { forAuthoring } from './review.js';
 import { StoreError } from './store.js';
 import { clean, decisionTool, distinctConfirmation, inputPlan, parsePanelPlan, plannerPolicy } from './panel-plan.js';
-import { ACTIVE_DRAFT_PHASES, assertReviewCurrent, cleanSupplementPatch, draftStateSignature, markDraftCancelled, NO_DRAFT, parsePersistedDraft, preflightProgress, prepareItems, } from './draft-progress.js';
+import { ACTIVE_DRAFT_PHASES, assertReviewCurrent, cleanSupplementPatch, draftStateSignature, markDraftCancelled, recordingDraftSourceKey, NO_DRAFT, parsePersistedDraft, preflightProgress, prepareItems, } from './draft-progress.js';
 import { reviewSelectionMatches } from './draft-rules.js';
 import { cloneProgress, executeDraft } from './draft-run.js';
 function failureReason(stage) {
@@ -47,7 +47,22 @@ export class PanelAgent {
     invalidateDraft(id) { this.drafts.delete(id); }
     async readPersisted(id) {
         const text = await this.deps.store.readDraftText(id).catch(() => undefined);
-        return parsePersistedDraft(text);
+        const persisted = parsePersistedDraft(text);
+        if (!persisted)
+            return undefined;
+        const latest = await this.deps.store.getRecording(id);
+        if (latest.status !== 'stopped')
+            return undefined;
+        const sourceRevision = recordingDraftSourceKey(latest);
+        if (persisted.sourceRevision === undefined) {
+            // Legacy v1 progress has no content version. Adopt it once under the
+            // current source, then future narration edits can invalidate it.
+            persisted.sourceRevision = sourceRevision;
+            await this.deps.store.writeDraftText(id, JSON.stringify(persisted)).catch(() => undefined);
+        }
+        else if (persisted.sourceRevision !== sourceRevision)
+            return undefined;
+        return persisted;
     }
     async draftStatusOf(id) {
         const current = this.drafts.get(id);
@@ -93,6 +108,7 @@ export class PanelAgent {
         await assertReviewCurrent(this.deps.store, id, rec, source.updatedAt, false);
         const state = {
             version: 1,
+            sourceRevision: recordingDraftSourceKey(source),
             revision: (persisted?.revision ?? 0) + 1,
             reviewAt: rec.review.at,
             reviewIds: [...rec.review.ids],

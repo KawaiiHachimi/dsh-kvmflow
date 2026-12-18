@@ -1,7 +1,7 @@
 /** Workflow-level settings shown when no step is selected. */
 import type { ReactNode } from 'react';
 import { JsonEditor, MapEditor, NumberInput, Row, Section, Text } from './inspector-fields';
-import { visionModelName } from './model';
+import { renameInput, visionModelName } from './model';
 import type { AvailableModel, FlowDoc, FlowInputSpec, FlowIssue, Translate } from './types';
 
 function WorkflowModel(props: {
@@ -69,7 +69,6 @@ export function DocumentInspector(props: {
   onSelectNode: (id: string) => void;
 }): ReactNode {
   const { doc, t } = props;
-  const setInputs = (inputs: Record<string, FlowInputSpec>): void => props.onChange({ ...doc, inputs });
   const docIssues = props.issues;
   return (
     <div className="kf-inspector-body">
@@ -100,7 +99,15 @@ export function DocumentInspector(props: {
           keyIsPort
           t={t}
           value={doc.inputs ?? {}}
-          onChange={inputs => setInputs(inputs as Record<string, FlowInputSpec>)}
+          onChange={inputs => {
+            const next = inputs as Record<string, FlowInputSpec>;
+            const before = Object.keys(doc.inputs ?? {});
+            const after = Object.keys(next);
+            const removed = before.filter(key => !Object.hasOwn(next, key));
+            const added = after.filter(key => !Object.hasOwn(doc.inputs ?? {}, key));
+            props.onChange(removed.length === 1 && added.length === 1
+              ? renameInput(doc, removed[0], added[0]) : { ...doc, inputs: next });
+          }}
           makeValue={() => ({ type: 'string', required: true })}
           renderValue={(spec: FlowInputSpec, update) => {
             const setDefault = (value: unknown): void => {

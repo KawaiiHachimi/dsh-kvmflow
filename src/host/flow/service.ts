@@ -169,19 +169,21 @@ export class FlowService {
    * @param input - source, target id, optional layout, and whether analysis errors block the save.
    * @returns the saved view.
    */
-  async save(input: { id?: string; yaml?: string; document?: unknown; layout?: FlowLayout; strict?: boolean }): Promise<FlowView> {
+  async save(input: { id?: string; yaml?: string; document?: unknown; layout?: FlowLayout; strict?: boolean; expectedUpdatedAt?: number }): Promise<FlowView> {
     const id = input.id ?? newWorkflowId();
     const result = this.check({ ...(input.yaml === undefined ? {} : { yaml: input.yaml }), ...(input.document === undefined ? {} : { document: input.document }), id });
     if (result.document === undefined) throw new FlowInvalidError(result.issues);
     if (input.strict === true && hasErrors(result.issues)) throw new FlowInvalidError(result.issues);
     const document = result.document;
     document.id = id;
-    try {
-      const previous = await this.store.loadFlow(id);
+    let previous: FlowDocument | undefined;
+    try { previous = await this.store.loadFlow(id); } catch { /* new workflow */ }
+    if (input.expectedUpdatedAt !== undefined && previous?.updatedAt !== input.expectedUpdatedAt) {
+      throw new StoreError('STALE_WORKFLOW', '工作流已被其他位置修改，请加载最新版本。 / Workflow changed elsewhere; reload before saving.');
+    }
+    if (previous !== undefined) {
       document.createdAt = previous.createdAt;
       if (document.sourceRecording === undefined && previous.sourceRecording !== undefined) document.sourceRecording = previous.sourceRecording;
-    } catch {
-      // A new workflow keeps the creation time normalization assigned.
     }
     const path = await this.store.saveFlow(document);
     if (input.layout !== undefined) await this.writeLayout(document, input.layout);

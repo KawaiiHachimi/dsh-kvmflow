@@ -307,6 +307,7 @@ export function WorkflowsTab(shared: PanelContext) {
           rpc,
           t,
           workflowId: selectedId,
+          remoteUpdatedAt: workflows.find((entry:any)=>entry.id===selectedId)?.updatedAt,
           workflows: workflows.filter((entry: any) => !entry.error && !entry.fixed).map((entry: any) => ({ id: entry.id, name: entry.name })),
           deviceId: shared.deviceId,
           run: activeRun?.workflowId === selectedId ? activeRun : undefined,

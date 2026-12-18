@@ -16,6 +16,9 @@ export function keySteps(recording: RecordingRecord): RecordingStepRecord[] {
   const flush = () => {
     if (current && meaningful) {
       current.id = 'range-' + current.startSeq + '-' + current.endSeq;
+      const annotation = recording.stepAnnotations?.[current.id];
+      if (annotation?.name !== undefined) current.name = annotation.name;
+      if (annotation?.description !== undefined) current.description = annotation.description;
       if (mark?.startSeq !== current.startSeq || mark?.endSeq !== current.endSeq) delete current.semantic;
       if (mark?.endSeq === current.endSeq && mark.after) current.after = mark.after;
       if (mark?.endSeq === current.endSeq && mark.startSeq === current.startSeq && mark.observed) {
@@ -59,6 +62,26 @@ export function keySteps(recording: RecordingRecord): RecordingStepRecord[] {
   }
   flush();
   return steps;
+}
+
+/** Edit a narration candidate after recording stopped, without inventing a
+ * split in the evidence ranges or altering reviewed IDs. */
+export function updateKeyStep(recording: RecordingRecord, stepId: string, patch: { name?: string; description?: string }): RecordingStepRecord {
+  if (recording.status !== 'stopped') throw new StoreError('RECORDING_ACTIVE', 'Stop recording before editing reviewed steps.');
+  const candidate = keySteps(recording).find(step => step.id === stepId);
+  if (candidate) {
+    const previous = recording.stepAnnotations?.[stepId] ?? {};
+    const annotation = { ...previous };
+    if (typeof patch.name === 'string' && patch.name.trim() !== '') annotation.name = patch.name.trim();
+    if (typeof patch.description === 'string') annotation.description = patch.description;
+    recording.stepAnnotations = { ...recording.stepAnnotations, [stepId]: annotation };
+    return { ...candidate, ...annotation };
+  }
+  const mark = recording.steps.find(step => step.id === stepId);
+  if (!mark) throw new StoreError('STEP_NOT_FOUND', `step ${JSON.stringify(stepId)} not found`);
+  if (typeof patch.name === 'string' && patch.name.trim() !== '') mark.name = patch.name.trim();
+  if (typeof patch.description === 'string') mark.description = patch.description;
+  return mark;
 }
 
 export function review(recording: RecordingRecord, ids: unknown): RecordingRecord {

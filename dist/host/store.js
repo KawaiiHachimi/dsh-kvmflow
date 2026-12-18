@@ -577,8 +577,9 @@ export class Store {
         records.sort((a, b) => b.updatedAt - a.updatedAt);
         return records;
     }
-    async saveRecording(recording) {
-        recording.updatedAt = Date.now();
+    async saveRecording(recording, options = {}) {
+        if (options.keepTimestamp !== true)
+            recording.updatedAt = Math.max(Date.now(), recording.updatedAt + 1);
         const dir = this.recordingDir(recording.id);
         await mkdir(join(dir, 'shots'), { recursive: true, mode: 0o700 });
         const path = join(this.recordingsDir, `${recording.id}.json`);

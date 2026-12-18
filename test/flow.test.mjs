@@ -1018,3 +1018,43 @@ test('strict replay rejects automatic hot-repair authorization while assisted de
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('template rename only touches real references and stale workflow saves are rejected', async () => {
+  const { renameFlowReferences, hasIdentifierReference } = await import('../dist/shared/flow-refs.js');
+  const document = { inputs: { old: { type: 'string', description: 'old', default: '{{inputs.old}}' }, older: { type: 'string' } }, vars: { saved: '{{inputs.old}}' }, nodes: {
+    begin: { name: '{{nodes.begin.output}}', config: { text: '输入 {{ inputs.old }} / {{ inputs [ \'old\' ] }} / {{inputs.older}}', note: 'inputs.old is prose', literal: '{{nodes.begin.output}}' }, verify: { prompt: '描述包含 {{nodes.begin.output}} 和 {{nodes["begin"].output}}' } },
+  } };
+  const notInputs = renameFlowReferences(document, 'nodes', 'begin', 'start');
+  assert.equal(notInputs.nodes.begin.config.literal, '{{nodes.start.output}}');
+  assert.equal(notInputs.nodes.begin.verify.prompt, '描述包含 {{nodes.start.output}} 和 {{nodes.start.output}}');
+  assert.equal(notInputs.vars.saved, '{{inputs.old}}');
+  assert.equal(hasIdentifierReference(document, 'inputs', 'old'), true);
+  const renamed = renameFlowReferences(document, 'inputs', 'old', 'query');
+  assert.equal(renamed.vars.saved, '{{inputs.query}}');
+  assert.equal(renamed.nodes.begin.config.text, '输入 {{ inputs.query }} / {{ inputs.query }} / {{inputs.older}}');
+  assert.equal(renamed.nodes.begin.config.note, 'inputs.old is prose');
+  assert.equal(renamed.inputs.old.default, '{{inputs.old}}', 'literal defaults are not rewritten');
+  assert.equal(renamed.inputs.old.description, 'old');
+  assert.equal(renameFlowReferences({ text: 'ordinary text' }, 'inputs', 'old', 'query').text, 'ordinary text');
+
+  const dir = mkdtempSync(join(tmpdir(), 'kvmflow-version-'));
+  try {
+    const store = new Store({ dataDir: dir }); store.initSync();
+    const flows = new FlowService(store);
+    const initial = await flows.create({ name: 'Versioned' });
+    const id = initial.document.id;
+    const timestamp = initial.document.updatedAt;
+    const local = structuredClone(initial.document); local.name = 'Local edit';
+    const saved = await flows.save({ id, document: local, expectedUpdatedAt: timestamp });
+    assert.ok(saved.document.updatedAt > timestamp);
+    await assert.rejects(flows.save({ id, document: structuredClone(initial.document), expectedUpdatedAt: timestamp }),
+      error => error.code === 'STALE_WORKFLOW');
+    assert.equal((await flows.view(id)).document.name, 'Local edit', 'stale submit never overwrites the accepted edit');
+    const current = await flows.view(id);
+    const external = structuredClone(current.document); external.name = 'External edit';
+    await flows.save({ id, document: external, expectedUpdatedAt: current.document.updatedAt });
+    await assert.rejects(flows.save({ id, document: structuredClone(local), expectedUpdatedAt: saved.document.updatedAt }),
+      error => error.code === 'STALE_WORKFLOW');
+    assert.equal((await flows.view(id)).document.name, 'External edit');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

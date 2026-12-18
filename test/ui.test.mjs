@@ -74,6 +74,8 @@ let draftStates = {};
 let preflightResult;
 let cancelResult;
 let draftHandler;
+let screenControlFailure=false;
+let historyMutationFailure=false;
 async function handle(method, params) {
   calls.push([method, params]);
   switch (method) {
@@ -91,7 +93,7 @@ async function handle(method, params) {
     case 'record.review': return { recording: review(await store.getRecording(params.id), params.ids) };
     case 'flow.catalog': return { nodes: flows.catalog() };
     case 'flow.get': return flows.view(params.id);
-    case 'flow.save': return flows.save({ id: params.id, ...(params.yaml ? { yaml: params.yaml } : {}), ...(params.document ? { document: params.document } : {}), ...(params.layout ? { layout: params.layout } : {}) });
+    case 'flow.save': return flows.save({ id: params.id, ...(params.yaml ? { yaml: params.yaml } : {}), ...(params.document ? { document: params.document } : {}), ...(params.layout ? { layout: params.layout } : {}), ...(Number.isFinite(params.expectedUpdatedAt)?{expectedUpdatedAt:params.expectedUpdatedAt}:{}) });
     case 'settings.set': return { settings: await store.saveSettings(params.settings) };
     case 'flow.layout': return flows.saveLayout(params.id, params.layout);
     case 'flow.check': if (pendingLayout) await pendingLayout.promise; return flows.check(params);
@@ -124,10 +126,10 @@ async function handle(method, params) {
     case 'run.delete': recentRuns = recentRuns.filter(entry => entry.id !== params.id); return { removed: params.id };
     case 'run.clear': { const n = recentRuns.length; recentRuns = []; return { removed: n }; }
     case 'history.list': return { items: await store.readTextHistory(), path: store.textHistoryPath };
+    case 'screen.control': if(screenControlFailure) throw Error('input transport unavailable'); hidEvents.push(params.events); return { ok: true };
     case 'history.add': return { items: await store.addTextHistory(params.text) };
-    case 'history.remove': return { items: await store.removeTextHistory(params.text) };
-    case 'history.clear': return { items: await store.clearTextHistory() };
-    case 'screen.control': hidEvents.push(params.events); return { ok: true };
+    case 'history.remove': if(historyMutationFailure) throw Error('history storage unavailable'); return { items: await store.removeTextHistory(params.text) };
+    case 'history.clear': if(historyMutationFailure) throw Error('history storage unavailable'); return { items: await store.clearTextHistory() };
     case 'smart.start': {
       smartSession = {
         id: 'smart-ui', recordingId: 'rec-ui', recordingName: params.name ?? 'AI task', deviceId: params.deviceId,
@@ -454,6 +456,36 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   await click(byText('.kf-seg button', '画布'));
   assert.ok(document.querySelector('.kf-workspace .react-flow'), 'back on the canvas');
 
+  // Another session edits the file while this editor has an unapplied YAML draft.
+  await click(byText('.kf-seg button', 'YAML'));
+  await settle(100);
+  const conflictArea = document.querySelector('.kf-yaml-text');
+  const localYaml = conflictArea.value.replace(/^name:.*$/m, 'name: Local unsaved conflict');
+  assert.notEqual(localYaml, conflictArea.value);
+  await act(async()=>{
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype,'value').set.call(conflictArea,localYaml);
+    conflictArea.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  const beforeExternal = await flows.view(workflowId);
+  const externalDoc = structuredClone(beforeExternal.document);
+  externalDoc.name = 'OOBE graph · external';
+  await flows.save({ id: workflowId, document: externalDoc, expectedUpdatedAt: beforeExternal.document.updatedAt });
+  await click(document.querySelector('button[aria-label="刷新"]'));
+  await settle(100);
+  assert.ok(document.querySelector('.kf-conflict'), 'a dirty external change is reported, not overwritten');
+  assert.equal(conflictArea.value, localYaml, 'local draft survives discovery of the conflict');
+  await act(async()=>{conflictArea.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true,cancelable:true}));});
+  await settle(120);
+  assert.equal((await flows.view(workflowId)).document.name, 'OOBE graph · external');
+  assert.ok(document.querySelector('.kf-conflict'), 'failed apply stays blocked on the conflict');
+  await click(byText('.kf-conflict button','加载最新版本'));
+  await settle(120);
+  assert.equal(document.querySelector('.kf-conflict'), null);
+  await click(byText('.kf-seg button', 'YAML'));
+  assert.match(document.querySelector('.kf-yaml-text').value, /name: OOBE graph · external/);
+  await click(byText('.kf-seg button', '画布'));
+  await settle(60);
+
   // Export triggers the save picker when available.
   let exportedText = '';
   dom.window.showSaveFilePicker = async opts => ({
@@ -675,6 +707,35 @@ test('live tab persists ASCII commands to disk history file and shows red dot wh
   // Clicking a history row fills the input.
   await click(byText('.kvmflow-history-text', 'ipconfig /all'));
   assert.equal(input.value, 'ipconfig /all');
+
+  // Failed sends never clear the text or create a confirmed history entry.
+  await click(byText('.kvmflow-history-panel button', '清空全部'));
+  await settle(50);
+  await click(byText('.kvmflow-modal-foot button', '清空'));
+  await settle(80);
+  const beforeFailure = calls.filter(([method])=>method==='history.add').length;
+  screenControlFailure=true;
+  await setVal('keep this after failure');
+  await click(byText('button', '输入'));
+  await settle(100);
+  screenControlFailure=false;
+  assert.equal(input.value,'keep this after failure');
+  assert.equal(calls.filter(([method])=>method==='history.add').length,beforeFailure);
+  assert.ok(document.body.textContent.includes('input transport unavailable'));
+
+  // Recreate two persisted entries, then prove failed deletion leaves both visible and on disk.
+  await setVal('ipconfig /all');
+  await click(byText('button', '输入'));
+  await setVal('whoami');
+  await click(byText('button', '输入'));
+  await settle(100);
+  await click(byText('button', '历史 (2)'));
+  historyMutationFailure=true;
+  await click(document.querySelector('button[aria-label="删除 whoami"]'));
+  await settle(80);
+  assert.deepEqual([...document.querySelectorAll('.kvmflow-history-text')].map(el=>el.textContent),['whoami','ipconfig /all']);
+  assert.deepEqual(await store.readTextHistory(),['whoami','ipconfig /all']);
+  historyMutationFailure=false;
 
   // Remove one entry via the right-side Delete button.
   await click(document.querySelector('button[aria-label="删除 whoami"]'));

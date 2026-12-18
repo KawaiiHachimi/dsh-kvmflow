@@ -153,6 +153,8 @@ export interface RunRecordLike {
 
 /** Props the panel passes to the editor. */
 export interface FlowEditorProps {
+  /** Current persisted timestamp from the panel's workflow index. */
+  remoteUpdatedAt?: number;
   hotEdit?: { nodeId: string; back: () => void };
   settingsModel?: FlowDoc["visionModel"];
   repairModel?: FlowDoc["visionModel"] | 'dsh';

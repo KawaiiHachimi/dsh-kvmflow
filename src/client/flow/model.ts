@@ -1,5 +1,6 @@
 /** Pure helpers for editing a graph document in the browser. */
 import type { AvailableModel, FlowDoc, FlowNodeDoc, NodeTypeSpec, PortSpec, RunRecordLike, Translate } from './types';
+import { renameFlowReferences } from '../../shared/flow-refs';
 
 export function visionModelName(models: AvailableModel[], choice?: FlowDoc['visionModel']): string | undefined {
   if (!choice) return undefined;
@@ -147,7 +148,7 @@ export function removeNode(doc: FlowDoc, id: string): FlowDoc {
   return { ...doc, nodes, start };
 }
 
-/** Rename a node and rewrite every edge and `start` that referenced it. */
+/** Rename a node and every edge, start and template reference. */
 export function renameNode(doc: FlowDoc, from: string, to: string): FlowDoc {
   const nodes: Record<string, FlowNodeDoc> = {};
   for (const [key, node] of Object.entries(doc.nodes)) {
@@ -155,7 +156,15 @@ export function renameNode(doc: FlowDoc, from: string, to: string): FlowDoc {
     for (const [port, target] of Object.entries(node.next ?? {})) next[port] = target === from ? to : target;
     nodes[key === from ? to : key] = { ...node, id: key === from ? to : key, next };
   }
-  return { ...doc, nodes, start: doc.start === from ? to : doc.start };
+  const renamed = renameFlowReferences({ ...doc, nodes, start: doc.start === from ? to : doc.start }, 'nodes', from, to);
+  return renamed;
+}
+
+/** Input names are public templates; changing one must not silently strand fields. */
+export function renameInput(doc: FlowDoc, from: string, to: string): FlowDoc {
+  if (from === to || !Object.hasOwn(doc.inputs, from)) return doc;
+  const { [from]: spec, ...rest } = doc.inputs;
+  return renameFlowReferences({ ...doc, inputs: { ...rest, [to]: spec } } as FlowDoc, 'inputs', from, to);
 }
 
 /** Drop edges whose port the node no longer has (after a label or case is removed). */

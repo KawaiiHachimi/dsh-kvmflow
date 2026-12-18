@@ -1,6 +1,6 @@
 import { deviceCapabilities, deviceFeatures } from './device.js';
 /** Authenticated browser RPC surface for the KVMFlow panel. */
-import { keySteps, review, summarizeSteps } from './review.js';
+import { keySteps, review, summarizeSteps, updateKeyStep } from './review.js';
 import { GlError } from './gl-transport.js';
 import { DeviceTlsError, inspectCertificate } from './device-tls.js';
 import { NanoError } from './nano-transport.js';
@@ -249,6 +249,8 @@ export async function handleRpc(deps, endpoint, payload) {
                 };
                 try {
                     const step = await deps.recorder.updateStep(stepId, patch);
+                    if (str(args.recordingId) === undefined || deps.recorder.current()?.id === str(args.recordingId))
+                        deps.panel?.invalidateDraft(str(args.recordingId) ?? deps.recorder.current()?.id ?? '');
                     return { ok: true, value: { step } };
                 }
                 catch (error) {
@@ -259,14 +261,9 @@ export async function handleRpc(deps, endpoint, payload) {
                     if (recordingId === undefined)
                         throw error;
                     const recording = await deps.store.getRecording(recordingId);
-                    const step = recording.steps.find(entry => entry.id === stepId);
-                    if (step === undefined)
-                        return fail('kvmflow/STEP_NOT_FOUND', `step ${JSON.stringify(stepId)} not found`);
-                    if (patch.name !== undefined)
-                        step.name = patch.name;
-                    if (patch.description !== undefined)
-                        step.description = patch.description;
+                    const step = updateKeyStep(recording, stepId, patch);
                     await deps.store.saveRecording(recording);
+                    deps.panel?.invalidateDraft(recording.id);
                     return { ok: true, value: { step } };
                 }
             }
@@ -452,6 +449,7 @@ export async function handleRpc(deps, endpoint, payload) {
                 }
                 const view = await deps.flows.save({
                     ...(id === undefined ? {} : { id }),
+                    ...(typeof args.expectedUpdatedAt === 'number' && Number.isFinite(args.expectedUpdatedAt) ? { expectedUpdatedAt: args.expectedUpdatedAt } : {}),
                     ...(yaml === undefined ? {} : { yaml }),
                     ...(args.document === undefined ? {} : { document: args.document }),
                     ...(isRecord(args.layout) ? { layout: args.layout } : {}),
