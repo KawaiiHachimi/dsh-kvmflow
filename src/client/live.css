@@ -1,0 +1,11 @@
+.kvmflow-collapse-btn { appearance: none; border: 0; background: transparent; color: inherit; font: inherit; font-weight: 600; font-size: 13px; display: inline-flex; align-items: center; gap: 5px; padding: 0; cursor: pointer; min-height: var(--kvmflow-control-h); }
+.kvmflow-collapse-btn:hover { color: var(--dsw-alias-brand-primary); }
+.kvmflow-collapse-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 5px; }
+.kvmflow-input-log .kvmflow-card-title { margin-bottom: 0; }
+.kvmflow-input-log .kvmflow-log { margin-top: 8px; }
+.kvmflow-input-status { display: flex; flex-direction: column; gap: 3px; margin: 2px 0 6px; }
+.kvmflow-diagnostics { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.kvmflow-diagnostics > summary { cursor: pointer; font-size: 11.5px; color: var(--dsw-alias-label-secondary); display: inline-flex; align-items: center; gap: 4px; }
+.kvmflow-diagnostics > summary:hover { color: var(--dsw-alias-label-primary); }
+.kvmflow-diagnostics[open] > summary { margin-bottom: 8px; }
+.kvmflow-diagnostics .kvmflow-pre { margin-top: 8px; }

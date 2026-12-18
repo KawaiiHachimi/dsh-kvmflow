@@ -24,7 +24,7 @@ export function ModelSettings({settings,rpc,t,save}:Props) {
 
   const rows: Array<{stage?:ModelStage;title:string;hint:string}> = [
     {title:t('默认模型','Default model'),hint:t('用于智能录制，也是下方各项的默认选择。','Used for AI recording and as the default for the stages below.')},
-    {stage:'execution',title:t('执行工作流','Workflow execution'),hint:t('用于定位和核验。工作流指定的模型优先。','Used for targeting and verification. Workflow overrides take priority.')},
+    {stage:'execution',title:t('执行工作流','Workflow execution'),hint:t('后台 CUA 和回放使用此模型。回放时工作流指定的模型优先。','Used by background CUA and replay. Workflow overrides take priority on replay.')},
     {stage:'repair',title:t('AI 热修复','AI hot repair'),hint:t('用于诊断和修复建议。授权热修复后可查看当前画面。','Analyzes failures and proposes repairs. Authorized hot repair can see the live screen.')},
     {stage:'orchestration',title:t('智能编排','Smart orchestration'),hint:t('用于审阅后的步骤识别、自动编排和手动发起的智能编排。','Interprets reviewed steps and plans the workflow for both automatic and manual requests.')},
   ];
@@ -48,9 +48,7 @@ export function ModelSettings({settings,rpc,t,save}:Props) {
     providers.get(name)!.push(model);
   }
 
-  return <div className="kvmflow-settings-group">
-    <div className="kvmflow-settings-group-title">{t('视觉模型','Vision models')}</div>
-    {rows.map(({stage,title,hint},i)=>{
+  const fields = rows.map(({stage,title,hint},i)=>{
       const [modelKey,effortKey]=stage ? modelFields[stage] : ['defaultModel','reasoningEffort'] as const;
       const choice=settings[modelKey], current=keyOf(choice);
       const capability=info[keyOf(routes[i].model)];
@@ -102,6 +100,19 @@ export function ModelSettings({settings,rpc,t,save}:Props) {
         {capability?.supportsImage===false && <div role="alert">{t('所选模型仅支持文本，请切换到视觉模型。','Select a model that supports images.')}</div>}
         {!supported && <div role="alert">{t('此模型不支持已存的思考强度，使用模型默认值。','The saved effort is unsupported. Using the model default.')}</div>}
       </div>;
-    })}
+    });
+  const overrides = rows.filter(({stage})=>stage && modelFields[stage].some(key=>settings[key] !== undefined)).length;
+  const needsAttention = routes.slice(1).some(({model},i)=>{
+    const capability = info[keyOf(model)];
+    const effort = settings[modelFields[rows[i+1].stage!][1]];
+    return capability?.supportsImage===false || (effort && capability?.efforts && !capability.efforts.some(item=>item.id===effort));
+  });
+  return <div className="kvmflow-settings-group">
+    <div className="kvmflow-settings-group-title">{t('视觉模型','Vision models')}</div>
+    {fields[0]}
+    <details className="kvmflow-advanced" open={needsAttention || undefined}>
+      <summary>{t('分阶段模型配置','Per-stage models')} · {overrides ? t(`已自定义 ${overrides} 项`,`${overrides} customized`) : t('跟随默认','Inherit defaults')}</summary>
+      <div className="kvmflow-col">{fields.slice(1)}</div>
+    </details>
   </div>;
 }

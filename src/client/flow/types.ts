@@ -3,6 +3,12 @@
 export type Translate = (zh: string, en: string) => string;
 export type Rpc = (method: string, params?: any, signal?: AbortSignal) => Promise<any>;
 
+/** The three mutually exclusive execution modes offered by the run form. */
+export type RunMode = 'normal' | 'assist' | 'strict';
+
+/** Persistence state shown next to the workflow title. */
+export type SaveState = 'saved' | 'dirty' | 'saving' | 'invalid' | 'error';
+
 export type NodeCategory = 'flow' | 'action' | 'sense' | 'data';
 
 export interface PortSpec {
@@ -164,8 +170,6 @@ export interface FlowEditorProps {
   onRun: (inputs: Record<string, unknown>, options?: { startNode?: string; strictReplay?: boolean; expected?: string; autoHot?: boolean }) => Promise<boolean | void> | void;
   /** Prefill the run form (used by "rerun" from a previous run). */
   runPrefill?: { expected?: string; token: number; inputs: Record<string, unknown>; startNode?: string };
-  /** Last inputs submitted for this workflow, kept in page memory to prefill the form. */
-  lastInputs?: Record<string, unknown>;
   onAskAi: (doc: FlowDoc) => void;
   onDelete: () => void;
   onSaved: () => void;

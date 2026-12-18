@@ -64,6 +64,7 @@ let hardware;
 let videoFails = false;
 let linkrAbsolute = true;
 let activeRecording;
+let controls = {};
 let waitingVideo;
 let draftStates = {};
 let preflightResult;
@@ -72,7 +73,7 @@ let draftHandler;
 async function handle(method, params) {
   calls.push([method, params]);
   switch (method) {
-    case 'state': return { dataDir, nativePlanner: true, activeRecording, drafts: draftStates, settings: await store.getSettings(), devices: panelDevices, defaultDeviceId: 'dev-1', recordings: await store.listRecordings(), workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}), cuaSession };
+    case 'state': return { dataDir, controls, nativePlanner: true, activeRecording, drafts: draftStates, settings: await store.getSettings(), devices: panelDevices, defaultDeviceId: 'dev-1', recordings: await store.listRecordings(), workflows: await store.listWorkflows(), recentRuns, ...(activeRun ? { activeRun } : {}), ...(smartSession ? { smartSession } : {}), cuaSession };
     case 'flow.fork': return flows.fork(params.id);
     case 'record.get': {
       const recording = await store.getRecording(params.id);
@@ -208,16 +209,40 @@ console.error = (...args) => { errors.push(args.map(String).join(' ')); };
 test('workflows tab renders the canvas, edits through the inspector and autosaves', async () => {
   await act(async () => { root.render(React.createElement(Panel, {})); });
   await settle(200);
+  assert.deepEqual([...document.querySelectorAll('.kvmflow-tabs > button')].map(b=>b.textContent), ['实时控制','录制库','工作流','执行']);
+  assert.ok(document.querySelector('button[aria-label="管理设备"]'));
+  assert.ok(document.querySelector('button[aria-label="设置"]'));
+  assert.equal(document.querySelector('.kvmflow-tab-badge'),null);
   await click(byText('[role="tab"]', '工作流'));
   await settle(300);
 
   assert.ok(document.querySelector('.kf-editor'), 'editor mounted');
-  assert.ok(document.querySelector('.react-flow'), 'React Flow mounted');
-  const cards = [...document.querySelectorAll('.kf-card')];
-  assert.equal(cards.length, 3, 'three starter nodes');
-  assert.ok(byText('.kf-card', '起点'), 'start badge shown');
-  assert.ok(document.querySelectorAll('.kf-palette-item').length >= 15, 'palette lists node types');
+  assert.ok(document.querySelector('.kf-steps'), 'step view is the default');
+  assert.equal(document.querySelector('.react-flow'), null, 'canvas is not mounted in the default step view');
+  assert.equal(document.querySelectorAll('.kf-step-list-main .kf-step').length, 2, 'main path follows true to done');
+  assert.equal(document.querySelectorAll('.kf-step').length, 3, 'three starter nodes, each projected once');
+  assert.equal(document.querySelectorAll('.kf-step-group-branch').length, 1, 'branch route shown separately');
+  assert.ok(document.querySelector('.kf-step-group-head .kf-step-group-name'));
+  assert.match(document.querySelector('.kf-step-group-head').textContent, /否/);
+  assert.ok(byText('.kf-step', '起点'), 'start badge shown');
+  assert.equal(document.querySelector('.kf-palette'), null, 'step view hides authoring tools until requested');
+  assert.ok(byText('.kf-steps button', '添加步骤'));
   assert.ok(byText('.kf-save', '已保存'));
+  assert.equal(byText('.kf-toolbar-actions button', '导出'), undefined, 'export moved into More');
+  await click(byText('.kf-more > button', '更多'));
+  assert.ok(document.querySelector('.kf-menu'), 'More menu opened');
+  for (const label of ['编辑 YAML', 'AI 编辑', '导出 YAML', '自动排版']) {
+    assert.ok(byText('.kf-menu-item', label), label + ' in More');
+  }
+  await click(document.querySelector('.kf-more > button'));
+  assert.equal(document.querySelector('.kf-menu'), null, 'More menu closed');
+  // The complex graph can still be edited on the canvas.
+  await click(byText('.kf-seg button', '画布'));
+  assert.ok(document.querySelector('.react-flow'), 'canvas view mounts React Flow');
+  assert.ok(document.querySelectorAll('.kf-palette-item').length >= 15, 'canvas palette lists node types');
+  assert.equal(document.querySelector('.kf-steps'), null);
+  await click(byText('.kf-seg button', '步骤'));
+  assert.ok(document.querySelector('.kf-steps'), 'step view restored');
 
   // Workflow settings inspector exposes the DSH vision model selector and persists selection.
   const smartWait = byText('.kf-inspector .kf-check', '智能等待').querySelector('input');
@@ -241,7 +266,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.deepEqual(withModel.visionModel, { provider: 'openai', model: 'gpt-4o' }, 'visionModel persisted to YAML');
 
   // Selecting a node opens the node inspector; renaming it autosaves.
-  await click(cards.find(card => card.textContent.includes('begin')));
+  await click(document.querySelector('[data-step-id="begin"] .kf-step-card'));
   await settle(100);
   assert.ok(byText('.kf-inspector-kind', '画面判断'), 'vision_check inspector');
   const nameInput = document.querySelector('.kf-inspector .kf-field input');
@@ -258,6 +283,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
 
   // Clicking a palette item while a node is selected appends after it.
   const before = Object.keys(saved.nodes).length;
+  await click(byText('.kf-steps button','添加步骤'));
   await click([...document.querySelectorAll('.kf-palette-item')].find(item => item.textContent.includes('vision_classify')));
   await settle(1200);
   const grown = await store.loadFlow(workflowId);
@@ -268,6 +294,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.ok(byText('.kf-inspector-kind', '状态判断'), 'new node selected in inspector');
 
   // Target clicks require a visible control and a result, with no default coordinates.
+  await click(byText('.kf-steps button','添加步骤'));
   await click(byText('.kf-palette-item', 'click'));
   assert.equal(document.querySelector('select[aria-label="点击方式"]').value, 'target');
   const edit = async (selector, value) => {
@@ -289,6 +316,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.equal(clickNode.verify.prompt, '示例应用详情页可见');
 
   // A task edits its fixed sub-actions in one inspector and retains a single result.
+  await click(byText('.kf-steps button','添加步骤'));
   const palette = [...document.querySelectorAll('.kf-palette details')];
   assert.equal(palette.length, 3);
   assert.equal(palette[2].open, false, 'advanced tools collapsed by default');
@@ -315,12 +343,33 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.deepEqual(Object.keys(taskWithBranches.config.labels), ['found', 'absent']);
   assert.equal(taskWithBranches.verify.mode, 'none');
 
-  // YAML view round-trips.
-  await click(byText('.kf-seg button', 'YAML'));
-  const yaml = document.querySelector('.kf-yaml-text').value;
-  assert.match(yaml, /type: vision_classify/);
+  // YAML opens from More, flushes canvas edits, and keeps an unapplied draft visible.
+  await click(byText('.kf-more > button', '更多'));
+  await click(byText('.kf-menu-item', '编辑 YAML'));
+  await settle(150);
+  const yamlArea = document.querySelector('.kf-yaml-text');
+  assert.ok(yamlArea, 'YAML editor opened from More');
+  assert.match(yamlArea.value, /type: vision_classify/);
+  const draftYaml = yamlArea.value + '\n# unapplied';
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set.call(yamlArea, draftYaml);
+    yamlArea.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+  await settle();
+  assert.ok(byText('.kf-save', '未保存'), 'YAML draft is reported as unsaved');
+  await click(document.querySelector('button[aria-label="管理设备"]'));
+  assert.ok(byText('[role=dialog]','未保存的修改'));
+  await click(byText('.kvmflow-modal-foot button','继续编辑'));
+  assert.equal(document.querySelector('.kf-yaml-text').value,draftYaml);
+  await click(byText('.kf-seg button', '步骤'));
+  assert.ok(document.querySelector('.kf-yaml'), 'dirty YAML is not discarded by a view switch');
+  assert.ok(byText('.kf-banner.warn', '请先应用或放弃 YAML 修改'));
+  await click(byText('.kf-yaml-actions button', '放弃修改'));
+  assert.ok(byText('.kf-save', '已保存'), 'discarding the YAML draft clears the dirty state');
+  await click(byText('.kf-yaml-actions button', '返回'));
+  assert.ok(document.querySelector('.kf-steps'), 'back on the step view');
 
-  // Export button triggers the save picker when available.
+  // Export triggers the save picker when available.
   let exportedText = '';
   dom.window.showSaveFilePicker = async opts => ({
     name: opts.suggestedName,
@@ -331,7 +380,8 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
       };
     },
   });
-  await click(byText('.kf-toolbar-actions button', '导出'));
+  await click(byText('.kf-more > button', '更多'));
+  await click(byText('.kf-menu-item', '导出 YAML'));
   await settle(100);
   assert.match(exportedText, /type: vision_classify/, 'exported YAML contains edited node');
 
@@ -350,6 +400,7 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   assert.ok((await store.listWorkflows()).some(w => w.name === 'Imported Flow'), 'imported workflow saved');
 
   // Compose modal: add a workflow, switch to inline mode, and generate.
+  await click(document.querySelector('.kvmflow-library-tools summary'));
   await click(byText('.kvmflow-wf-list button', '组合'));
   await settle(100);
   const composeDialog = document.querySelector('[role="dialog"]');
@@ -364,9 +415,11 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
 });
 
 test('settings persist and a node can open the run form with the correct start', async () => {
-  await click(byText('[role="tab"]', '设置'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="设置"]'));
   const settings = document.querySelector('.kvmflow-settings');
   assert.ok(settings && settings.textContent.includes('视觉模型'));
+  assert.equal(settings.querySelector('details').open,false,'per-stage model controls start collapsed');
+  await click(settings.querySelector('details summary'));
   assert.deepEqual([...byText('.kvmflow-settings-field','思考强度').querySelectorAll('option')].map(o=>o.value),['','fast']);
   assert.ok(!settings.textContent.includes('画布外观'));
   await click(settings.querySelector('input[type=checkbox]'));
@@ -404,24 +457,48 @@ test('settings persist and a node can open the run form with the correct start',
   assert.equal((await store.getSettings()).repairReasoningEffort,'deep');
   await click(byText('[role="tab"]', '工作流'));
   await click(byText('.kvmflow-wf-item', 'OOBE graph'));
-  const card = byText('.kf-card', 'begin');
+  await settle(120);
+  assert.equal(byText('.kf-inspector .kf-check', '自动判断并恢复'), undefined, 'legacy autoRecover toggle removed');
+  const openSections = [...document.querySelectorAll('.kf-inspector details[open] > summary')].map(node => node.textContent);
+  assert.ok(openSections.some(text => text.includes('基本')));
+  assert.ok(!openSections.some(text => text.includes('安全上限')), 'advanced workflow settings collapsed by default');
+  const card = document.querySelector('[data-step-id="begin"] .kf-step-card');
   assert.ok(card);
   await click(card);
   await click(byText('.kf-inspector button', '从此节点开始运行'));
   assert.equal(document.querySelector('.kf-run-form select').value, 'begin');
   assert.ok(byText('.kf-run-form .kf-hint', '视觉模型 · GPT-4o'), 'run form shows the selected model as text');
-  const auto=byText('.kf-run-form label','本次允许 AI 热修复并继续').querySelector('input');
-  assert.ok(byText('.kf-run-form label','Planner Vision'));
-  assert.equal(auto.checked,true);
+  const modes=[...document.querySelectorAll('.kf-run-form input[type=radio]')];
+  assert.equal(modes.length,3,'three mutually exclusive run modes');
+  assert.equal(modes[0].checked,true,'normal is the default');
+  assert.equal(modes[1].checked,false,'AI hot repair is off by default');
+  assert.equal(byText('.kf-run-form','修复模型'),undefined,'assist hint hidden until selected');
+  await click(modes[1]);
+  assert.equal(modes[1].checked,true);
+  assert.ok(byText('.kf-run-form label','辅助调试'));
+  assert.ok(byText('.kf-run-form','Planner Vision'));
   assert.ok(byText('.kf-run-form','视觉模型会查看当前画面'));
-  await click(auto);
-  assert.equal(auto.checked,false);
+  await click(modes[2]);
+  assert.equal(modes[2].checked,true);
+  assert.equal(modes[1].checked,false,'strict trial does not allow AI auto-apply');
+  assert.equal(document.querySelector('.kf-run-form select').value,'');
+  assert.equal(document.querySelector('.kf-run-form select').disabled,true);
+  assert.ok(document.querySelector('.kf-run-form input[aria-label="最终画面条件"]'));
+  assert.equal(byText('.kf-run-form button','开始执行').disabled,true);
+  const condition = document.querySelector('.kf-run-form input[aria-label="最终画面条件"]');
+  await act(async()=>{
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(condition,'Screen ready');
+    condition.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  });
+  assert.equal(byText('.kf-run-form button','开始执行').disabled,false,'strict trial is available with positive evidence');
+  await click(modes[0]);
+  assert.equal(document.querySelector('.kf-run-form select').disabled,false);
   assert.equal(byText('.kf-run-form','视觉模型会查看当前画面'),undefined);
   assert.ok(!calls.some(([method]) => method === 'run.start'), 'opening the form does not control a device');
 });
 
 test('devices tab uses modals for add/edit and delete confirmation, and unifies control heights', async () => {
-  await click(byText('[role="tab"]', '设备'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="管理设备"]'));
   await settle(150);
   assert.equal(document.querySelector('[role="dialog"]'), null, 'no modal initially');
   // Open Add Device modal.
@@ -455,6 +532,7 @@ test('devices tab uses modals for add/edit and delete confirmation, and unifies 
   assert.equal(document.querySelector('[role="dialog"]'), null, 'add modal closed');
 
   // Delete uses a modal dialog portaled to document.body so canvas / container-type never clips it.
+  await click(document.querySelector('.kvmflow-device details > summary'));
   await click(byText('.kvmflow-device button', '删除'));
   await settle(80);
   const delDialog = document.querySelector('[role="dialog"]');
@@ -478,7 +556,7 @@ test('devices tab uses modals for add/edit and delete confirmation, and unifies 
 });
 
 test('live tab persists ASCII commands to disk history file and shows red dot when disconnected', async () => {
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(byText('[role="tab"]', '实时控制'));
   await settle(200);
   // Device probe returned unreachable: top status dot must be red (err), not green (on).
   const headDot = document.querySelector('.kvmflow-device-wrap .kvmflow-dot');
@@ -577,7 +655,7 @@ test('repair preview requires confirmation, creates a draft and never controls t
   activeRun={...previous,id:'run-layout',route:{expected:'Ready',fixed:false,digest:'abcd1234'},
     awaiting:{kind:'failure',nodeId:'begin',message:'Navigation collapsed',actions:['abort']}};
   const offset=calls.length;
-  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(180);
   await click(byText('button','AI 辅助修复'));
   const box=document.querySelector('textarea[aria-label="补充修复说明"]');
@@ -608,7 +686,7 @@ test('hot recheck shows the exact step, opens the editor and requires a separate
     awaiting:{kind:'failure',nodeId:'begin',message:'Not yet',actions:['abort'],
       hot:{id:'checkpoint',mode:'verify',candidates:[{id:'second-draft',name:'Test draft'}]}}};
   const offset=calls.length;
-  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(180);
   await click(byText('[role="tab"]','工作流'));
   await settle(180);
@@ -632,7 +710,7 @@ test('paused run can delegate a single AI correction and cancel it without press
   const previous=activeRun;
   activeRun={...previous,id:'run-ai-1',awaiting:{kind:'failure',nodeId:'begin',message:'Not yet',actions:['abort'],
     hot:{id:'one',ai:'available',mode:'verify',candidates:[]}}};
-  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(150);
   await click(byText('button','补充说明或仅预览'));
   const box=document.querySelector('textarea[aria-label="补充修复说明"]');
@@ -656,7 +734,7 @@ test('assisted repair offers direct continuation for a preview or the selected s
   const offset=calls.length;
   activeRun={...previous,id:'run-assisted',autoHot:false,awaiting:{kind:'human',operatorOnly:true,nodeId:'begin',
     message:'Clipped',actions:['abort'],options:[{name:'relocate'}],hot:{id:'pause-current',mode:'before',ai:'available',candidates:[]}}};
-  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(180);
   await click(byText('button','补充说明或仅预览'));
   await click(byText('button','分析并预览'));
@@ -669,7 +747,7 @@ test('assisted repair offers direct continuation for a preview or the selected s
   activeRun={...activeRun,id:'run-saved',awaiting:{...activeRun.awaiting,hot:{id:'pause-saved',mode:'before',
     candidates:[{id:'draft-current',name:'Focused repair',repairDigest:'bound'}]}},
     repairs:[{at:Date.now(),summary:'Window',candidateId:'draft-current',changes:[{node:'Open',kind:'check',before:'Old',after:'New'}]}]};
-  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(180);
   assert.ok(byText('[role="status"]','草稿待确认'));
   await click(byText('[role="status"] button','应用并继续'));
@@ -687,7 +765,7 @@ test('the live graph shows the latest AI edit and distinguishes rechecking, bloc
     {node:'Open',kind:'check',before:'Window and sidebar visible',after:'Window visible'}]};
   activeRun={...previous,id:'run-preview',status:'running',phase:'Open',trace:[],awaiting:undefined,
     hotChanges:[change],repairs:[repair]};
-  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(250);
   assert.ok(byText('[role="status"]','正在用新画面核验'));
   assert.ok(byText('[role="status"]','Window and sidebar visible'));
@@ -714,11 +792,79 @@ test('the live graph shows the latest AI edit and distinguishes rechecking, bloc
   activeRun=previous;
 });
 
+test('history detail stays read-only, has one Run again entry, and clearing returns to the active run', async () => {
+  const previous = activeRun;
+  const previousRecent = recentRuns;
+  const doc = await store.loadFlow(workflowId);
+  const now = Date.now();
+  const live = {
+    ...previous, id: 'run-live-readonly', workflowId, workflowName: doc.name, status: 'running', phase: 'inspecting',
+    schema: 2, awaiting: undefined, currentNodeId: 'begin', hotChanges: undefined, repairs: undefined,
+    trace: [{ seq: 1, at: now, durationMs: 10, workflowId, depth: 0, nodeId: 'begin', nodeType: 'vision_check', status: 'ok', port: 'next', reason: 'live' }],
+    log: [{ at: now, level: 'info', message: 'live log' }], vars: {},
+  };
+  const historyRecord = {
+    ...live, id: 'run-history-readonly', workflowName: '历史只读', status: 'succeeded', phase: 'done',
+    route: {digest:'fixture',expected:'Done',fixed:false,verification:{passed:true,reason:'Done'}},
+    awaiting: undefined, currentNodeId: undefined, trace: [], log: [{ at: now - 1000, level: 'warn', message: 'old log' }],
+    vars: { answer: 42 }, outputs: { ok: true },
+  };
+  activeRun = live;
+  recentRuns = [
+    { id: live.id, workflowId, workflowName: doc.name, status: 'running', createdAt: now, updatedAt: now },
+    { id: historyRecord.id, workflowId, workflowName: historyRecord.workflowName, status: 'succeeded', reason: 'done', createdAt: now - 5000, updatedAt: now - 1000 },
+  ];
+  runRecords.set(historyRecord.id, historyRecord);
+  const refreshPanel = async () => {
+    const button = [...document.querySelectorAll('.kvmflow-head-right button')]
+      .find(entry => entry.getAttribute('aria-label') === '刷新' || entry.textContent.includes('刷新'));
+    await click(button);
+  };
+  await refreshPanel();
+  await settle(220);
+  assert.ok(byText('.kvmflow-card button', '中止'), 'the active run keeps its controls');
+  assert.equal(byText('.kvmflow-run-item button', '再次执行'), undefined, 'history rows do not repeat the run action');
+
+  const offset = calls.length;
+  await click(byText('.kvmflow-run-history-open', '历史只读'));
+  await settle(160);
+  assert.deepEqual(calls.slice(offset).filter(([method]) => method === 'run.get').map(([, params]) => params), [{ id: historyRecord.id }],
+    'selecting history reads its detail exactly once');
+  assert.ok(byText('.kvmflow-card-title', '历史只读'), 'the selected history detail is shown');
+  assert.ok(byText('.kvmflow-run-banner', '只读'), 'history is visibly labelled read-only');
+  assert.equal(byText('.kvmflow-run-verify button','固定此版本'),undefined);
+  assert.equal([...document.querySelectorAll('button')].filter(button => button.textContent.trim() === '再次执行').length, 1,
+    'the detail header is the only Run again entry');
+  assert.ok(byText('summary', '变量（1）'), 'the recorded variables remain available');
+  assert.equal(byText('.kvmflow-run-item button', '再次执行'), undefined, 'row shortcuts do not bypass the detail entry');
+  assert.ok(!calls.slice(offset).some(([method]) => ['rtc.open', 'screen.snapshot', 'screen.control', 'run.control'].includes(method)),
+    'viewing history neither connects to the device nor controls the run');
+
+  await click(byText('button', '返回当前运行'));
+  await settle(100);
+  assert.ok(byText('.kvmflow-card-title', doc.name), 'clearing the selection returns to the active run');
+  assert.ok(byText('.kvmflow-card button', '中止'), 'the active run controls are back');
+
+  await act(async () => {
+    activeRun = previous;
+    recentRuns = previousRecent;
+    runRecords.delete(historyRecord.id);
+  });
+  await refreshPanel();
+  await settle(160);
+});
+
 test('input log follows the latest row at either end even after the 80-row window fills', async () => {
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(byText('[role="tab"]', '实时控制'));
   const card = byText('.kvmflow-card', '键鼠操作日志');
   const action = label => [...card.querySelectorAll('button')].find(b => b.textContent.trim() === label);
   const preset = key => byText('.kvmflow-viewer button', key);
+  assert.equal(card.querySelector('.kvmflow-log'), null, 'input log is collapsed by default');
+  const toggle = card.querySelector('.kvmflow-collapse-btn');
+  assert.ok(toggle, 'the log card has its own collapse toggle');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  await click(toggle);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
   await click(action('清空'));
   const first = preset('F2');
   await act(async () => {
@@ -727,12 +873,11 @@ test('input log follows the latest row at either end even after the 80-row windo
   await settle();
   const list = card.querySelector('.kvmflow-log');
   assert.equal(list.children.length, 80);
+  // Newest-first is the default ordering.
+  assert.match(list.firstElementChild.textContent, /shortcut F2/);
   // JSDOM does not calculate the height of overflowing content.
   Object.defineProperty(list, 'scrollHeight', { value: 1800 });
   await click(preset('F12'));
-  assert.equal(list.scrollTop, 1800);
-  assert.match(list.lastElementChild.textContent, /shortcut F12/);
-  await click(action('切为倒序'));
   assert.equal(list.scrollTop, 0);
   assert.match(list.firstElementChild.textContent, /shortcut F12/);
   list.scrollTop = 400;
@@ -748,7 +893,7 @@ test('input log follows the latest row at either end even after the 80-row windo
 });
 
 test('live tab: the + button adds a custom shortcut, which sends its chord and can be deleted', async () => {
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(byText('[role="tab"]', '实时控制'));
   await settle(200);
   const row = () => [...document.querySelectorAll('.kvmflow-card .kvmflow-actions button')].map(button => button.textContent.trim());
   assert.ok(row().includes('+'), 'the row ends with a + button');
@@ -835,9 +980,12 @@ test('rerun loads the selected historical record and asks for missing secrets', 
   recentRuns = [summary];
   runRecords.set(summary.id, { ...summary, startNode: 'done', inputs: { label: { value: 'original' },
     enabled: { value: false }, password: { provided: true, secret: true } }, steps: [], trace: [], log: [] });
-  await click(byText('button', '刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await click(byText('[role="tab"]', '执行'));
-  await click(byText('button', '重复执行'));
+  await click(byText('.kvmflow-run-fold > summary', '查看历史'));
+  await click(byText('.kvmflow-run-history-open','Rerun fixture'));
+  await settle(100);
+  await click(byText('button', '再次执行'));
   await settle(200);
   const form = document.querySelector('.kf-run-form');
   assert.ok(form);
@@ -845,14 +993,29 @@ test('rerun loads the selected historical record and asks for missing secrets', 
   assert.equal(form.querySelector('input[type=text]').value, 'original');
   assert.equal(form.querySelectorAll('select')[1].value, 'false');
   assert.equal(form.querySelector('input[type=password]').value, '');
+  const modes = [...form.querySelectorAll('input[type=radio]')];
+  assert.equal(modes.length, 3);
+  assert.equal(modes[0].checked, true, 'rerun starts in normal mode');
+  assert.equal(modes[1].checked, false, 'rerun never enables AI hot repair');
   assert.equal(byText('.kf-run-form button', '开始执行').disabled, true);
   assert.ok(!calls.some(([method]) => method === 'run.start'));
 });
 
 test('live tab AI smart recording starts, guides, takes over/hands back, and stops', async () => {
   smartSession = null;
-  await click(byText('[role="tab"]', '实时画面'));
-  await click(byText('.kvmflow-mode-tab', 'AI 智能录制'));
+  await click(byText('[role="tab"]', '实时控制'));
+  // AI is the default mode and background CUA the default engine.
+  assert.equal(byText('.kvmflow-mode-tab', 'AI 录制').getAttribute('aria-selected'), 'true');
+  const engine = document.querySelector('select[aria-label="录制方式"]');
+  assert.deepEqual([...engine.options].map(option=>option.value), ['cua','panel','session']);
+  assert.equal(engine.value,'cua');
+  assert.equal(document.querySelectorAll('.kvmflow-card button.primary').length,1);
+  assert.equal(document.querySelector('.kvmflow-ai-start input[type=number]'),null);
+  assert.equal(document.querySelector('.kvmflow-ai-start input[placeholder*="仅通过设置"]'),null);
+  await act(async()=>{ engine.value='panel';engine.dispatchEvent(new dom.window.Event('change',{bubbles:true})); });
+  const trial = document.querySelector('.kvmflow-ai-start summary');
+  await click(trial);
+  assert.ok(document.querySelector('.kvmflow-ai-start input[placeholder*="仅通过设置"]'));
   const nameInput = [...document.querySelectorAll('.kvmflow-card input')].find(input => (input.getAttribute('placeholder') ?? '').includes('关闭系统自动更新'));
   const goalArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(input => (input.getAttribute('placeholder') ?? '').includes('用一句话描述'));
   const expectedArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(input => (input.getAttribute('placeholder') ?? '').includes('完成后画面'));
@@ -867,16 +1030,12 @@ test('live tab AI smart recording starts, guides, takes over/hands back, and sto
   await setField(nameInput, 'UI 智能录制');
   await setField(goalArea, '关闭自动更新');
   await setField(expectedArea, '系统设置显示自动更新已关闭');
-  const trial = byText('.kvmflow-card summary', '试跑限制');
-  assert.ok(trial);
+  await setField(trial.parentElement.querySelector('input[type=number]'), '41');
+  assert.ok(byText('.kvmflow-ai-start [role=alert]','1–40'));
+  assert.equal(byText('.kvmflow-ai-start button','开始 AI 智能录制').disabled,true);
   const auto = byText('.kvmflow-card label','完成后自动智能编排').querySelector('input');
   assert.equal(auto.checked,false);
   await click(auto);
-  const native = trial.parentElement.querySelector('input[type=checkbox]');
-  assert.equal(native.checked,true);
-  await click(native);
-  assert.equal(native.checked,false);
-  await click(native);
   await setField(trial.parentElement.querySelector('input[type=number]'), '2');
   await click(byText('.kvmflow-card button', '开始 AI 智能录制'));
   await settle(120);
@@ -941,8 +1100,8 @@ test('live tab AI smart recording starts, guides, takes over/hands back, and sto
 test('reviewing two key steps can exclude a detour without discarding recording data', async () => {
   await store.saveRecording({ id: 'rec-test', status: 'stopped', name: 'Review fixture', createdAt: 1, steps: [],
     events: [{ seq: 1, at: 1, event: ['text', 'detour'] }, { seq: 2, at: 3000, event: ['text', 'keep'] }] });
-  await click(byText('button', '刷新'));
-  await click(byText('[role="tab"]', '录制'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  await click(byText('[role="tab"]', '录制库'));
   await settle(120);
   const boxes = document.querySelectorAll('.kvmflow-rec input[type=checkbox]');
   assert.equal(boxes.length, 2);
@@ -961,24 +1120,43 @@ test('reviewing two key steps can exclude a detour without discarding recording 
 
 test('strict trials require a final condition, fixed versions open read-only and can be forked', async () => {
   const id = await store.saveFixed(await snapshotRoute(store, 'wf-rerun', 'Desktop visible'), 'run-ui');
-  await click(byText('button', '刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await click(byText('[role="tab"]', '工作流'));
   await click(byText('.kvmflow-wf-item', '固定版本'));
   await settle(120);
   assert.ok(byText('.kf-save', '只读'));
   assert.equal(document.querySelector('.kf-palette'), null);
+  assert.ok(document.querySelector('.kf-steps'), 'fixed version opens in the read-only step view');
+  assert.equal(document.querySelector('.kf-inspector'), null, 'fixed version exposes no editing inspector');
   await click(byText('.kf-toolbar-actions button', '执行'));
   assert.equal(document.querySelector('.kf-run-form select').disabled, true);
   assert.ok(byText('.kf-run-form', 'Desktop visible'));
-  assert.equal(byText('.kf-run-form label','本次允许 AI 热修复并继续'),undefined);
+  assert.equal(document.querySelectorAll('.kf-run-form input[type=radio]').length, 0, 'fixed version has no alternative run modes');
+  assert.equal(byText('.kf-run-form label','辅助调试'),undefined);
+  assert.ok(byText('.kf-run-form', '固定版本只读'));
+  const fixedInputs = document.querySelectorAll('.kf-run-form-grid input, .kf-run-form-grid select:not(:disabled)');
+  for (const input of fixedInputs) await act(async()=>{
+    const select = input.tagName==='SELECT';
+    const prototype=select?dom.window.HTMLSelectElement.prototype:dom.window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype,'value').set.call(input,select?'false':'synthetic');
+    input.dispatchEvent(new dom.window.Event(select?'change':'input',{bubbles:true}));
+  });
+  assert.equal(byText('.kf-run-form button','开始执行').disabled,false,'a fixed route can be started when all fields are supplied');
   await click(byText('.kf-toolbar-actions button', '复制为草稿'));
   await settle(120);
   assert.ok(calls.some(([method, params]) => method === 'flow.fork' && params.id === id));
-  assert.ok(document.querySelector('.kf-palette'));
+  assert.ok(byText('.kf-steps button','添加步骤'));
+  assert.ok(document.querySelector('.kf-steps'), 'forked draft opens in the step view');
   await click(byText('.kf-toolbar-actions button', '执行'));
-  await click(document.querySelector('.kf-run-form input[type=checkbox]'));
+  const modes = [...document.querySelectorAll('.kf-run-form input[type=radio]')];
+  assert.equal(modes.length, 3);
+  assert.equal(modes[0].checked, true, 'draft run defaults to normal');
+  assert.equal(modes[1].disabled, true, 'secret inputs disable assist debug');
+  await click(modes[2]);
+  assert.equal(modes[2].checked, true);
   assert.ok(document.querySelector('.kf-run-form input[aria-label="最终画面条件"]'));
   assert.equal(document.querySelector('.kf-run-form select').disabled, true);
+  assert.equal(document.querySelector('.kf-run-form select').value, '');
   assert.equal(byText('.kf-run-form button', '开始执行').disabled, true);
 });
 
@@ -1031,8 +1209,8 @@ test('device capabilities select video, polling and on-demand actions without le
   const rate = 'select[aria-label="预览刷新频率"]';
   const size = 'select[aria-label="单帧分辨率"]';
   const glCalls = name => calls.filter(([method, args]) => method === name && args.deviceId === gl.id);
-  await click(byText('.kvmflow-head-right button', '刷新'));
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  await click(byText('[role="tab"]', '实时控制'));
   assert.ok(document.querySelector(rate), 'token-only Linkr has a polling rate');
   const firstControl = () => document.querySelector('.kvmflow-hardware select')?.getAttribute('aria-label');
   assert.equal(firstControl(), '鼠标模式');
@@ -1120,7 +1298,7 @@ test('device capabilities select video, polling and on-demand actions without le
   assert.equal(snapshots(),beforeInput+1,'one prompt refresh after HID without waiting two seconds');
 
   activeRun = { id: 'gl-run', deviceId: gl.id, status: 'running', workflowName: 'Fixture', steps: [], trace: [], log: [], createdAt: Date.now() };
-  await click(byText('.kvmflow-head-right button', '刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await click(byText('[role="tab"]', '执行'));
   await settle(1650);
   assert.ok(document.querySelector('video.kvmflow-preview'));
@@ -1160,8 +1338,8 @@ test('late Janus offers close on switch, recording controls follow the owner and
     await settle(100);
   };
   activeRecording = { id: 'demo-manual', deviceId: device.id, name: 'Recording fixture', mode: 'manual', stepCount: 0, eventCount: 0 };
-  await click(byText('.kvmflow-head-right button', '刷新'));
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  await click(byText('[role="tab"]', '实时控制'));
   waitingVideo = Promise.withResolvers();
   await changeDevice(gl.id);
   assert.ok(byText('button', '切回录制设备'));
@@ -1223,8 +1401,8 @@ test('Linkr WebRTC video and DataChannel input survive internal tab switches', a
     });
     await settle(120);
   };
-  await click(byText('.kvmflow-head-right button', '刷新'));
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  await click(byText('[role="tab"]', '实时控制'));
   await select('select[aria-label="选择设备"]', linkr.id);
   await settle(200);
 
@@ -1248,7 +1426,7 @@ test('Linkr WebRTC video and DataChannel input survive internal tab switches', a
   assert.ok(!calls.slice(before).some(([name, args]) => ['rtc.offer', 'rtc.close', 'rtc.detach'].includes(name) && args && args.deviceId === linkr.id), 'no reconnect or detach happened on tab switch');
   assert.ok(!calls.slice(before).some(([name]) => name === 'screen.snapshot'), 'no JPEG fallback polling starts while retained');
 
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(byText('[role="tab"]', '实时控制'));
   await settle(200);
   assert.equal(document.querySelector('video.kvmflow-screen'), screen, 'the same screen is shown immediately on return');
   assert.equal(calls.filter(([name, args]) => name === 'rtc.offer' && args.deviceId === linkr.id).length, offers, 'returning reused the existing negotiation');
@@ -1259,15 +1437,15 @@ test('Linkr WebRTC video and DataChannel input survive internal tab switches', a
 
   activeRun = {id:'linkr-monitor',deviceId:linkr.id,status:'running',workflowName:'Demo',steps:[],trace:[],log:[],createdAt:Date.now()};
   t.after(()=>{activeRun=null;});
-  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await click(byText('[role="tab"]','执行'));
   await settle(120);
   assert.ok(screen.srcObject);
   assert.equal(document.querySelector('video.kvmflow-preview')?.srcObject,screen.srcObject);
   assert.equal(calls.filter(([name,args])=>name==='rtc.offer' && args.deviceId===linkr.id).length,offers);
   activeRun=null;
-  await click(byText('[role="tab"]','实时画面'));
-  await click(byText('.kvmflow-head-right button','刷新'));
+  await click(byText('[role="tab"]','实时控制'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
 
   const mode = 'select[aria-label="预览方式"]';
   const toggle=()=>byText('.kvmflow-hardware label','优先实时键鼠').querySelector('input');
@@ -1340,8 +1518,8 @@ test('NanoKVM Pro uses authenticated MJPEG even without WebRTC and keeps unrelat
   const oldHardware=hardware;
   hardware={model:'NanoKVM Pro',firmware:'1.2.15',imageVersion:'v1.0.15',hidMode:'normal',captureEnabled:true,keyboard:true,mouse:true,absolute:true};
   t.after(()=>{panelDevices.splice(1);hardware=oldHardware;});
-  await click(byText('.kvmflow-head-right button','刷新'));
-  await click(byText('[role="tab"]','实时画面'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  await click(byText('[role="tab"]','实时控制'));
   const offset=calls.length;
   const selector=document.querySelector('select[aria-label="选择设备"]');
   await act(async()=>{selector.value=pro.id;selector.dispatchEvent(new dom.window.Event('change',{bubbles:true}));});
@@ -1374,7 +1552,7 @@ test('NanoKVM Pro uses authenticated MJPEG even without WebRTC and keeps unrelat
   await click(byText('.kvmflow-viewer button','暂停'));
   assert.equal(document.querySelector('.kvmflow-screen-wrap img'),null);
   assert.equal(img.hasAttribute('src'),false,'pause cancels the multipart HTTP request even when the detached element is retained');
-  await click(byText('[role="tab"]','设备'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="管理设备"]'));
   await click(byText('.kvmflow-card button','添加设备'));
   const dialog=document.querySelector('[role="dialog"]');
   const driver=dialog.querySelector('select[aria-label="设备类型"]');
@@ -1404,9 +1582,9 @@ test('Nano uses H.264 without Linkr input, shares MJPEG for recording, and falls
     await act(async()=>{field.value=value;field.dispatchEvent(new dom.window.Event('change',{bubbles:true}));});
     await settle(90);
   };
-  const refresh=()=>click(byText('.kvmflow-head-right button','刷新'));
+  const refresh=()=>click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await refresh();
-  await click(byText('[role="tab"]','实时画面'));
+  await click(byText('[role="tab"]','实时控制'));
   await change('选择设备',pro.id);
   const seen=method=>calls.filter(([name,args])=>name===method && args.deviceId===pro.id);
   assert.equal(seen('rtc.offer')[0][1].input,false);
@@ -1439,20 +1617,26 @@ test('Nano uses H.264 without Linkr input, shares MJPEG for recording, and falls
 
 test('background KVM CUA starts from the AI form and shows its status card without opening a session', async () => {
   cuaSession = null; smartSession = null; activeRecording = undefined;
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(byText('[role="tab"]', '实时控制'));
   const cuaSelect = document.querySelector('select[aria-label="选择设备"]');
   if (cuaSelect.value !== device.id) {
     await act(async () => { cuaSelect.value = device.id; cuaSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true })); });
     await settle(150);
   }
-  if (byText('.kvmflow-mode-tab', 'AI 智能录制')) await click(byText('.kvmflow-mode-tab', 'AI 智能录制'));
+  // AI mode + background CUA are the defaults; no smart-session checkbox is needed.
+  assert.equal(document.querySelector('select[aria-label="录制方式"]').value, 'cua', 'background CUA is the default engine');
+  assert.equal(document.querySelectorAll('.kvmflow-card button.primary').length, 1, 'only one primary start button');
+  const startButton = byText('.kvmflow-card button', '启动后台 KVM CUA');
+  assert.ok(startButton, 'the single start button follows the selected engine');
+  assert.equal(startButton.classList.contains('primary'), true);
+  assert.equal(byText('.kvmflow-card summary', '试跑限制'), undefined, 'smart-only trials are hidden for CUA');
   const goalArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(el => (el.getAttribute('placeholder') ?? '').includes('用一句话描述'));
   const expectedArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(el => (el.getAttribute('placeholder') ?? '').includes('完成后画面'));
   const setField = async (el, value) => { await act(async () => { Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set.call(el, value); el.dispatchEvent(new dom.window.Event('input', { bubbles: true })); }); };
   await setField(goalArea, '卸载测试应用');
   await setField(expectedArea, '桌面没有该应用');
   const before = calls.length;
-  await click(byText('.kvmflow-card button', '后台 KVM CUA（实验）'));
+  await click(startButton);
   await settle(500);
   const start = calls.slice(before).find(([method]) => method === 'cua.start');
   assert.ok(start, 'cua.start was called');
@@ -1460,20 +1644,37 @@ test('background KVM CUA starts from the AI form and shows its status card witho
   assert.equal(start[1].expected, '桌面没有该应用');
   assert.ok(!calls.slice(before).some(([method]) => method === 'smart.start'), 'the panel smart agent is not used');
   assert.ok(byText('.kvmflow-card', '后台 KVM CUA'), 'status card appears after refresh');
+  // While CUA runs the control column shows only its card: no recording form or diagnostics.
+  assert.equal(document.querySelector('.kvmflow-mode-tabs'), null, 'mode chooser hidden while CUA runs');
+  assert.equal(document.querySelector('.kvmflow-ai-start'), null, 'engine chooser hidden while CUA runs');
+  assert.equal(document.querySelector('.kvmflow-hardware'), null, 'diagnostics hidden while CUA runs');
   const stop = byText('.kvmflow-card button', '停止');
   assert.ok(stop, 'a stop button is offered while running');
   await click(stop);
   await settle(150);
   assert.ok(calls.slice(before).some(([method]) => method === 'cua.stop'), 'cua.stop was called');
+  // A finished CUA session offers one-click review of its recording, then dismissal.
+  const review = byText('.kvmflow-card button', '审阅本次录制');
+  assert.ok(review, 'review button offered after CUA ends');
+  await click(review);
+  await settle(200);
+  assert.ok(document.querySelector('.kvmflow-rec'), 'one click opens the recording library for this run');
+  await click(byText('[role="tab"]', '实时控制'));
+  await settle(100);
+  const dismiss = byText('.kvmflow-card button', '关闭');
+  assert.ok(dismiss, 'finished CUA card can be dismissed');
+  await click(dismiss);
+  await settle(150);
+  assert.ok(calls.slice(before).some(([method]) => method === 'cua.clear'), 'cua.clear was called');
 });
 
 test('draft preflight shows blockers without a model call, and a step can be supplemented and continued', async () => {
   draftStates = {}; preflightResult = undefined; cancelResult = undefined; draftHandler = undefined;
   await store.saveRecording({ id: 'rec-draft-ui', status: 'stopped', name: 'Draft fixture', createdAt: 1, steps: [],
     events: [{ seq: 1, at: 1, event: ['text', 'first'] }, { seq: 2, at: 3000, event: ['text', 'second'] }] });
-  await click(byText('.kvmflow-head-right button', '刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(120);
-  await click(byText('[role="tab"]', '录制'));
+  await click(byText('[role="tab"]', '录制库'));
   await settle(150);
   const recItem = byText('.kvmflow-rec-list-item', 'Draft fixture');
   assert.ok(recItem, 'draft fixture listed');
@@ -1492,6 +1693,10 @@ test('draft preflight shows blockers without a model call, and a step can be sup
   assert.ok(byText('.kvmflow-smart-banner', '预检发现待补证步骤'));
   assert.ok(byText('.kvmflow-draft-item', '缺少点击目标'));
   assert.ok(byText('.kvmflow-draft-meta', '耗时'));
+  const inlineFixCards = [...document.querySelectorAll('.kvmflow-rec-step')].filter(card => card.querySelector('.kvmflow-draft-item'));
+  assert.equal(inlineFixCards.length, 1, 'fix controls live inside the affected step');
+  assert.ok(inlineFixCards[0].querySelector('input[aria-label="点击目标 #2"]'), 'supplement fields are inline with the step');
+  assert.ok(byText('.kvmflow-draft-item button', '保存补证并续编'));
   const continueButton = byText('.kvmflow-card button', '继续编排其余步骤');
   assert.ok(continueButton, 'remaining steps can continue with blockers');
 
@@ -1546,11 +1751,11 @@ test('recording tab restores persisted draft progress with elapsed time and reas
       items: [{ stepId: 'range-2-2', index: 2, status: 'pending', reason: 'TARGET_REQUIRED' }],
     },
   };
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(byText('[role="tab"]', '实时控制'));
   await settle(60);
-  await click(byText('[role="tab"]', '录制'));
+  await click(byText('[role="tab"]', '录制库'));
   await settle(150);
-  await click(byText('.kvmflow-head-right button', '刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(120);
   await click(byText('.kvmflow-rec-list-item', 'Draft fixture'));
   await settle(200);
@@ -1575,11 +1780,11 @@ test('drafting can be cancelled while busy and resumed afterwards', async () => 
   let releaseDraft;
   const pendingDraft = new Promise(resolve => { releaseDraft = resolve; });
   draftHandler = () => pendingDraft;
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(byText('[role="tab"]', '实时控制'));
   await settle(60);
-  await click(byText('[role="tab"]', '录制'));
+  await click(byText('[role="tab"]', '录制库'));
   await settle(120);
-  await click(byText('.kvmflow-head-right button', '刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(120);
   await click(byText('.kvmflow-rec-list-item', 'Draft fixture'));
   await settle(150);
@@ -1594,6 +1799,9 @@ test('drafting can be cancelled while busy and resumed afterwards', async () => 
   assert.ok(calls.slice(start).some(([method]) => method === 'record.cancelDraft'));
   assert.ok(byText('.kvmflow-smart-banner', '已取消编排'));
   assert.ok(byText('.kvmflow-draft-item', '已取消编排'), 'cancelled step reason shown');
+  const cancelledFix = [...document.querySelectorAll('.kvmflow-rec-step')].find(card => card.querySelector('.kvmflow-draft-item'));
+  assert.ok(cancelledFix, 'cancelled step keeps its fix card inline');
+  assert.ok(byText('.kvmflow-rec-step .kvmflow-draft-item button', '重试此步'), 'cancelled step can be retried inline');
   assert.ok(byText('.kvmflow-card button', '继续编排工作流'), 'continuation entry after cancel');
   await act(async () => {
     releaseDraft({ summary: { phase: 'review', automatic: false, reason: 'PREFLIGHT', items: cancelResult.items } });
@@ -1615,11 +1823,11 @@ test('drafting can be cancelled while busy and resumed afterwards', async () => 
 test('background KVM CUA recordings are labelled distinctly in the list and detail', async () => {
   await store.saveRecording({ id: 'rec-cua-ui', status: 'stopped', name: 'CUA fixture', createdAt: 1, origin: 'kvm-cua', reviewRequired: true, steps: [],
     events: [{ seq: 1, at: 1, event: ['text', 'public'] }, { seq: 2, at: 3000, event: ['text', 'public two'] }] });
-  await click(byText('.kvmflow-head-right button', '刷新'));
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await settle(120);
-  await click(byText('[role="tab"]', '实时画面'));
+  await click(byText('[role="tab"]', '实时控制'));
   await settle(60);
-  await click(byText('[role="tab"]', '录制'));
+  await click(byText('[role="tab"]', '录制库'));
   await settle(120);
   const item = byText('.kvmflow-rec-list-item', 'CUA fixture');
   assert.ok(item, 'CUA recording listed');
@@ -1628,6 +1836,223 @@ test('background KVM CUA recordings are labelled distinctly in the list and deta
   await settle(150);
   assert.ok(byText('.kvmflow-kv', '后台 KVM CUA 录制'));
   assert.ok(byText('.kvmflow-hint', '后台 KVM CUA 录制包含动作与观察片段'));
+});
+
+test('recording library searches, filters, edits legacy marks inline and keeps raw evidence lazy and redacted', async () => {
+  draftStates = {}; preflightResult = undefined; cancelResult = undefined; draftHandler = undefined;
+  const rawText = 'TOP-SECRET-TYPED-VALUE';
+  await store.saveRecording({
+    id: 'rec-timeline-fixture-77', status: 'stopped', name: 'Timeline fixture', description: 'Searchable description', createdAt: 1,
+    events: [
+      { seq: 1, at: 1, event: ['text', rawText] },
+      { seq: 2, at: 3000, event: ['text', 'SECOND-SECRET-VALUE'] },
+    ],
+    steps: [
+      { id: 'step-match', name: 'Open menu', description: 'Original mark note', startSeq: 1, endSeq: 1, source: 'human', createdAt: 1 },
+      { id: 'step-legacy', name: 'Legacy empty mark', description: 'Still editable', startSeq: 3, endSeq: 2, createdAt: 2 },
+    ],
+    ai: {
+      goal: 'Find the menu', expected: 'Menu visible', status: 'stopped',
+      log: [
+        { at: 1, kind: 'note', text: 'Plain human log note' },
+        { at: 2, kind: 'note', text: '{"secret":true,"payload":"JSON-SECRET-PAYLOAD"}' },
+        { at: 3, kind: 'note', text: `Typed ${rawText} into the search box` },
+      ],
+    },
+  });
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  await settle(120);
+  await click(byText('[role="tab"]', '实时控制'));
+  await settle(60);
+  await click(byText('[role="tab"]', '录制库'));
+  await settle(150);
+  const setInput = async (el, value) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(el, value);
+      el.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+    await settle(60);
+  };
+  const search = document.querySelector('.kvmflow-rec-search');
+  assert.ok(search, 'recording search exists');
+  await setInput(search, 'no-such-recording');
+  assert.equal(byText('.kvmflow-rec-list-item', 'Timeline fixture'), undefined, 'search hides non-matching recordings');
+  assert.ok(byText('.kvmflow-rec-side', '没有匹配的录制'));
+  await setInput(search, 'searchable description');
+  const item = byText('.kvmflow-rec-list-item', 'Timeline fixture');
+  assert.ok(item, 'search matches description text');
+  await click(item);
+  await settle(180);
+  assert.equal(document.querySelectorAll('.kvmflow-rec-step').length, 2, 'the timeline lists each key step once');
+  assert.ok(!document.body.textContent.includes('原始步骤'), 'duplicated raw step list is removed');
+  const recHtml = () => document.querySelector('.kvmflow-rec').innerHTML;
+  assert.ok(!recHtml().includes('rec-timeline-fixture-77'), 'recording id is not shown');
+  assert.ok(!recHtml().includes('range-1-1') && !recHtml().includes('range-2-2'), 'step ids are not shown');
+  assert.ok(!recHtml().includes('step-legacy'), 'mark ids are not shown');
+  const bodyText = () => document.body.textContent;
+  assert.ok(!bodyText().includes(rawText) && !bodyText().includes('SECOND-SECRET-VALUE'), 'typed text is hidden before expanding');
+  assert.equal(document.querySelector('.kvmflow-rec-event-row'), null, 'raw evidence is rendered lazily');
+  assert.equal(document.querySelector('.kvmflow-rec-log-row'), null, 'the log is rendered lazily');
+  const evidenceButton = () => byText('.kvmflow-rec-disclosure', '原始证据');
+  const logButton = () => byText('.kvmflow-rec-disclosure', '智能录制日志');
+  assert.equal(evidenceButton().getAttribute('aria-expanded'), 'false');
+  assert.equal(logButton().getAttribute('aria-expanded'), 'false');
+  await click(evidenceButton());
+  assert.equal(evidenceButton().getAttribute('aria-expanded'), 'true');
+  assert.equal(document.querySelectorAll('.kvmflow-rec-event-row').length, 2);
+  assert.ok(byText('.kvmflow-rec-event-row', '文本输入（内容已隐藏）'));
+  assert.ok(!bodyText().includes(rawText) && !bodyText().includes('SECOND-SECRET-VALUE'), 'expanded raw evidence never echoes typed text');
+  assert.ok(!recHtml().includes('SECOND-SECRET-VALUE'));
+  assert.ok(![...document.querySelectorAll('[title]')].some(el => /SECRET|"text"/.test(el.getAttribute('title') ?? '')), 'raw JSON is not placed in titles');
+  await click(logButton());
+  assert.equal(document.querySelectorAll('.kvmflow-rec-log-row').length, 3);
+  assert.ok(byText('.kvmflow-rec-log-row', 'Plain human log note'));
+  assert.ok(byText('.kvmflow-rec-log-row', '结构化原始内容已隐藏'));
+  assert.ok(byText('.kvmflow-rec-log-row', '••••'), 'recorded plaintext is redacted from logs');
+  assert.ok(!bodyText().includes(rawText) && !bodyText().includes('SECOND-SECRET-VALUE') && !bodyText().includes('JSON-SECRET-PAYLOAD'));
+  const boxes = [...document.querySelectorAll('.kvmflow-rec input[type=checkbox]')];
+  assert.equal(boxes.length, 2);
+  await click(boxes[0]);
+  await click(byText('.kvmflow-rec-filter', '已排除'));
+  assert.equal(document.querySelectorAll('.kvmflow-rec-step').length, 1, 'excluded filter shows only unchecked steps');
+  assert.ok(byText('.kvmflow-rec-step', 'Open menu'));
+  await click(byText('.kvmflow-rec-filter', '全部'));
+  assert.equal(document.querySelectorAll('.kvmflow-rec-step').length, 2);
+  await click(byText('.kvmflow-rec-filter', '待处理'));
+  assert.equal(document.querySelectorAll('.kvmflow-rec-step').length, 0);
+  assert.ok(byText('.kvmflow-rec-timeline', '没有待处理的步骤'));
+  await click(byText('.kvmflow-rec-filter', '全部'));
+  const firstStep = [...document.querySelectorAll('.kvmflow-rec-step')].find(card => card.textContent.includes('Open menu'));
+  assert.ok(firstStep);
+  await click([...firstStep.querySelectorAll('button')].find(button => button.textContent.trim() === '编辑'));
+  await settle(60);
+  const markName = document.querySelector('.kvmflow-rec-step input[aria-label="步骤名称"]');
+  assert.ok(markName, 'a matched original mark stays editable inside its step');
+  await setInput(markName, 'Opened menu');
+  await click(byText('.kvmflow-rec-mark-form button', '保存步骤'));
+  await settle(150);
+  assert.ok(calls.some(([method, params]) => method === 'record.updateStep' && params.recordingId === 'rec-timeline-fixture-77'
+    && params.stepId === 'step-match' && params.name === 'Opened menu'), 'matched mark edits keep the original mark id');
+  const legacyRow = byText('.kvmflow-rec-legacy-row', 'Legacy empty mark');
+  assert.ok(legacyRow, 'an unmatched old mark is still listed and editable');
+  await click([...legacyRow.querySelectorAll('button')].find(button => button.textContent.trim() === '编辑'));
+  await settle(60);
+  const legacyName = document.querySelector('.kvmflow-rec-legacy input[aria-label="步骤名称"]');
+  assert.ok(legacyName, 'unmatched old mark exposes its editor');
+  await setInput(legacyName, 'Renamed legacy mark');
+  await click(byText('.kvmflow-rec-legacy button', '保存步骤'));
+  await settle(150);
+  assert.ok(calls.some(([method, params]) => method === 'record.updateStep' && params.recordingId === 'rec-timeline-fixture-77'
+    && params.stepId === 'step-legacy' && params.name === 'Renamed legacy mark'), 'unmatched mark edits keep the original id');
+  assert.ok(!recHtml().includes('step-legacy'), 'mark ids stay out of the rendered copy');
+  draftStates = {};
+});
+
+test('drafting keeps fixes inline, prefers live state over old local blockers, and opens a generated draft without running it', async () => {
+  draftStates = {}; preflightResult = undefined; cancelResult = undefined; draftHandler = undefined;
+  await store.saveRecording({
+    id: 'rec-live-ui', status: 'stopped', name: 'Live draft fixture', createdAt: 1, steps: [],
+    events: [{ seq: 1, at: 1, event: ['text', 'first'] }, { seq: 2, at: 3000, event: ['text', 'second'] }],
+  });
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  await settle(120);
+  await click(byText('[role="tab"]', '实时控制'));
+  await settle(60);
+  await click(byText('[role="tab"]', '录制库'));
+  await settle(150);
+  await click(byText('.kvmflow-rec-list-item', 'Live draft fixture'));
+  await settle(180);
+  preflightResult = {
+    phase: 'review', automatic: false, reason: 'PREFLIGHT', total: 2, elapsedMs: 100, requests: 0,
+    items: [
+      { stepId: 'range-1-1', index: 1, status: 'ready' },
+      { stepId: 'range-2-2', index: 2, status: 'pending', reason: 'TARGET_REQUIRED' },
+    ],
+  };
+  const start = calls.length;
+  await click(byText('.kvmflow-card button', '智能编排工作流'));
+  await settle(180);
+  assert.ok(calls.slice(start).some(([method]) => method === 'record.preflight'), 'preflight ran');
+  assert.ok(!calls.slice(start).some(([method]) => method === 'record.draft'), 'blocked preflight does not call the model');
+  assert.ok(byText('.kvmflow-smart-banner', '预检发现待补证步骤'));
+  const fixedSteps = [...document.querySelectorAll('.kvmflow-rec-step')].filter(card => card.querySelector('.kvmflow-draft-item'));
+  assert.equal(fixedSteps.length, 1, 'fix controls are attached to their own step only');
+  assert.ok(fixedSteps[0].querySelector('input[aria-label="点击目标 #2"]'), 'supplement field belongs to the blocked step');
+  await click(byText('.kvmflow-rec-filter', '待处理'));
+  assert.equal(document.querySelectorAll('.kvmflow-rec-step').length, 1, 'needs-action filter keeps only unfinished steps');
+  assert.ok(byText('.kvmflow-rec-step', '缺少点击目标'));
+  await click(byText('.kvmflow-rec-filter', '全部'));
+  assert.equal(document.querySelectorAll('.kvmflow-rec-step').length, 2);
+  draftStates = {
+    'rec-live-ui': { phase: 'ready', automatic: false, workflowId, total: 2, steps: 1, checks: 0, parameters: 0, elapsedMs: 1500, requests: 1 },
+  };
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  await settle(180);
+  assert.ok(byText('.kvmflow-smart-banner', '工作流草稿已生成'), 'the fresh live snapshot wins');
+  assert.equal(byText('.kvmflow-smart-banner', '预检发现待补证步骤'), undefined, 'old local preflight blockers are not shown');
+  assert.equal(document.querySelectorAll('.kvmflow-draft-item').length, 0, 'stale local fix cards are cleared by live state');
+  assert.ok(calls.some(([method]) => method === 'record.draftStatus'), 'terminal state may still read persisted progress');
+  const openButton = [...document.querySelectorAll('.kvmflow-card button')].find(button => button.textContent.includes('打开草稿'));
+  assert.ok(openButton, 'a generated draft offers an open action');
+  const beforeOpen = calls.length;
+  await click(openButton);
+  await settle(320);
+  const activeTab = document.querySelector('[role="tab"][aria-selected="true"]');
+  assert.ok(activeTab && activeTab.textContent.includes('工作流'), 'open draft switches to the workflow editor');
+  assert.ok(document.querySelector('.kf-editor'), 'the draft is editable');
+  assert.ok(!calls.slice(beforeOpen).some(([method]) => ['run.start', 'run.resume', 'flow.run', 'flow.test'].includes(method)), 'opening a draft never runs it');
+  draftStates = {}; preflightResult = undefined;
+});
+
+test('recording drafting uses live progress without the old local polling', async () => {
+  draftStates = {
+    'rec-poll-ui': {
+      phase: 'planning', automatic: false, total: 2, completed: 1, elapsedMs: 500, requests: 1,
+      items: [{ stepId: 'range-1-1', index: 1, status: 'running' }, { stepId: 'range-2-2', index: 2, status: 'pending' }],
+    },
+  };
+  preflightResult = undefined; cancelResult = undefined; draftHandler = undefined;
+  await store.saveRecording({
+    id: 'rec-poll-ui', status: 'stopped', name: 'Poll fixture', createdAt: 1, steps: [],
+    events: [{ seq: 1, at: 1, event: ['text', 'one'] }, { seq: 2, at: 3000, event: ['text', 'two'] }],
+  });
+  await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  await settle(120);
+  await click(byText('[role="tab"]', '实时控制'));
+  await settle(60);
+  await click(byText('[role="tab"]', '录制库'));
+  await settle(150);
+  await click(byText('.kvmflow-rec-list-item', 'Poll fixture'));
+  await settle(180);
+  assert.ok(byText('.kvmflow-smart-banner', '分析操作意图与条件分支'));
+  assert.ok(byText('.kvmflow-smart-banner', '1/2'));
+  assert.ok(byText('.kvmflow-card button', '取消编排'), 'cancel is offered while live drafting is active');
+  const before = calls.filter(([method]) => method === 'record.draftStatus').length;
+  await settle(900);
+  await settle(300);
+  const after = calls.filter(([method]) => method === 'record.draftStatus').length;
+  assert.equal(after, before, 'no local 700ms record.draftStatus polling');
+  assert.ok(byText('.kvmflow-smart-banner', '分析操作意图与条件分支'), 'live progress stays visible');
+  draftStates = {};
+});
+
+test('control ownership locks manual input and restoring permission does not send anything',async()=>{
+  activeRun=null; activeRecording=undefined; smartSession=null; cuaSession=null;
+  await click(byText('.kvmflow-tabs button','实时控制'));
+  const refresh=()=>click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
+  const id=document.querySelector('select[aria-label="选择设备"]').value;
+  const input=()=>document.querySelector('.kvmflow-viewer input[placeholder*="ASCII"]');
+  const from=calls.length;
+  controls={[id]:{source:'run',humanInput:false}};
+  await refresh();
+  assert.equal(input().disabled,true);
+  assert.equal(byText('.kvmflow-viewer button','F2').disabled,true);
+  controls={[id]:{source:'run',humanInput:true}};
+  await refresh();
+  assert.equal(input().disabled,false);
+  controls={};
+  await refresh();
+  assert.ok(!calls.slice(from).some(([method])=>method==='screen.control'));
 });
 
 test('no React errors were logged', async () => {

@@ -7,15 +7,11 @@
 // fails on all three.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 
-const FILES = [
-  'src/client/app.ts',
-  'src/client/flow/canvas.tsx',
-  'src/client/flow/inspector.tsx',
-  'src/client/flow/editor.tsx',
-  'src/client/flow/model.ts',
-];
+const FILES = readdirSync('src/client', {recursive:true})
+  .filter(file => /\.tsx?$/.test(file) && !file.endsWith('.d.ts'))
+  .map(file => 'src/client/' + file);
 
 /** Non-prose values that are identical or English by nature. */
 const ALLOWED_LITERALS = new Set([
@@ -141,7 +137,7 @@ test('every t()/tr() pair carries a real Chinese form', () => {
 });
 
 test('the strings outside component renders use the locale bridge', () => {
-  const app = readFileSync('src/client/app.ts', 'utf8');
+  const app = FILES.map(file => readFileSync(file, 'utf8')).join('\n');
   // Modal and ConfirmButton defaults render before a `t` hook exists.
   assert.match(app, /'aria-label': tr\('关闭', 'Close'\)/, 'modal close label is translated');
   assert.match(app, /tr\('取消', 'Cancel'\)/, 'confirm cancel default is translated');
@@ -150,5 +146,5 @@ test('the strings outside component renders use the locale bridge', () => {
   // The right sidebar's guide row is invoked by the shell, outside any render.
   assert.match(app, /description: \(\): string => tr\(\s*'[^']*[\u4e00-\u9fff][^']*',\s*'[^']+'\s*\)/, 'guide description carries a Chinese and an English form');
   // The bridge must be wired to the live snapshot so a language switch applies.
-  assert.match(app, /readLocale = localeSnapshot;/, 'locale bridge is installed by apply()');
+  assert.match(app, /bindLocale\(localeSnapshot\);/, 'locale bridge is installed by apply()');
 });
