@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FlowUi, Translate } from './flow/types';
 import type { Dashboard, LogEntry, Page, PanelContext, RunPrefill } from './panel-context';
 import { Btn, cn, statusTone, statusLabel, Notice, icon, Modal } from './ui';
@@ -13,22 +13,6 @@ import CSS from './styles.css';
 
 interface PanelHost { get?(key:'uiWorkspace'):{ startSession?: (workspace:unknown, options:object) => void } }
 interface NoticeState {message:string; tone?:string; action?:{label:string;onClick:()=>void}; backend?:boolean; connection?:boolean}
-function useHideTitleOnScroll(rootRef: RefObject<HTMLDivElement>, topRef: RefObject<HTMLDivElement>, ready: boolean) {
-  useEffect(() => {
-    const root = rootRef.current, top = topRef.current;
-    if (!root || !top) return undefined;
-    let hidden = false;
-    const update = () => {
-      const next = hidden ? root.scrollTop > 0 : root.scrollTop > 12;
-      if (next === hidden) return;
-      hidden = next;
-      top.classList.toggle('kvmflow-title-hidden', hidden);
-    };
-    update();
-    root.addEventListener('scroll', update, { passive: true });
-    return () => root.removeEventListener('scroll', update);
-  }, [ready]);
-}
 const tabs = [
   ['live','实时控制','Live','monitor'], ['recorder','录制库','Recordings','record'],
   ['workflows','工作流','Workflows','workflow'], ['runs','执行','Runs','play'],
@@ -37,9 +21,6 @@ const tabs = [
 export function Panel({ ctx, flowUi, t, compact = false }: {ctx:PanelHost; flowUi:FlowUi; t:Translate; compact?:boolean}) {
   const [state, setState] = useState<Dashboard>();
   const [loadError, setLoadError] = useState('');
-  const rootRef = useRef<HTMLDivElement>(null);
-  const topRef = useRef<HTMLDivElement>(null);
-  useHideTitleOnScroll(rootRef, topRef, state !== undefined);
   const [tab, navigate] = useState<Page>('live');
   const [editorDirty, setEditorDirty] = useState(false);
   const [destination, setDestination] = useState<Page>();
@@ -245,10 +226,9 @@ export function Panel({ ctx, flowUi, t, compact = false }: {ctx:PanelHost; flowU
   const retainLive = tab === 'live' || device?.driver === 'linkr';
   const utility = tab === 'devices' || tab === 'settings';
   const selectedTab = tabs.findIndex(([id]) => id === tab);
-  return <div ref={rootRef} className={cn('kvmflow-root',compact && 'compact')}>
+  return <div className={cn('kvmflow-root',compact && 'compact')}>
     <style>{CSS}</style><style>{flowUi.CSS}</style>
-    <div ref={topRef} className="kvmflow-top">
-      <header className="kvmflow-head">
+    <header className="kvmflow-head">
       <div className="kvmflow-title-row">
         <h1 className="kvmflow-title">KVMFlow</h1>
         {run && <button type="button" className={cn('kvmflow-pill kvmflow-pill-btn',statusTone(run.status),run.awaiting && 'attention')}
@@ -276,21 +256,7 @@ export function Panel({ ctx, flowUi, t, compact = false }: {ctx:PanelHost; flowU
         <button type="button" className="kvmflow-icon-btn" disabled={!!busy} title={t('刷新设备状态与工作流','Refresh devices and workflows')}
           aria-label={t('刷新','Refresh')} onClick={()=>void refresh()}>{icon('refresh')}</button>
       </div>
-      </header>
-      <nav className="kvmflow-tabs" role="tablist" aria-label="KVMFlow" onKeyDown={event=>{
-        const keys = ['ArrowRight','ArrowLeft','Home','End'];
-        if (!keys.includes(event.key)) return;
-        event.preventDefault();
-        const n=tabs.length;
-        const index=event.key==='Home'?0:event.key==='End'?n-1:(Math.max(0,selectedTab)+(event.key==='ArrowRight'?1:-1)+n)%n;
-        setTab(tabs[index][0]);
-        event.currentTarget.querySelectorAll('button')[index]?.focus();
-      }}>
-        {tabs.map(([id,zh,en,glyph],index)=><button key={id} type="button" role="tab" id={`kvmflow-tab-${id}`}
-          tabIndex={Math.max(0,selectedTab)===index?0:-1} aria-selected={tab===id} aria-controls="kvmflow-tabpanel"
-          className={cn('kvmflow-tab',tab===id && 'active')} onClick={()=>setTab(id)}>{icon(glyph)}<span>{t(zh,en)}</span></button>)}
-      </nav>
-    </div>
+    </header>
     {busy && <div className="kvmflow-busy" role="status"><span className="kvmflow-spinner"/>{busy}</div>}
     <Notice {...notice} dismissLabel={t('关闭提示','Dismiss notice')} onClose={()=>setNotice(undefined)}/>
     {promptFallback && <div className="kvmflow-card">
@@ -299,6 +265,19 @@ export function Panel({ ctx, flowUi, t, compact = false }: {ctx:PanelHost; flowU
       </div>
       <textarea className="kvmflow-textarea compact" readOnly value={promptFallback} onFocus={event=>event.currentTarget.select()}/>
     </div>}
+    <nav className="kvmflow-tabs" role="tablist" aria-label="KVMFlow" onKeyDown={event=>{
+      const keys = ['ArrowRight','ArrowLeft','Home','End'];
+      if (!keys.includes(event.key)) return;
+      event.preventDefault();
+      const n=tabs.length;
+      const index=event.key==='Home'?0:event.key==='End'?n-1:(Math.max(0,selectedTab)+(event.key==='ArrowRight'?1:-1)+n)%n;
+      setTab(tabs[index][0]);
+      event.currentTarget.querySelectorAll('button')[index]?.focus();
+    }}>
+      {tabs.map(([id,zh,en,glyph],index)=><button key={id} type="button" role="tab" id={`kvmflow-tab-${id}`}
+        tabIndex={Math.max(0,selectedTab)===index?0:-1} aria-selected={tab===id} aria-controls="kvmflow-tabpanel"
+        className={cn('kvmflow-tab',tab===id && 'active')} onClick={()=>setTab(id)}>{icon(glyph)}<span>{t(zh,en)}</span></button>)}
+    </nav>
     <div role={utility?'region':'tabpanel'} id="kvmflow-tabpanel" ref={tabPanelRef}
       aria-labelledby={utility?undefined:`kvmflow-tab-${tab}`} aria-label={utility ? tab==='devices'?t('管理设备','Manage devices'):t('设置','Settings') : undefined}>
       {retainLive && <div key="live-pane" hidden={tab!=='live'} style={{display:tab==='live'?undefined:'none'}}>
