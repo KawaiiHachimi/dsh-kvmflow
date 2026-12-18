@@ -6,6 +6,7 @@
  * tools and block starting a run; warnings are shown and allowed.
  */
 import { hasPointerPress, locatorId } from './target.js';
+import { inputIssues } from './input-policy.js';
 import { nodeSpec, portsForNode } from './schema.js';
 /**
  * Find structural problems in a normalized document.
@@ -13,7 +14,7 @@ import { nodeSpec, portsForNode } from './schema.js';
  * @returns issues, errors first.
  */
 export function analyzeFlow(document) {
-    const issues = [];
+    const issues = inputIssues(document);
     const ids = Object.keys(document.nodes);
     if (document.start === '' || !Object.hasOwn(document.nodes, document.start)) {
         issues.push({ severity: 'error', path: 'start', code: 'start', message: document.start === '' ? 'no start node is set' : `start points at missing node ${JSON.stringify(document.start)}` });

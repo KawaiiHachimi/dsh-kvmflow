@@ -1076,6 +1076,7 @@ export class Runner {
       results: {},
     };
     const host = this.buildHost(runtime, state);
+    host.pauseUncertain = true;
     host.canRecheck = !run.route?.fixed && supportsHot(document);
     if (host.canRecheck) runtime.captureRepair = async signal => {
       signal.throwIfAborted();

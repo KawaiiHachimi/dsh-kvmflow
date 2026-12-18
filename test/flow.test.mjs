@@ -340,34 +340,17 @@ test('interpreter: vision verdicts are cached per frame so an unchanged loop doe
   assert.equal(fake.visionCalls.length, 1, 'one model call for three visits on the same frame');
 });
 
-test('interpreter: failures retry, then take the error port, or pause and accept route/skip/abort', async () => {
+test('an uncertain transport error cannot retry, follow an error loop or skip', async () => {
   let attempts = 0;
-  const flaky = fakeHost();
-  flaky.host.device.control = async () => { attempts += 1; throw new Error('HID offline'); };
-  const doc = {
-    version: 2, name: 'f', start: 'k',
-    nodes: {
-      k: { type: 'key', config: { key: 'Enter' }, retry: { times: 2 }, next: { next: 'ok', error: 'handled' } },
-      ok: { type: 'end', config: {} },
-      handled: { type: 'end', config: { result: 'failure', reason: 'handled' } },
-    },
-  };
-  assert.equal((await run(doc, flaky).promise).reason, 'handled');
-  assert.equal(attempts, 3);
-
-  // Without an error port the run pauses; "skip" continues on the main path.
-  delete doc.nodes.k.next.error;
-  doc.nodes.k.retry = { times: 0 };
-  const paused = fakeHost({ decisions: [{ action: 'skip' }] });
-  paused.host.device.control = async () => { throw new Error('HID offline'); };
-  const outcome = await run(doc, paused).promise;
-  assert.equal(outcome.result, 'success');
-  assert.equal(paused.asked[0].kind, 'failure');
-  assert.ok(paused.asked[0].actions.includes('skip'));
-
-  const aborting = fakeHost({ decisions: [{ action: 'abort' }] });
-  aborting.host.device.control = async () => { throw new Error('HID offline'); };
-  await assert.rejects(run(doc, aborting).promise, /aborted/);
+  const fake = fakeHost();
+  fake.host.device.control = async () => { attempts++; throw new Error('connection lost'); };
+  const doc = {version:2,name:'f',start:'k',nodes:{
+    k: {type:'key',config:{key:'Enter'},retry:{times:2},next:{next:'ok',error:'k'}},
+    ok: {type:'end',config:{}},
+  }};
+  await assert.rejects(run(doc,fake).promise,/may have been delivered/);
+  assert.equal(attempts,1);
+  assert.equal(fake.asked.length,0);
 });
 
 test('interpreter: an unconnected port pauses with the connected routes', async () => {
@@ -410,7 +393,7 @@ test('interpreter: vision_extract writes outputs that later nodes template into 
     version: 2, name: 'x', start: 'read',
     nodes: {
       read: { type: 'vision_extract', config: { prompt: 'Read the IP', fields: ['ip'] }, next: { next: 'type' } },
-      type: { type: 'text', config: { text: 'ping {{nodes.read.output.ip}}', submit: false }, next: { next: 'ok' } },
+      type: { type: 'text', precondition: {mode:'vision',prompt:'Console input has focus'}, config: { text: 'ping {{nodes.read.output.ip}}', submit: false }, next: { next: 'ok' } },
       ok: { type: 'end', config: { outputs: { ip: '{{nodes.read.output.ip}}' } } },
     },
   };
@@ -439,7 +422,7 @@ test('interpreter: subflows receive inputs, return outputs, and share the trace'
       'wf-login': {
         version: 2, name: 'login', inputs: { user: { type: 'string' } }, start: 'type',
         nodes: {
-          type: { type: 'text', config: { text: '{{inputs.user}}' }, next: { next: 'end' } },
+          type: { type: 'text', precondition: {mode:'vision',prompt:'Console input has focus'}, config: { text: '{{inputs.user}}' }, next: { next: 'end' } },
           end: { type: 'end', config: { outputs: { typed: '{{inputs.user}}' } } },
         },
       },
@@ -593,7 +576,7 @@ test('compose: inline mode prefixes ids, rewrites nodes.<id> references, stitche
   const second = normalizeFlow({
     version: 2, id: 'wf-type', name: 'Type', start: 'read',
     nodes: {
-      read: { type: 'text', config: { text: 'ssh {{vars.ip}}' }, next: { next: 'done' } },
+      read: { type: 'text', precondition: {mode:'vision',prompt:'Console input has focus'}, config: { text: 'ssh {{vars.ip}}' }, next: { next: 'done' } },
       done: { type: 'end', config: { result: 'success' } },
     },
   }, { fallbackId: 'wf-type' }).document;
@@ -776,53 +759,28 @@ function pagedHost(script) {
   return { fake, clicks: () => clicks, goTo: next => { index = next; fake.setScreen(next); } };
 }
 
-test('self-healing: a repeated fixed click needs a new approval for every dispatch', async () => {
-  // The first click lands during an animation and is ignored.
-  const { fake, clicks } = pagedHost(n => (n === 1 ? 0 : 1));
-  const { state, promise } = run(chain(), fake);
-  const outcome = await promise;
-  assert.equal(outcome.result, 'success');
-  assert.equal(clicks(), 4, 'one approved repeat plus the three steps');
-  assert.equal(fake.asked.length, 4);
-  assert.ok(fake.asked.every(request => request.operatorOnly));
-  assert.equal(state.trace[0].status, 'retried');
-});
-
-test('self-healing: a screen already ahead jumps forward instead of clicking again', async () => {
-  // The first click advances two pages (a slow page swallowed the next click).
-  const { fake, clicks } = pagedHost(n => (n === 1 ? 2 : 1));
-  const { state, promise } = run(chain(), fake);
-  const outcome = await promise;
-  assert.equal(outcome.result, 'success');
-  assert.deepEqual(state.trace.map(entry => entry.nodeId), ['a', 'c', 'done']);
-  assert.equal(clicks(), 2, 'b was not clicked again');
-  assert.equal(fake.asked.length, 2);
-});
-
-test('self-healing: autoRecover false keeps the old pause, and a retry looks before acting again', async () => {
-  const { fake, clicks } = pagedHost(n => (n === 1 ? 0 : 1));
-  fake.host.decide = async req => req.operatorOnly ? { action: 'choose', option: 'confirmCoordinates' } : { action: 'abort' };
-  const { promise } = run(chain({ limits: { autoRecover: false } }), fake);
-  await assert.rejects(promise, error => error.name === 'AbortError');
-  assert.equal(clicks(), 1);
-
-  // A late screen: the click worked, the page shows up only after the verify budget.
-  const pages = pagedHost(n => (n === 1 ? 0 : 1));
-  const doc = chain({ limits: { autoRecover: false } });
-  doc.nodes.a.retry = { times: 1 };
-  pages.fake.host.log = (_level, message) => { if (message.includes('retrying')) pages.goTo(1); };
-  const result = await run(doc, pages.fake).promise;
-  assert.equal(result.result, 'success');
-  assert.equal(pages.clicks(), 3, 'the retry saw the page had arrived and did not click a again');
+test('an approved legacy click never repeats or skips a node on an ambiguous result', async () => {
+  for (const advance of [0,2]) {
+    const { fake, clicks } = pagedHost(() => advance);
+    const doc = chain();
+    doc.nodes.a.verify.pollMs = 1500;
+    doc.nodes.a.retry = {times:2};
+    const {state,promise} = run(doc,fake);
+    await assert.rejects(promise,/may have been delivered/);
+    assert.equal(clicks(),1);
+    assert.equal(fake.asked.length,1);
+    assert.ok(fake.asked[0].operatorOnly);
+    assert.deepEqual(state.trace.map(entry=>entry.nodeId),['a']);
+  }
 });
 
 test('secret text is not written to the trace', async () => {
-  const fake = fakeHost({});
+  const fake = fakeHost({locate:{found:true,x:0.5,y:0.4,navigation:true,focused:true,reason:'field'}});
   const { state, promise } = run({
     version: 2, name: 's', start: 't',
     inputs: { password: { type: 'secret' } },
     nodes: {
-      t: { type: 'text', config: { text: '{{inputs.password}}' }, next: { next: 'done' } },
+      t: { type: 'text', config: { target:'Password',text:'{{inputs.password}}' }, verify:{mode:'vision',prompt:'Masked field filled'}, next: { next: 'done' } },
       done: { type: 'end', config: { result: 'success' } },
     },
   }, fake, { inputs: { password: 'hunter22' }, secretInputs: ['password'] });
@@ -892,7 +850,7 @@ test('interpreter: run(startNode) begins mid-graph; jump decision moves to any n
   // Unknown start node is rejected.
   await assert.rejects(new Interpreter(document, fake.host, freshState()).run('missing'), /start node .* does not exist/);
 
-  // A failed node without an error port accepts jump.
+  // A delivered input with an unknown result cannot be skipped via jump.
   const failing = fakeHost({
     check: () => ({ passed: false, reason: 'nope', raw: '' }),
     decisions: [{ action: 'choose', option: 'confirmCoordinates' }, { action: 'jump', nodeId: 'done' }],
@@ -900,9 +858,8 @@ test('interpreter: run(startNode) begins mid-graph; jump decision moves to any n
   });
   const st2 = freshState();
   const doc2 = normalizeFlow({ ...doc, nodes: { ...doc.nodes, b: { ...doc.nodes.b, next: { next: 'a' } } } }, { fallbackId: 'wf-j' });
-  const out2 = await new Interpreter(doc2.document, failing.host, st2).run('b');
-  assert.equal(out2.result, 'success');
-  assert.equal(st2.trace.at(-1).nodeId, 'done');
+  await assert.rejects(new Interpreter(doc2.document, failing.host, st2).run('b'), /may have been delivered/);
+  assert.equal(st2.trace.at(-1).nodeId, 'b');
 });
 
 test('store: settings default aiAutoRepair on and persist edits', async () => {

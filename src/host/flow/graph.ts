@@ -6,6 +6,7 @@
  * tools and block starting a run; warnings are shown and allowed.
  */
 import { hasPointerPress, locatorId } from './target.js';
+import { inputIssues } from './input-policy.js';
 import { nodeSpec, portsForNode, type FlowDocument, type FlowGraph, type FlowGraphEdge, type FlowGraphNode, type FlowLayout } from './schema.js';
 
 export type IssueSeverity = 'error' | 'warning';
@@ -26,7 +27,7 @@ export interface FlowIssue {
  * @returns issues, errors first.
  */
 export function analyzeFlow(document: FlowDocument): FlowIssue[] {
-  const issues: FlowIssue[] = [];
+  const issues: FlowIssue[] = inputIssues(document);
   const ids = Object.keys(document.nodes);
 
   if (document.start === '' || !Object.hasOwn(document.nodes, document.start)) {

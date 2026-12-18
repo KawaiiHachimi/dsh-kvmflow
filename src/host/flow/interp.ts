@@ -17,7 +17,8 @@ import { FULL_FRAME, type ViewMapping } from '../view.js';
 import type { HotCheckpoint, RunTraceEntry } from '../types.js';
 import { actionEvents, describeAction, releaseAllEvents } from './actions.js';
 import { deepRender, evaluateExpression, evaluateTruth, parseExpression, parseTemplate, type ExprNode, type Scope } from './expr.js';
-import { isActionType, portsForNode, type ActionConfig, type Condition, type FlowDocument, type FlowNode, type VerifySpec } from './schema.js';
+import { portsForNode, type ActionConfig, type Condition, type FlowDocument, type FlowNode, type VerifySpec } from './schema.js';
+import { directSecret, inputIssues } from './input-policy.js';
 import { normalizeCondition } from './normalize.js';
 
 /** Conditions live in configs in their YAML shape; templates are already rendered. */
@@ -89,6 +90,8 @@ export interface InterpreterHost {
   pauseRequested?(): boolean;
   /** Live draft with a human panel. Never set on node probes or fixed versions. */
   canRecheck?: boolean;
+  /** A real run can keep an uncertain transport result visible to the operator. */
+  pauseUncertain?: boolean;
   observation?: ObservationStats;
   signal: AbortSignal;
   device: FlowDevicePort;
@@ -194,7 +197,7 @@ export class Interpreter {
     this.host = host;
     this.state = state;
     this.depth = options.depth ?? 0;
-    this.secretInputs = options.secretInputs ?? [];
+    this.secretInputs = [...new Set([...(options.secretInputs ?? []), ...Object.keys(document.inputs).filter(key => document.inputs[key].type === 'secret')])];
     if (options.inputs !== undefined) this.state.inputs = { ...options.inputs };
     this.indexLoops(document);
   }
@@ -238,6 +241,9 @@ export class Interpreter {
 
   private async sendInput(events: LinkrEvent[]) {
     this.dispatch = 'pending';
+    this.visionCache.clear();
+    this.classifyCache.clear();
+    this.suggested = undefined;
     await this.host.device.control(events);
     this.dispatch = 'sent';
     this.lastInputAt = Date.now();
@@ -254,6 +260,8 @@ export class Interpreter {
    * @returns the terminal result.
    */
   async run(startNode?: string): Promise<RunOutcome> {
+    const unsafe = inputIssues(this.document).find(issue => issue.severity === 'error');
+    if (unsafe) throw new Error(unsafe.message);
     if (startNode !== undefined && this.document.nodes[startNode] === undefined) {
       throw new Error(`start node ${JSON.stringify(startNode)} does not exist`);
     }
@@ -505,8 +513,7 @@ export class Interpreter {
         // The device acknowledged this input, but its visible effect is unknown.
         // Never run the action again or take an error loop from this checkpoint.
         if (this.host.canRecheck && this.depth === 0 && checkpoint?.mode === 'verify' &&
-            (verifyOnly || (error instanceof UncertainInput ? node.type === 'click' :
-              !node.next.error && attempt > node.retry.times))) {
+            (verifyOnly || ['click','key','shortcut'].includes(node.type))) {
           this.bumpResult(node.id, { status: 'failed' });
           await this.host.flush();
           const decision = await this.host.decide({
@@ -517,11 +524,17 @@ export class Interpreter {
           throw aborted();
         }
         // This can include part of a physical HID sequence. Never implicitly repeat it.
-        if (error instanceof UncertainInput) {
+        const observedScrollStop = node.type === 'scroll' && node.config.until && error instanceof TargetUnavailable && this.dispatch === 'sent';
+        if (error instanceof UncertainInput || (this.dispatch !== 'none' && !observedScrollStop)) {
+          const uncertain = error instanceof UncertainInput ? error : new UncertainInput('Input may have been delivered. Verify the screen before continuing.', undefined, evidence);
           this.bumpResult(node.id, { status: 'failed' });
-          this.recordVisit(node, 'error', Date.now(), Date.now() - started, { interrupted: true, reason: error.message, before: error.before, after: error.after });
+          this.recordVisit(node, 'error', Date.now(), Date.now() - started, { interrupted: true, reason: uncertain.message, before: uncertain.before, after: uncertain.after });
           await this.host.flush();
-          throw error;
+          if (this.host.pauseUncertain && !(error instanceof UncertainInput)) {
+            await this.host.decide({ nodeId: node.id, kind:'failure', operatorOnly:true, actions:['abort'], evidence,
+              message:'输入结果不确定，禁止重发。 / ' + uncertain.message });
+          }
+          throw uncertain;
         }
         const message = error instanceof Error ? error.message : String(error);
         if (!(error instanceof TargetUnavailable) && !(error instanceof VisionBudgetExceeded) && attempt <= node.retry.times) {
@@ -604,7 +617,7 @@ export class Interpreter {
     }
     return {
       vars: this.state.vars,
-      inputs: this.state.inputs,
+      inputs: Object.fromEntries(Object.entries(this.state.inputs).filter(([key]) => !this.secretInputs.includes(key))),
       nodes,
       last: this.lastNodeId === undefined ? undefined : this.state.results[this.lastNodeId]?.output,
       run: {
@@ -622,6 +635,13 @@ export class Interpreter {
   }
 
   private async runNode(node: FlowNode, previous: string | undefined, attempt = 1): Promise<NodeStep> {
+    if (node.type === 'text' && node.config.target === undefined &&
+        (node.precondition?.mode !== 'vision' || !/focus|caret|焦点|光标/i.test(node.precondition.prompt ?? ''))) {
+      throw new TargetUnavailable('Bind text to a field or supply an explicit focus precondition. No text was sent.');
+    }
+    if (node.type === 'sequence' && Array.isArray(node.config.events) && node.config.events.some(event => event[0] === 'text')) {
+      throw new TargetUnavailable('Review this legacy text sequence and bind its fields. No input was sent.');
+    }
     // Render selectors separately so missing qualifiers cannot silently disappear.
     if (this.suggested?.nodeId !== node.id || attempt !== 1) this.suggested = undefined;
     if (node.type === 'task' || (node.type === 'text' && node.config.target !== undefined)) return this.runTask(node);
@@ -840,6 +860,12 @@ export class Interpreter {
       const content = deepRender(fields, this.scope()) as ActionConfig;
       const events: LinkrEvent[] = [];
       if (content.type === 'text') {
+        const key = directSecret(raw.text, new Set(this.secretInputs));
+        if (key) {
+          const value = this.state.inputs[key];
+          if (typeof value !== 'string' || /[\r\n\t]/.test(value)) throw new TargetUnavailable('Invalid private field value. No input was sent.');
+          content.text = value;
+        }
         if (typeof content.text !== 'string' || !content.text.length) throw new TargetUnavailable('Missing input value.');
         if (raw.selectAll) events.push(...actionEvents({ type: 'shortcut', keys: [raw.selectAll === 'meta' ? 'MetaLeft' : 'ControlLeft', 'KeyA'] }));
       }
@@ -1069,14 +1095,17 @@ export class Interpreter {
     let before: FlowFrame | undefined = intent ? stable : undefined;
     if (looks && (!intent || node.precondition?.mode === 'change')) before = await this.capture(`node-${node.id}-before`);
     if (node.precondition !== undefined && (node.precondition.mode ?? 'none') !== 'none') {
-      const verdict = await this.pollVerify(node.precondition, before, `node-${node.id}-precondition`, !!intent);
+      const precondition = action.type === 'text' ? { ...node.precondition, prompt:
+        'Require a uniquely identified editable field with a visible caret or focus indicator, no composing IME, and the following condition. Fail if the field is unspecified or uncertain.\n' + this.visualText(node.precondition.prompt) } : node.precondition;
+      const verdict = await this.pollVerify(precondition, before, `node-${node.id}-precondition`, !!intent || action.type === 'text');
       if (!verdict.passed) {
         if (intent) throw new TargetUnavailable('Precondition failed. ' + verdict.reason, verdict.frame?.rel);
-        const recovered = await this.recoverFromMismatch(node, previous, verdict.frame, 'precondition');
-        if (recovered !== undefined) return recovered;
         throw new NodeFailure(node.id, `precondition failed: ${verdict.reason}`, verdict.frame?.rel);
       }
       before = verdict.frame ?? before;
+      if (action.type === 'text' && (!before || !(await stillCurrent(before, () => this.freshFrame(), this.host.signal)).match)) {
+        throw new TargetUnavailable('Input context changed. No text was sent.');
+      }
     }
     let relocated = false;
     const send = async (): Promise<void> => {
@@ -1156,69 +1185,16 @@ export class Interpreter {
       } catch { this.host.signal.throwIfAborted(); }
       throw new UncertainInput('Click sent. Result unconfirmed. Check the screen before acting again. ' + (checked?.reason ?? ''), before?.rel, checked?.frame?.rel);
     }
-    let verdict = await this.pollVerify(node.verify as VerifySpec, before, `node-${node.id}-after`, false, this.nextClick(node));
-    // Self-healing: the screen does not show what this node expected. Find out
-    // where it really is before bothering the operator.
-    let repeats = 0;
-    const maxRepeats = action.type === 'text' ? 1 : 2;
-    while (!verdict.passed && this.autoRecover && node.verify?.mode === 'vision') {
-      // An identical frame needs no model to tell: nothing happened at all.
-      const diagnosis = before !== undefined && verdict.frame !== undefined && verdict.frame.hash === before.hash
-        ? { kind: 'before' as const, reason: 'the screen did not change at all' }
-        : await this.diagnose(node, previous, verdict.frame);
-      if (diagnosis === undefined) break;
-      if (diagnosis.kind === 'expected') {
-        return {
-          port: 'next',
-          reason: `${describe}; auto-recovered: ${diagnosis.reason}`,
-          retried: true,
-          ...(before === undefined ? {} : { before: before.rel }),
-          ...(verdict.frame === undefined ? {} : { after: verdict.frame.rel }),
-        };
-      }
-      if (diagnosis.kind === 'ahead') {
-        this.host.log('warn', `node "${node.name}": the screen is already at "${diagnosis.nodeName}"; continuing from there (${diagnosis.reason})`);
-        return {
-          port: 'next',
-          jump: diagnosis.jump,
-          reason: `${describe}; auto-recovered: screen already past "${diagnosis.nodeName}" — ${diagnosis.reason}`,
-          retried: true,
-          ...(before === undefined ? {} : { before: before.rel }),
-          ...(verdict.frame === undefined ? {} : { after: verdict.frame.rel }),
-        };
-      }
-      // Still on the screen the action should have left: it did not take
-      // (clicked during an animation, focus elsewhere). Do it again.
-      if (repeats >= maxRepeats) break;
-      repeats += 1;
-      this.host.log('warn', `node "${node.name}": the action did not take effect (${diagnosis.reason}); repeating it (${repeats}/${maxRepeats})`);
-      await this.waitForStableScreen();
-      before = await this.capture(`node-${node.id}-before`);
-      await send();
-      verdict = await this.pollVerify(node.verify as VerifySpec, before, `node-${node.id}-after`);
-    }
+    // A negative result is not proof that the input was ignored. Only an
+    // explicit, reviewed guard in the graph may bypass a preparation step.
+    const verdict = await this.pollVerify(node.verify as VerifySpec, before, `node-${node.id}-after`, false, this.nextClick(node));
     if (!verdict.passed) throw new NodeFailure(node.id, `verification failed: ${verdict.reason}`, verdict.frame?.rel);
-    return {
-      port: 'next',
-      reason: `${describe}; ${verdict.reason}${repeats > 0 ? ` (after ${repeats} automatic repeat${repeats > 1 ? 's' : ''})` : ''}`,
-      ...(repeats > 0 ? { retried: true } : {}),
-      ...(before === undefined ? {} : { before: before.rel }),
-      ...(verdict.frame === undefined ? {} : { after: verdict.frame.rel }),
-    };
-  }
-
-  private get autoRecover(): boolean {
-    return this.document.limits.autoRecover !== false;
+    return { port: 'next', reason: describe, before: before?.rel, after: verdict.frame?.rel };
   }
 
   /** Describe an action for the log without leaking a secret input it types. */
   private describeActionSafely(node: FlowNode, action: ActionConfig): string {
-    if (action.type === 'text' && this.secretInputs.length > 0) {
-      const raw = String(node.config.text ?? '');
-      if (this.secretInputs.some(name => raw.includes(`inputs.${name}`))) {
-        return `text (secret, ${String(action.text ?? '').length} chars)`;
-      }
-    }
+    if (action.type === 'text') return 'text';
     return describeAction(action);
   }
 
@@ -1263,105 +1239,6 @@ export class Interpreter {
     }
     if (previous !== undefined) this.state.lastFrameHash = previous;
     return latest;
-  }
-
-  /**
-   * Action nodes reachable along the main path, for recognizing a screen that
-   * is already a few steps ahead. Stops at the first non-action node so the
-   * jump never skips a branch, a variable assignment, or a read.
-   */
-  private lookahead(node: FlowNode, depth = 3): FlowNode[] {
-    const out: FlowNode[] = [];
-    const seen = new Set<string>([node.id]);
-    let cursor: FlowNode | undefined = node;
-    while (cursor !== undefined && out.length < depth) {
-      const port = this.forwardPort(cursor);
-      const nextId = port === undefined || port === 'error' ? undefined : cursor.next[port];
-      if (nextId === undefined || seen.has(nextId)) break;
-      seen.add(nextId);
-      const next: FlowNode | undefined = this.document.nodes[nextId];
-      if (next === undefined || !isActionType(next.type)) break;
-      out.push(next);
-      cursor = next;
-    }
-    return out;
-  }
-
-  /**
-   * Ask the vision model which state the screen is really in when it does not
-   * match a node's expectation.
-   * @returns what to do, or undefined when the model cannot place the screen.
-   */
-  private async diagnose(node: FlowNode, previous: string | undefined, frame: FlowFrame | undefined): Promise<
-    | { kind: 'expected'; reason: string }
-    | { kind: 'before'; reason: string }
-    | { kind: 'ahead'; jump: string; nodeName: string; reason: string }
-    | undefined
-  > {
-    const expected = node.verify?.mode === 'vision' ? node.verify.prompt?.trim() : undefined;
-    if (expected === undefined || expected === '') return undefined;
-    const labels: Record<string, string> = { expected };
-    const beforeText = this.beforeDescription(node, previous);
-    if (beforeText !== undefined) labels.before = beforeText;
-    const ahead = this.lookahead(node).filter(candidate => candidate.verify?.mode === 'vision' && (candidate.verify.prompt ?? '').trim() !== '');
-    ahead.forEach((candidate, index) => { labels[`ahead${index + 1}`] = String(candidate.verify?.prompt).trim(); });
-    if (labels.before === undefined && ahead.length === 0) return undefined;
-    const shot = frame ?? await this.capture(`node-${node.id}-diagnose`);
-    let verdict: { label: string; reason: string };
-    try {
-      verdict = await this.visionClassify(shot, labels, `The workflow step "${node.name}" just ran. Decide which description the CURRENT screen matches best. Pick "unknown" when none clearly matches (a different page, an unexpected dialog, an error).`);
-    } catch (error) {
-      this.host.log('warn', `automatic diagnosis failed: ${error instanceof Error ? error.message : String(error)}`);
-      return undefined;
-    }
-    this.host.log('info', `diagnosis for "${node.name}": ${verdict.label} — ${verdict.reason}`);
-    if (verdict.label === 'expected') return { kind: 'expected', reason: verdict.reason };
-    if (verdict.label === 'before') return { kind: 'before', reason: verdict.reason };
-    const match = /^ahead(\d+)$/.exec(verdict.label);
-    if (match !== null) {
-      const reached = ahead[Number(match[1]) - 1];
-      const port = reached === undefined ? undefined : this.forwardPort(reached);
-      const jump = reached === undefined || port === undefined ? undefined : reached.next[port];
-      if (reached !== undefined && jump !== undefined) {
-        // Nodes the target already passed count as visited, so the run panel
-        // and `nodes.<id>` expressions reflect the skip.
-        for (const skipped of [node, ...ahead.slice(0, Number(match[1]))]) {
-          if (skipped.id !== node.id) this.bumpResult(skipped.id, { status: 'passed', port: 'next' });
-        }
-        return { kind: 'ahead', jump, nodeName: reached.name, reason: verdict.reason };
-      }
-    }
-    return undefined;
-  }
-
-  /** What the screen looked like before this node acted, when the graph says. */
-  private beforeDescription(node: FlowNode, previous: string | undefined): string | undefined {
-    if (node.precondition?.mode === 'vision' && (node.precondition.prompt ?? '').trim() !== '') return node.precondition.prompt?.trim();
-    const prior = previous === undefined ? undefined : this.document.nodes[previous];
-    if (prior === undefined) return undefined;
-    if (prior.verify?.mode === 'vision' && (prior.verify.prompt ?? '').trim() !== '') return prior.verify.prompt?.trim();
-    if (prior.type !== 'wait_until') return undefined;
-    try {
-      const condition = toCondition(prior.config.condition, `${prior.id}.condition`);
-      return condition.kind === 'vision' ? condition.prompt : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** A failed precondition may mean the target is ahead; jump when it clearly is. */
-  private async recoverFromMismatch(node: FlowNode, previous: string | undefined, frame: FlowFrame | undefined, _what: string): Promise<NodeStep | undefined> {
-    if (!this.autoRecover) return undefined;
-    const diagnosis = await this.diagnose(node, previous, frame);
-    if (diagnosis?.kind === 'expected') {
-      // The node's own effect is already on screen: it was done earlier.
-      return { port: 'next', reason: `auto-recovered: ${diagnosis.reason}`, retried: true };
-    }
-    if (diagnosis?.kind === 'ahead') {
-      this.host.log('warn', `node "${node.name}": the screen is already at "${diagnosis.nodeName}"; continuing from there`);
-      return { port: 'next', jump: diagnosis.jump, reason: `auto-recovered: screen already past "${diagnosis.nodeName}" — ${diagnosis.reason}`, retried: true };
-    }
-    return undefined;
   }
 
   private async runWaitUntil(node: FlowNode, config: { condition: Condition; timeoutSec: number; pollMs: number }): Promise<NodeStep> {
@@ -1482,7 +1359,14 @@ export class Interpreter {
     if (this.depth + 1 > MAX_DEPTH) throw new NodeFailure(node.id, `subflow depth limit ${MAX_DEPTH} reached`);
     const id = String(config.workflow ?? '');
     const child = await this.host.loadSubflow(id);
-    const inputs = (config.inputs ?? {}) as Record<string, unknown>;
+    const inputs = { ...(config.inputs as Record<string, unknown> | undefined) };
+    const bindings = node.config.inputs as Record<string,unknown> | undefined;
+    for (const [name,raw] of Object.entries(bindings ?? {})) {
+      const key = directSecret(raw, new Set(this.secretInputs));
+      if (key && child.inputs[name]?.type !== 'secret') throw new Error('Subflow cannot downgrade a private input.');
+      if (!key && child.inputs[name]?.type === 'secret') throw new Error('Bind subflow private inputs to a parent secret.');
+      if (key) inputs[name] = this.state.inputs[key];
+    }
     const missing = Object.entries(child.inputs)
       .filter(([name, spec]) => spec.required && inputs[name] === undefined && spec.default === undefined)
       .map(([name]) => name);
