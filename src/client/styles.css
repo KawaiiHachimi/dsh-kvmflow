@@ -15,7 +15,9 @@
 .kvmflow-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .kvmflow-title { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.3; white-space: nowrap; }
 .kvmflow-head-right { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0; flex: 0 1 auto; }
-.kvmflow-tabs { display: flex; overflow-x: auto; scrollbar-width: thin; gap: 4px; border-bottom: 1px solid var(--dsw-alias-border-l1); margin: 6px 0 12px; position: sticky; top: 0; z-index: 20; background: var(--dsw-alias-bg-base); }
+.kvmflow-top { position: sticky; top: 0; z-index: 20; background: var(--dsw-alias-bg-base); box-shadow: 0 -64px 0 0 var(--dsw-alias-bg-base); }
+.kvmflow-title-hidden > .kvmflow-head { display: none; }
+.kvmflow-tabs { display: flex; overflow-x: auto; scrollbar-width: thin; gap: 4px; border-bottom: 1px solid var(--dsw-alias-border-l1); margin: 6px 0 12px; background: var(--dsw-alias-bg-base); }
 .kvmflow-tab { flex: none; white-space: nowrap; appearance: none; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); padding: 6px 10px 7px; font: inherit; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; border-radius: 6px 6px 0 0; }
 @media (hover: hover) {
   .kvmflow-tab:hover { color: var(--dsw-alias-label-primary); background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 70%, transparent); }
