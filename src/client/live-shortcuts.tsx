@@ -197,7 +197,17 @@ export function ShortcutControls({ t, notify, keyboardLocked, onShortcut }: Shor
         return h('div', { key: `preset-${entry.label}`, className: 'kvmflow-preset-row' },
           h('span', { className: cn('kvmflow-mono', hidden ? 'kvmflow-muted' : '') }, `${entry.label}  ·  ${formatShortcutKeys(entry.keys)}`),
           hidden
-            ? h('span', { className: 'kvmflow-hint' }, t('已隐藏', 'hidden'))
+            ? h('span', { className: 'kvmflow-actions' },
+              h('span', { className: 'kvmflow-hint' }, t('已隐藏', 'hidden')),
+              h(Btn, {
+                small: true,
+                'aria-label': t(`恢复预设 ${entry.label}`, `Restore preset ${entry.label}`),
+                title: t(`恢复预设 ${entry.label}`, `Restore preset ${entry.label}`),
+                onClick: () => {
+                  saveHiddenPresets(hiddenPresets.filter(label => label !== entry.label));
+                  notify(t(`已恢复预设快捷键 ${entry.label}`, `Preset shortcut ${entry.label} restored`), 'ok');
+                },
+              }, t('恢复', 'Restore')))
             : h(Btn, {
               small: true,
               kind: 'danger',

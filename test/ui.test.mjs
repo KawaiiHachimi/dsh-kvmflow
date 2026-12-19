@@ -1053,9 +1053,10 @@ test('live tab: the + button adds a custom shortcut, which sends its chord and c
   await settle(200);
   const row = () => [...document.querySelectorAll('.kvmflow-card .kvmflow-actions button')].map(button => button.textContent.trim());
   assert.ok(row().includes('+'), 'the row ends with a + button');
-  for (const label of ['Tab','Shift+Tab','Alt+Tab','Ctrl+Shift+Esc','Alt+F4','F11','Backspace','Delete','Up','Down','Left','Right']) {
+  for (const label of ['Tab','Shift+Tab','Alt+Tab','Ctrl+Shift+Esc','Alt+F4','F11','Delete']) {
     assert.ok(row().includes(label), `preset ${label} is available above the fold without adding a custom shortcut`);
   }
+  for (const label of ['Backspace','Up','Down','Left','Right']) assert.equal(row().includes(label), false, `${label} is not included as a preset`);
 
   // A single key that the host browser would otherwise capture can be sent from a preset.
   hidEvents.length = 0;
@@ -1114,6 +1115,13 @@ test('live tab: the + button adds a custom shortcut, which sends its chord and c
   assert.equal(row().includes('Ctrl+Alt+Del'), false, 'hidden preset leaves the row');
   assert.deepEqual(JSON.parse(dom.window.localStorage.getItem('kvmflow.shortcuts.hidden')), ['Ctrl+Alt+Del']);
   assert.ok(document.querySelector('.kvmflow-preset-row.kvmflow-muted, .kvmflow-modal').textContent.includes('已隐藏'), 'hidden preset is marked in the dialog');
+  await click(document.querySelector('button[aria-label="隐藏预设 Tab"]'));
+  assert.equal(row().includes('Tab'), false);
+  const restoreTab = document.querySelector('button[aria-label="恢复预设 Tab"]');
+  assert.ok(restoreTab, 'each hidden preset offers its own restore button');
+  await click(restoreTab);
+  assert.ok(row().includes('Tab'), 'the hidden preset returns to the live shortcut row');
+  assert.deepEqual(JSON.parse(dom.window.localStorage.getItem('kvmflow.shortcuts.hidden')), ['Ctrl+Alt+Del'], 'restoring one preset leaves the others hidden');
 
   // Adding beyond the old 12-item limit keeps every earlier shortcut.
   for (let index = 1; index <= 13; index += 1) {
