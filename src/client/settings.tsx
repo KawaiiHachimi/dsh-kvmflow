@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { createElement as h, useEffect, useState } from 'react';
-import { Card, Btn, cn, ConfirmButton, Modal, Field } from './ui';
+import { Card, Btn, cn, ConfirmButton, Modal, Field, DisclosureSummary } from './ui';
 import { ModelSettings } from './model-settings';
 import { hardwareNames } from '../shared/hardware';
 import type { PanelContext } from './panel-context';
@@ -290,7 +290,7 @@ export function DevicesTab(shared: PanelContext) {
           }),
         ),
         secure ? h('details', { className: 'wide kvmflow-advanced' },
-          h('summary', null, t('高级设置 · 设备证书', 'Advanced · Device certificate'),
+          h(DisclosureSummary, null, t('高级设置 · 设备证书', 'Advanced · Device certificate'),
             pendingPin && pendingPin !== form.fingerprint ? t('（待核对）', ' (review required)') : ''),
           h(Field, { label: 'SHA-256', className: 'wide',
           hint: t('默认使用系统信任。自签名证书请读取并核对指纹，确认后仅信任该证书。', 'System trust by default. For a self-signed device, inspect and verify its fingerprint before pinning.') },

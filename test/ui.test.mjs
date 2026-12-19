@@ -533,8 +533,14 @@ test('settings persist and a node can open the run form with the correct start',
   await click(document.querySelector('.kvmflow-head-right button[aria-label="设置"]'));
   const settings = document.querySelector('.kvmflow-settings');
   assert.ok(settings && settings.textContent.includes('视觉模型'));
-  assert.equal(settings.querySelector('details').open,false,'per-stage model controls start collapsed');
-  await click(settings.querySelector('details summary'));
+  assert.equal(settings.querySelector('details').open,true,'per-stage model controls start expanded');
+  assert.ok(settings.textContent.includes('建议关闭思考'), 'execution model guidance recommends turning reasoning off');
+  const settingsSummary = settings.querySelector('details > summary');
+  assert.ok(settingsSummary.matches('.kvmflow-disclosure-summary'));
+  assert.ok(settingsSummary.querySelector(':scope > .kvmflow-disclosure-chevron > svg.kvmflow-glyph > path'), 'settings disclosure uses the Solar icon');
+  const disclosureCss = [...document.querySelectorAll('.kvmflow-root style')].map(style=>style.textContent).join('\n');
+  assert.match(disclosureCss, /\.kvmflow-disclosure-summary::-webkit-details-marker\s*\{[^}]*display:\s*none/);
+  assert.match(disclosureCss, /details\[open\] > \.kvmflow-disclosure-summary > \.kvmflow-disclosure-chevron\s*\{[^}]*rotate\(90deg\)/);
   assert.deepEqual([...byText('.kvmflow-settings-field','思考强度').querySelectorAll('option')].map(o=>o.value),['','fast']);
   assert.ok(!settings.textContent.includes('画布外观'));
   await click(settings.querySelector('input[type=checkbox]'));
@@ -696,9 +702,13 @@ test('live tab persists ASCII commands to disk history file and shows red dot wh
 
   // Panel is collapsed by default; clicking History (2) expands it.
   assert.equal(document.querySelector('.kvmflow-history-panel'), null, 'history panel collapsed by default');
-  await click(byText('button', '历史 (2)'));
+  const historyButton = byText('button', '历史 (2)');
+  const historyGlyph = () => historyButton.querySelector('.kvmflow-disclosure-chevron svg path').getAttribute('d');
+  const collapsedHistoryGlyph = historyGlyph();
+  await click(historyButton);
   await settle(60);
   assert.ok(document.querySelector('.kvmflow-history-panel'), 'history panel expanded');
+  assert.notEqual(historyGlyph(), collapsedHistoryGlyph, 'history expansion uses the library chevron direction');
 
   const rows = [...document.querySelectorAll('.kvmflow-history-text')].map(el => el.textContent);
   assert.deepEqual(rows, ['whoami', 'ipconfig /all'], 'most recent command first');
@@ -1043,6 +1053,20 @@ test('live tab: the + button adds a custom shortcut, which sends its chord and c
   await settle(200);
   const row = () => [...document.querySelectorAll('.kvmflow-card .kvmflow-actions button')].map(button => button.textContent.trim());
   assert.ok(row().includes('+'), 'the row ends with a + button');
+  for (const label of ['Tab','Shift+Tab','Alt+Tab','Ctrl+Shift+Esc','Alt+F4','F11','Backspace','Delete','Up','Down','Left','Right']) {
+    assert.ok(row().includes(label), `preset ${label} is available above the fold without adding a custom shortcut`);
+  }
+
+  // A single key that the host browser would otherwise capture can be sent from a preset.
+  hidEvents.length = 0;
+  await click([...document.querySelectorAll('.kvmflow-actions button')].find(button => button.textContent.trim() === 'Tab'));
+  await settle(160);
+  assert.deepEqual(hidEvents.flat().filter(event => event[0] === 'keyboard' && event[2] === true).map(event => event[1]), ['Tab']);
+  hidEvents.length = 0;
+  await click([...document.querySelectorAll('.kvmflow-actions button')].find(button => button.textContent.trim() === 'Ctrl+Shift+Esc'));
+  await settle(160);
+  assert.deepEqual(hidEvents.flat().filter(event => event[0] === 'keyboard' && event[2] === true).map(event => event[1]), ['ControlLeft','ShiftLeft','Escape']);
+  hidEvents.length = 0;
 
   // `Ctrl+Alt+Del` also contains a '+', so match the add button exactly.
   await click([...document.querySelectorAll('.kvmflow-actions button')].find(button => button.textContent.trim() === '+'));
@@ -1050,7 +1074,7 @@ test('live tab: the + button adds a custom shortcut, which sends its chord and c
   const dialog = document.querySelector('[role="dialog"]');
   assert.ok(dialog && dialog.textContent.includes('自定义快捷键'), 'shortcut dialog opened');
 
-  // The dialog captures real key presses: hold Ctrl+Shift, then press Escape.
+  // The dialog captures real key presses: hold Ctrl+Shift, then press F10.
   const capture = dialog.querySelector('.kvmflow-capture');
   assert.ok(capture, 'key capture area rendered');
   const press = async (code, key) => {
@@ -1062,25 +1086,25 @@ test('live tab: the + button adds a custom shortcut, which sends its chord and c
   await press('ShiftLeft', 'Shift');
   await settle(60);
   assert.match(document.querySelector('.kvmflow-capture-keys').textContent, /Ctrl\+Shift/, 'held modifiers preview while pressing');
-  await press('Escape', 'Escape');
+  await press('F10', 'F10');
   await settle(80);
   assert.equal(document.querySelector('[role="dialog"]'), null, 'dialog closes as soon as the chord is pressed');
-  assert.ok(row().includes('Ctrl+Shift+Esc'), 'new shortcut button rendered with the derived label');
-  assert.equal(JSON.parse(dom.window.localStorage.getItem('kvmflow.shortcuts'))[0].label, 'Ctrl+Shift+Esc');
+  assert.ok(row().includes('Ctrl+Shift+F10'), 'new shortcut button rendered with the derived label');
+  assert.equal(JSON.parse(dom.window.localStorage.getItem('kvmflow.shortcuts'))[0].label, 'Ctrl+Shift+F10');
 
   // Clicking the new button sends the chord to the target.
   hidEvents.length = 0;
-  await click([...document.querySelectorAll('.kvmflow-card .kvmflow-actions button')].find(button => button.textContent.trim() === 'Ctrl+Shift+Esc'));
+  await click([...document.querySelectorAll('.kvmflow-card .kvmflow-actions button')].find(button => button.textContent.trim() === 'Ctrl+Shift+F10'));
   await settle(120);
   const sent = hidEvents.flat().filter(event => event[0] === 'keyboard');
-  assert.deepEqual(sent.filter(event => event[2] === true).map(event => event[1]), ['ControlLeft', 'ShiftLeft', 'Escape']);
+  assert.deepEqual(sent.filter(event => event[2] === true).map(event => event[1]), ['ControlLeft', 'ShiftLeft', 'F10']);
 
   // Deleting it removes both the button and the stored entry.
   await click([...document.querySelectorAll('.kvmflow-actions button')].find(button => button.textContent.trim() === '+'));
   await settle(80);
-  await click(document.querySelector('button[aria-label="删除自定义 Ctrl+Shift+Esc"]'));
+  await click(document.querySelector('button[aria-label="删除自定义 Ctrl+Shift+F10"]'));
   await settle(80);
-  assert.equal(row().includes('Ctrl+Shift+Esc'), false, 'shortcut button removed');
+  assert.equal(row().includes('Ctrl+Shift+F10'), false, 'shortcut button removed');
   assert.deepEqual(JSON.parse(dom.window.localStorage.getItem('kvmflow.shortcuts')), []);
 
   // Presets are listed and can be hidden, then restored in one click.
@@ -1128,6 +1152,9 @@ test('rerun loads the selected historical record and asks for missing secrets', 
     enabled: { value: false }, password: { provided: true, secret: true } }, steps: [], trace: [], log: [] });
   await click(document.querySelector('.kvmflow-head-right button[aria-label="刷新"]'));
   await click(byText('[role="tab"]', '执行'));
+  const historySummary = byText('.kvmflow-run-fold > summary', '查看历史');
+  assert.ok(historySummary.matches('.kvmflow-disclosure-summary'));
+  assert.ok(historySummary.querySelector(':scope > .kvmflow-disclosure-chevron > svg.kvmflow-glyph > path'));
   await click(byText('.kvmflow-run-fold > summary', '查看历史'));
   await click(byText('.kvmflow-run-history-open','Rerun fixture'));
   await settle(100);
@@ -1155,14 +1182,23 @@ test('live tab AI smart recording starts, guides, takes over/hands back, and sto
   const engine = document.querySelector('select[aria-label="录制方式"]');
   assert.deepEqual([...engine.options].map(option=>option.value), ['cua','panel','session']);
   assert.equal(engine.value,'cua');
+  assert.ok(document.querySelector('.kvmflow-mode-tabs'));
+  const modeBarCss = [...document.querySelectorAll('.kvmflow-root style')].map(style=>style.textContent).join('\n');
+  assert.match(modeBarCss, /\.kvmflow-mode-tabs\s*\{[^}]*border:\s*0;[^}]*background:\s*var\(--dsw-alias-bg-layer-2\)/,'AI and manual recording share a shaded strip without an outline');
+  assert.equal(document.querySelector('.kvmflow-ai-start details'),null,'recording options are not folded under Advanced');
+  assert.ok([...document.querySelectorAll('.kvmflow-ai-start label')].some(node=>node.textContent.includes('录制名称')),'recording name is directly visible');
+  const nameInput = [...document.querySelectorAll('.kvmflow-card input')].find(input => (input.getAttribute('placeholder') ?? '').includes('关闭系统自动更新'));
+  assert.ok(nameInput,'recording name is available without expanding a section');
+  const fieldLabels = () => [...document.querySelectorAll('.kvmflow-ai-start .kvmflow-field > label')].map(node=>node.textContent);
+  assert.deepEqual(fieldLabels().slice(0,3),['录制名称','任务目标','预期结果'],'recording name is directly above the goal');
   assert.equal(document.querySelectorAll('.kvmflow-card button.primary').length,1);
   assert.equal(document.querySelector('.kvmflow-ai-start input[type=number]'),null);
   assert.equal(document.querySelector('.kvmflow-ai-start input[placeholder*="仅通过设置"]'),null);
   await act(async()=>{ engine.value='panel';engine.dispatchEvent(new dom.window.Event('change',{bubbles:true})); });
-  const trial = document.querySelector('.kvmflow-ai-start summary');
-  await click(trial);
   assert.ok(document.querySelector('.kvmflow-ai-start input[placeholder*="仅通过设置"]'));
-  const nameInput = [...document.querySelectorAll('.kvmflow-card input')].find(input => (input.getAttribute('placeholder') ?? '').includes('关闭系统自动更新'));
+  assert.ok(document.querySelector('.kvmflow-ai-start input[type=number]'));
+  assert.ok([...document.querySelectorAll('.kvmflow-ai-start label')].some(node=>node.textContent.includes('完成后自动智能编排')));
+  const actionLimitInput = document.querySelector('.kvmflow-ai-start input[type=number]');
   const goalArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(input => (input.getAttribute('placeholder') ?? '').includes('用一句话描述'));
   const expectedArea = [...document.querySelectorAll('.kvmflow-card textarea')].find(input => (input.getAttribute('placeholder') ?? '').includes('完成后画面'));
   assert.ok(nameInput && goalArea && expectedArea, 'AI form rendered');
@@ -1176,13 +1212,13 @@ test('live tab AI smart recording starts, guides, takes over/hands back, and sto
   await setField(nameInput, 'UI 智能录制');
   await setField(goalArea, '关闭自动更新');
   await setField(expectedArea, '系统设置显示自动更新已关闭');
-  await setField(trial.parentElement.querySelector('input[type=number]'), '41');
+  await setField(actionLimitInput, '41');
   assert.ok(byText('.kvmflow-ai-start [role=alert]','1–40'));
   assert.equal(byText('.kvmflow-ai-start button','开始 AI 智能录制').disabled,true);
   const auto = byText('.kvmflow-card label','完成后自动智能编排').querySelector('input');
   assert.equal(auto.checked,false);
   await click(auto);
-  await setField(trial.parentElement.querySelector('input[type=number]'), '2');
+  await setField(actionLimitInput, '2');
   await click(byText('.kvmflow-card button', '开始 AI 智能录制'));
   await settle(120);
   const startCall = calls.find(([method]) => method === 'smart.start');
@@ -2049,8 +2085,12 @@ test('recording library searches, filters, edits legacy marks inline and keeps r
   const logButton = () => byText('.kvmflow-rec-disclosure', '智能录制日志');
   assert.equal(evidenceButton().getAttribute('aria-expanded'), 'false');
   assert.equal(logButton().getAttribute('aria-expanded'), 'false');
+  const stateGlyph = button => button.querySelector('.kvmflow-rec-disclosure-state svg path').getAttribute('d');
+  assert.equal(stateGlyph(evidenceButton()), stateGlyph(logButton()), 'collapsed disclosures share the same right-pointing glyph');
+  const collapsedEvidenceGlyph = stateGlyph(evidenceButton());
   await click(evidenceButton());
   assert.equal(evidenceButton().getAttribute('aria-expanded'), 'true');
+  assert.notEqual(stateGlyph(evidenceButton()), collapsedEvidenceGlyph, 'expanded evidence switches to the down chevron');
   assert.equal(document.querySelectorAll('.kvmflow-rec-event-row').length, 2);
   assert.ok(byText('.kvmflow-rec-event-row', '文本输入（内容已隐藏）'));
   assert.ok(!bodyText().includes(rawText) && !bodyText().includes('SECOND-SECRET-VALUE'), 'expanded raw evidence never echoes typed text');

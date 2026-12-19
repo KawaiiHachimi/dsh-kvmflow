@@ -31,6 +31,15 @@ export function Glyph(props: any): any {
 }
 export const icon = (name: string, size = 15, className?: string) => h(Glyph, { name, size, className });
 
+/** Shared disclosure header: the native marker is replaced by a library chevron. */
+export function DisclosureSummary(props: any): any {
+  const { children, leadingIcon, className, ...rest } = props;
+  return h('summary', { ...rest, className: cn('kvmflow-disclosure-summary', className) },
+    h('span', { className: 'kvmflow-disclosure-chevron' }, icon('right', 13)),
+    leadingIcon === undefined ? null : icon(leadingIcon, 12),
+    h('span', { className: 'kvmflow-disclosure-label' }, children));
+}
+
 export function formatTime(at?: number): string {
   if (typeof at !== 'number' || at <= 0) return '';
   const date = new Date(at);
@@ -253,7 +262,7 @@ export function ObservationSummary({ stats, t }: any): any {
   const tokens = stats.usageReports === 0 ? t('未上报', 'not reported') :
     stats.usageReports < stats.modelRequests ? t(`${stats.tokens}（部分）`, `${stats.tokens} (partial)`) : String(stats.tokens);
   return h('details', { className: 'kvmflow-hint' },
-    h('summary', { style: { cursor: 'pointer' } },
+    h(DisclosureSummary, null,
       t(`截图 ${stats.snapshots} · 发给会话 ${stats.agentImages} · 视觉请求 ${stats.modelRequests}`,
         `${stats.snapshots} captures · ${stats.agentImages} to chat · ${stats.modelRequests} vision requests`)),
     h('div', { className: 'kvmflow-run-stats' },

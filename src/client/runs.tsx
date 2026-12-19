@@ -2,7 +2,7 @@ import { createElement as h, useCallback, useEffect, useRef, useState } from 're
 import type { PanelContext } from './panel-context';
 import RUN_CSS from './run-ui.css';
 import {
-  Btn, Card, CardActions, Empty, ObservationSummary, Pill, StatusPill,
+  Btn, Card, CardActions, Empty, ObservationSummary, Pill, StatusPill, DisclosureSummary,
   cn, formatDateTime, formatTime, statusLabel, statusTone,
 } from './ui';
 import { RunPreview } from './run-preview';
@@ -273,7 +273,7 @@ export function RunsTab(shared: RunsContext): any {
             h(RunFocusTrace, { shared: ctx, t, focusTrace, nodeName, onClose: () => setFocusNode(undefined) }),
             h('div', { className: 'kvmflow-run-folds' },
               graphRun ? h('details', { className: 'kvmflow-run-fold', key: `graph-${current.id}` },
-                h('summary', null, t(`运行图（访问 ${current.visits ?? 0} 个节点）`, `Run graph (${current.visits ?? 0} node visits)`)),
+                h(DisclosureSummary, null, t(`运行图（访问 ${current.visits ?? 0} 个节点）`, `Run graph (${current.visits ?? 0} node visits)`)),
                 h('div', { className: 'kvmflow-run-fold-body' },
                   h(RunGraph, {
                     key: current.id,
@@ -313,7 +313,7 @@ export function RunsTab(shared: RunsContext): any {
         current === undefined
           ? h('div', { className: 'kvmflow-hint' }, '—')
           : h('details', { className: 'kvmflow-run-fold' },
-            h('summary', null, t(`查看日志（${current.log?.length ?? 0}）`, `Show log (${current.log?.length ?? 0})`)),
+            h(DisclosureSummary, null, t(`查看日志（${current.log?.length ?? 0}）`, `Show log (${current.log?.length ?? 0})`)),
             h('div', { className: 'kvmflow-run-fold-body' },
               h('div', { className: 'kvmflow-log kvmflow-run-log-scroll' },
                 (current.log ?? []).slice(-80).reverse().map((entry: any, index: number) => h('div', {

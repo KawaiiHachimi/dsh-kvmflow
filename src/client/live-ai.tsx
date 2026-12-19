@@ -83,6 +83,10 @@ export function AiStartForm({ shared, cuaRunning }: AiStartFormProps): any {
   const invalidLimit = engine === 'panel' && actionLimit !== '' &&
     (!Number.isInteger(Number(actionLimit)) || Number(actionLimit) < 1 || Number(actionLimit) > 40);
   return <div className="kvmflow-col kvmflow-ai-start">
+    <Field label={t('录制名称','Recording name')}>
+      <input className="kvmflow-input" value={name} placeholder={t('例如：关闭系统自动更新','e.g. Turn off automatic updates')}
+        onChange={event=>setName(event.currentTarget.value)}/>
+    </Field>
     <Field label={t('任务目标','Goal')}>
       <textarea className="kvmflow-input kvmflow-textarea compact" value={goal}
         placeholder={t('用一句话描述要完成的任务','Describe the task in one sentence')}
@@ -102,28 +106,19 @@ export function AiStartForm({ shared, cuaRunning }: AiStartFormProps): any {
       </select>
     </Field>
     {engine==='session' && <div className="kvmflow-hint">{t('在新会话中发送提示后才会开始。','Send the prompt in the new session to begin.')}</div>}
-    <details className="kvmflow-advanced">
-      <summary>{t('高级选项','Advanced options')}{engine==='panel' && actionLimit && ` · ${actionLimit}`}</summary>
-      <div className="kvmflow-col">
-        <Field label={t('录制名称','Recording name')}>
-          <input className="kvmflow-input" value={name} placeholder={t('例如：关闭系统自动更新','e.g. Turn off automatic updates')}
-            onChange={event=>setName(event.currentTarget.value)}/>
-        </Field>
-        {engine!=='cua' && <Field label={t('操作路线（可选）','Route constraint (optional)')}>
-          <input className="kvmflow-input" value={routeHint} placeholder={t('例如：仅通过设置操作','e.g. Only use Settings')}
-            onChange={event=>setRouteHint(event.currentTarget.value)}/>
-        </Field>}
-        {engine==='panel' && <>
-          <Field label={t('操作次数上限（1–40）','Maximum actions (1–40)')}>
-            <input className="kvmflow-input" type="number" min={1} max={40} step={1} value={actionLimit}
-              aria-invalid={invalidLimit} placeholder={t('留空不额外限制','No extra limit')}
-              onChange={event=>setActionLimit(event.currentTarget.value)}/>
-          </Field>
-          <label className="kvmflow-checkline"><input type="checkbox" checked={autoArrange} onChange={event=>setAutoArrange(event.currentTarget.checked)}/>
-            {t('完成后自动智能编排','Automatically arrange after recording')}</label>
-        </>}
-      </div>
-    </details>
+    {engine!=='cua' && <Field label={t('操作路线（可选）','Route constraint (optional)')}>
+      <input className="kvmflow-input" value={routeHint} placeholder={t('例如：仅通过设置操作','e.g. Only use Settings')}
+        onChange={event=>setRouteHint(event.currentTarget.value)}/>
+    </Field>}
+    {engine==='panel' && <>
+      <Field label={t('操作次数上限（1–40）','Maximum actions (1–40)')}>
+        <input className="kvmflow-input" type="number" min={1} max={40} step={1} value={actionLimit}
+          aria-invalid={invalidLimit} placeholder={t('留空不额外限制','No extra limit')}
+          onChange={event=>setActionLimit(event.currentTarget.value)}/>
+      </Field>
+      <label className="kvmflow-checkline"><input type="checkbox" checked={autoArrange} onChange={event=>setAutoArrange(event.currentTarget.checked)}/>
+        {t('完成后自动智能编排','Automatically arrange after recording')}</label>
+    </>}
     {invalidLimit && <div role="alert" className="kvmflow-notice err">{t('操作次数上限须为 1–40 的整数。','The action limit must be a whole number from 1 to 40.')}</div>}
     {engine==='panel' && autoArrange && <div className="kvmflow-hint">{t('仅已确认步骤可自动生成草稿，不会执行。','Only confirmed steps can be drafted automatically. No playback.')}</div>}
     {engine!=='cua' && routeHint.trim() && <div className="kvmflow-hint">{t('限定路线：','Route: ')}{routeHint}</div>}

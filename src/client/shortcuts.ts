@@ -119,6 +119,18 @@ export const DEFAULT_SHORTCUTS: Array<{ label: string; keys: string[] }> = [
   { label: 'F2', keys: ['F2'] },
   { label: 'F12', keys: ['F12'] },
   { label: 'Win', keys: ['MetaLeft'] },
+  { label: 'Tab', keys: ['Tab'] },
+  { label: 'Shift+Tab', keys: ['ShiftLeft', 'Tab'] },
+  { label: 'Alt+Tab', keys: ['AltLeft', 'Tab'] },
+  { label: 'Ctrl+Shift+Esc', keys: ['ControlLeft', 'ShiftLeft', 'Escape'] },
+  { label: 'Alt+F4', keys: ['AltLeft', 'F4'] },
+  { label: 'F11', keys: ['F11'] },
+  { label: 'Backspace', keys: ['Backspace'] },
+  { label: 'Delete', keys: ['Delete'] },
+  { label: 'Up', keys: ['ArrowUp'] },
+  { label: 'Down', keys: ['ArrowDown'] },
+  { label: 'Left', keys: ['ArrowLeft'] },
+  { label: 'Right', keys: ['ArrowRight'] },
 ];
 
 /** Hard ceiling for stored custom shortcuts; well above any practical number. */

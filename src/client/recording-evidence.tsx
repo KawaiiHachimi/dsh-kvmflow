@@ -63,7 +63,7 @@ export function RecordingEvidence(props: any): any {
       icon('detailed', 14),
       h('span', { className: 'kvmflow-rec-disclosure-label' },
         t(`原始证据（${events.length} 条事件）`, `Raw evidence (${events.length} events)`)),
-      h('span', { className: 'kvmflow-rec-disclosure-state' }, open ? t('收起', 'Hide') : t('展开', 'Show')),
+      h('span', { className: 'kvmflow-rec-disclosure-state' }, icon(open ? 'down' : 'right', 14)),
     ),
     open ? h('div', { className: 'kvmflow-rec-evidence-body' },
       h('div', { className: 'kvmflow-hint', style: { margin: 0 } },
@@ -110,7 +110,7 @@ export function RecordingLog(props: any): any {
       icon('history', 14),
       h('span', { className: 'kvmflow-rec-disclosure-label' },
         t(`智能录制日志（${entries.length} 条）`, `Smart recording log (${entries.length})`)),
-      h('span', { className: 'kvmflow-rec-disclosure-state' }, open ? t('收起', 'Hide') : t('展开', 'Show')),
+      h('span', { className: 'kvmflow-rec-disclosure-state' }, icon(open ? 'down' : 'right', 14)),
     ),
     open ? h('div', { className: 'kvmflow-rec-log-list' }, entries.slice(-40).map((entry: any, index: number) => {
       const text = safeLogText(t, entry?.text, secrets);

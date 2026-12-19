@@ -1,5 +1,5 @@
 import { createElement as h } from 'react';
-import { Btn, Card, StatusPill, cn, formatTime } from './ui';
+import { Btn, Card, StatusPill, cn, formatTime, DisclosureSummary } from './ui';
 import type { LiveContext } from './live-context';
 
 interface CuaCardProps {
@@ -53,7 +53,7 @@ export function CuaCard({ shared, session, onReview }: CuaCardProps): any {
         h('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, session.blockedReason ?? session.error ?? ''),
       ) : null,
       Array.isArray(session.log) && session.log.length > 0 ? <details className="kvmflow-advanced">
-        <summary>{t('后台操作记录','Background activity')}</summary>
+        <DisclosureSummary>{t('后台操作记录','Background activity')}</DisclosureSummary>
         {h('div', { className: 'kvmflow-smart-log' }, session.log.slice(-8).map((entry: any, index: number) => h('div', { key: `${entry.at}-${index}`, className: cn('kvmflow-smart-entry', entry.kind) },
         h('span', { className: 'kvmflow-smart-entry-kind' }, formatTime(entry.at)),
         h('span', { className: 'kvmflow-smart-entry-text' }, entry.text),

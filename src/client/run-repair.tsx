@@ -1,5 +1,5 @@
 import { createElement as h, useState } from 'react';
-import { Btn, cn, icon, ImageThumb, Modal } from './ui';
+import { Btn, cn, icon, ImageThumb, Modal, DisclosureSummary } from './ui';
 
 export function RepairChanges({ changes, t }: any) {
   return h('div', { className: 'kvmflow-col' }, ...changes.map((change: any, i: number) => {
@@ -206,7 +206,7 @@ export function HotRetry({ shared, current, onRun }: any) {
         plan.changes.map((change: any) => h('div', { key: change.id, className: 'kvmflow-step' },
           h('strong', null, !change.before ? t('新增', 'Added') : !change.after ? t('移除', 'Removed') : t('修改', 'Changed'), ' · ', change.name || change.id),
           [change.before, change.after].map((fields: any, index: number) => fields ? h('details', { key: index },
-            h('summary', null, index ? t('新', 'New') : t('原', 'Old'), ' · ', describe(fields)),
+            h(DisclosureSummary, null, index ? t('新', 'New') : t('原', 'Old'), ' · ', describe(fields)),
             h('pre', { className: 'kvmflow-hint', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } },
               JSON.stringify(fields, null, 2))) : null)))) : null));
 }

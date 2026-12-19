@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { createElement as h } from 'react';
-import { Btn, Card, icon } from './ui';
+import { Btn, Card, DisclosureSummary } from './ui';
 import type { LiveContext } from './live-context';
 
 interface HardwareDiagnosticsProps {
@@ -88,7 +88,7 @@ export function HardwareDiagnostics(props: HardwareDiagnosticsProps): any {
       ? h('div', { className: 'kvmflow-hint' }, t('相对移动用于手动预览。录制和执行前请切回绝对坐标。', 'Relative movement is for manual preview. Switch to absolute before recording or playback.'))
       : null,
     h('details', { className: 'kvmflow-diagnostics' },
-      h('summary', null, icon('info', 12), ` ${t('硬件诊断', 'Hardware diagnostics')}`),
+      h(DisclosureSummary, { leadingIcon: 'info' }, t('硬件诊断', 'Hardware diagnostics')),
       h('dl', { className: 'kvmflow-kv' }, ...deviceRows.map(([label, value]) =>
         h(React.Fragment, { key: label }, h('dt', null, label), h('dd', null, value)))),
       ocrAvailable ? h(Btn, { small: true, disabled: !!busy, onClick: onOcr }, t('识别屏幕文字', 'Read screen text')) : null,

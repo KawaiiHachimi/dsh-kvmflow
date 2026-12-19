@@ -1,5 +1,5 @@
 import { createElement as h } from 'react';
-import { Btn, Card, cn, ConfirmButton, formatDateTime, Pill, statusLabel, statusTone } from './ui';
+import { Btn, Card, cn, ConfirmButton, formatDateTime, Pill, statusLabel, statusTone, DisclosureSummary } from './ui';
 
 /**
  * History is a read-only index. Selecting a row loads its detail once; the
@@ -31,7 +31,7 @@ export function RunHistory(props: any): any {
     runs.length === 0
       ? h('div', { className: 'kvmflow-hint' }, t('暂无历史。', 'No history.'))
       : h('details', { className: 'kvmflow-run-fold' },
-        h('summary', null, t(`查看历史（${runs.length}）`, `Show history (${runs.length})`)),
+        h(DisclosureSummary, null, t(`查看历史（${runs.length}）`, `Show history (${runs.length})`)),
         h('div', { className: 'kvmflow-run-fold-body' },
           h('div', { className: 'kvmflow-col' }, ...runs.map((entry: any) => {
             const isActive = entry.id === activeId;

@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { createElement as h, useEffect, useRef, useState } from 'react';
-import { Btn, ConfirmButton } from './ui';
+import { Btn, ConfirmButton, icon } from './ui';
 import type { LiveContext } from './live-context';
 
 interface LiveTextInputProps {
@@ -123,7 +123,8 @@ export function LiveTextInput(props: LiveTextInputProps): any {
         disabled: unrecorded || textHistory.length === 0,
         'aria-expanded': historyOpen,
         title: t('展开/收起输入历史', 'Toggle text input history'),
-      }, textHistory.length === 0 ? t('历史', 'History') : t(`历史 (${textHistory.length})`, `History (${textHistory.length})`)),
+      }, textHistory.length === 0 ? t('历史', 'History') : t(`历史 (${textHistory.length})`, `History (${textHistory.length})`),
+      h('span', { className: 'kvmflow-disclosure-chevron' }, icon(historyOpen ? 'down' : 'right', 12))),
     ),
     !unrecorded && historyOpen && textHistory.length > 0 ? h('div', { className: 'kvmflow-history-panel', 'aria-label': t('输入历史', 'Text history') },
       h('div', { className: 'kvmflow-history-head' },

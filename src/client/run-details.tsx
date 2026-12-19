@@ -1,5 +1,5 @@
 import { createElement as h } from 'react';
-import { Btn, cn, ConfirmButton, formatTime, ImageThumb, Pill, StepStatus } from './ui';
+import { Btn, cn, ConfirmButton, formatTime, ImageThumb, Pill, StepStatus, DisclosureSummary } from './ui';
 import { RepairChanges } from './run-repair';
 
 /** Final screen verification is the complement to the operator's decision. */
@@ -45,7 +45,7 @@ export function RunVars({ current, t }: any) {
     try { return JSON.stringify(value); } catch { return String(value); }
   };
   return h('details', { className: 'kvmflow-run-fold' },
-    h('summary', null, t(`变量（${keys.length}）`, `Variables (${keys.length})`)),
+    h(DisclosureSummary, null, t(`变量（${keys.length}）`, `Variables (${keys.length})`)),
     h('div', { className: 'kvmflow-run-fold-body' },
       h('dl', { className: 'kvmflow-run-vars' },
         ...keys.map(key => h('div', { key, className: 'kvmflow-run-var-row' },
@@ -80,7 +80,7 @@ export function RunTrace({ current, t, live, focusNode, setFocusNode, traceFilte
   const label = needle === '' ? t(`执行轨迹（${trace.length}）`, `Trace (${trace.length})`)
     : t(`匹配 ${visibleTrace.length} / ${trace.length}`, `${visibleTrace.length} / ${trace.length} matched`);
   return h('details', { className: 'kvmflow-run-fold' },
-    h('summary', null, label),
+    h(DisclosureSummary, null, label),
     h('div', { className: 'kvmflow-run-fold-body' },
       trace.length === 0 ? null : h('div', { className: 'kvmflow-trace-toolbar' },
         h('span', { className: 'kvmflow-hint' }, t('点选轨迹行查看节点与截图', 'Select a row to inspect the node and screenshots')),
@@ -115,7 +115,7 @@ export function RunTrace({ current, t, live, focusNode, setFocusNode, traceFilte
 export function RunLegacySteps({ shared, current, t }: any) {
   if (current.schema === 2) return null;
   return h('details', { className: 'kvmflow-run-fold', open: true },
-    h('summary', null, t(`步骤（${current.steps?.length ?? 0}）`, `Steps (${current.steps?.length ?? 0})`)),
+    h(DisclosureSummary, null, t(`步骤（${current.steps?.length ?? 0}）`, `Steps (${current.steps?.length ?? 0})`)),
     h('div', { className: 'kvmflow-run-fold-body' },
       h('div', { className: 'kvmflow-steps' }, (current.steps ?? []).map((step: any) => h('div', { key: step.id, className: cn('kvmflow-step', step.status) },
         h('div', { className: 'kvmflow-step-head' },
@@ -136,7 +136,7 @@ export function RunRepairHistory({ shared, current, t }: any) {
   const repairs: any[] = current.repairs ?? [];
   if (repairs.length === 0) return null;
   return h('details', { className: 'kvmflow-run-fold' },
-    h('summary', null, t(`AI 修复记录（${repairs.length}）`, `AI repair history (${repairs.length})`)),
+    h(DisclosureSummary, null, t(`AI 修复记录（${repairs.length}）`, `AI repair history (${repairs.length})`)),
     h('div', { className: 'kvmflow-run-fold-body' },
       ...repairs.slice(-8).map((repair: any, index: number) => h('div', { key: index, className: 'kvmflow-run-repair-row' },
         h('div', { className: 'kvmflow-actions' },
@@ -145,7 +145,7 @@ export function RunRepairHistory({ shared, current, t }: any) {
           h('span', { className: 'kvmflow-hint' }, `${formatTime(repair.at)} · ${repair.summary}`),
         ),
         repair.changes ? h('details', { className: 'kvmflow-advanced' },
-          h('summary', null, t('查看改动', 'Review changes')), h(RepairChanges, { changes: repair.changes, t })) : null,
+          h(DisclosureSummary, null, t('查看改动', 'Review changes')), h(RepairChanges, { changes: repair.changes, t })) : null,
         repair.candidateId ? h(Btn, { small: true, onClick: () => {
           shared.setWorkflowDraft((d: any) => ({ ...d, id: repair.candidateId }));
           shared.setTab('workflows');
