@@ -1035,6 +1035,10 @@ test('history detail stays read-only, has one Run again entry, and clearing retu
   await settle(220);
   assert.ok(byText('.kvmflow-card button', '中止'), 'the active run keeps its controls');
   assert.equal(byText('.kvmflow-run-item button', '再次执行'), undefined, 'history rows do not repeat the run action');
+  const historyRowButton = byText('.kvmflow-run-history-open', '历史只读');
+  assert.equal(getComputedStyle(historyRowButton).flexDirection, 'column');
+  assert.equal(getComputedStyle(historyRowButton).flexBasis, 'auto', 'row height follows its two lines rather than a 160px flex basis');
+  assert.equal(getComputedStyle(historyRowButton).flexGrow, '0');
 
   const offset = calls.length;
   await click(byText('.kvmflow-run-history-open', '历史只读'));

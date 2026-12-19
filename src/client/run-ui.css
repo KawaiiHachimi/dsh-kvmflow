@@ -16,7 +16,7 @@
 .kvmflow-run-fold-body { padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .kvmflow-run-folds { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .kvmflow-run-verify { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 4%, var(--dsw-alias-bg-layer-2)); }
-.kvmflow-run-history-open { appearance: none; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; padding: 0; display: flex; flex-direction: column; gap: 2px; flex: 1 1 160px; min-width: 0; cursor: pointer; }
+.kvmflow-run-history-open { appearance: none; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; padding: 0; display: flex; flex-direction: column; gap: 2px; flex: 0 0 auto; min-width: 0; max-width: 100%; cursor: pointer; }
 .kvmflow-run-history-open .kvmflow-device-name { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kvmflow-run-history-open .kvmflow-hint { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (hover: hover) { .kvmflow-run-history-open:hover .kvmflow-device-name { color: var(--dsw-alias-brand-primary); } }
