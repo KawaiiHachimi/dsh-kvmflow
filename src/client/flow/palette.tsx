@@ -1,5 +1,5 @@
 /** The node palette beside the canvas. */
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { DRAG_MIME } from './canvas';
 import { Icon } from './icons';
 import type { NodeTypeSpec, Translate } from './types';
@@ -19,6 +19,11 @@ export function Palette(props: {
   onAdd: (type: string) => void;
 }): ReactNode {
   const { catalog, t } = props;
+  const [picked, setPicked] = useState<string>();
+  const insert = (type: string) => {
+    setPicked(undefined);
+    props.onAdd(type);
+  };
   const needle = props.filter.trim().toLowerCase();
   const groups = useMemo(() => PALETTE.map(({ name, types }, group) => ({
     name,
@@ -33,7 +38,9 @@ export function Palette(props: {
         <Icon name="search" size={13} />
         <input className="kf-input kf-palette-search" placeholder={t('搜索节点…', 'Search nodes…')} value={props.filter} onChange={event => props.onFilter(event.target.value)} />
       </div>
-      <div className="kf-palette-hint">{props.selected === undefined ? t('点击添加步骤；拖到画布定位', 'Click to add a step; drag onto the canvas to place it') : t('点击：接在选中步骤之后', 'Click: continue after the selected step')}</div>
+      <div className="kf-palette-hint">{props.selected === undefined
+        ? t('单击选中，双击或按 Enter 添加。拖到画布可指定位置。', 'Click to select. Double-click or press Enter to add. Drag to place.')
+        : t('双击或按 Enter 接在选中节点后。拖到画布只放置，不连线。', 'Double-click or press Enter to connect after the selected node. Drag to place without connecting.')}</div>
       {groups.map(group => (
         <details key={group.group} className="kf-section" open={group.group !== 2 || !!needle}>
           <summary><Icon name="right" size={12} className="kf-section-caret" /><span className="kf-section-title">{t(group.name[0], group.name[1])}</span></summary>
@@ -44,9 +51,17 @@ export function Palette(props: {
                 type="button"
                 className={`kf-palette-item kf-cat-${spec.category}`}
                 draggable
-                onDragStart={event => { event.dataTransfer.setData(DRAG_MIME, spec.type); event.dataTransfer.effectAllowed = 'copy'; }}
-                onClick={() => props.onAdd(spec.type)}
-                title={t(spec.description[0], spec.description[1])}
+                aria-pressed={picked === spec.type}
+                onDragStart={event => { setPicked(undefined); event.dataTransfer.setData(DRAG_MIME, spec.type); event.dataTransfer.effectAllowed = 'copy'; }}
+                onClick={() => setPicked(spec.type)}
+                onBlur={() => setPicked(undefined)}
+                onDoubleClick={() => insert(spec.type)}
+                onKeyDown={event => {
+                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  if (!event.repeat) insert(spec.type);
+                }}
+                title={`${t(spec.description[0], spec.description[1])} · ${t('双击或按 Enter 插入', 'Double-click or press Enter to insert')}`}
               >
                 <span className="kf-palette-name">{spec.type === 'key' ? t('按键 / 快捷键', 'Key / shortcut') : t(spec.label[0], spec.label[1])}</span>
                 <span className="kf-palette-type">{spec.type}</span>

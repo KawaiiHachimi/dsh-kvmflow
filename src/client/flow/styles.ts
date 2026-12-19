@@ -67,6 +67,7 @@ export const FLOW_CSS = `
 .kf-palette-head { font-size: 10.5px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--kf-cat); font-weight: 650; margin: 6px 2px 1px; }
 .kf-palette-item { appearance: none; text-align: left; border: 1px solid var(--dsw-alias-border-l1); border-left: 3px solid var(--kf-cat); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); border-radius: 7px; padding: 5px 8px; cursor: grab; display: flex; flex-direction: column; gap: 0; font: inherit; }
 .kf-palette-item:active { cursor: grabbing; }
+.kf-palette-item[aria-pressed='true'] { border-color: color-mix(in srgb, var(--kf-cat) 70%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--kf-cat) 10%, var(--dsw-alias-bg-layer-2)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--kf-cat) 30%, transparent); }
 @media (hover: hover) { .kf-palette-item:hover { border-color: color-mix(in srgb, var(--kf-cat) 55%, var(--dsw-alias-border-l1)); border-left-color: var(--kf-cat); } }
 .kf-palette-name { font-size: 12px; font-weight: 600; }
 .kf-palette-type { font-size: 10px; color: var(--dsw-alias-label-secondary); font-family: var(--ds-font-family-code, ui-monospace, monospace); }

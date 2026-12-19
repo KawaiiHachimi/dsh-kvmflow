@@ -149,6 +149,9 @@ function labelStyle(x: number, y: number, rects: readonly Rect[]): CSSProperties
     if (end <= x) left = Math.max(left, end + gutter);
     if (rect.x >= x) right = Math.min(right, rect.x - gutter);
   }
+  // The same label is always printed beside the source port. Avoid drawing
+  // an empty duplicate pill when not even one character and its padding fit.
+  if (right - left < 26) return { display: 'none' };
   let shift = '-50%';
   if (Number.isFinite(left)) shift = `max(${shift}, ${left - x}px)`;
   if (Number.isFinite(right)) shift = `min(${shift}, calc(${right - x}px - 100%))`;

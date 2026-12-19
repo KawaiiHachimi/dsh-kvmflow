@@ -115,10 +115,10 @@
 .kvmflow-rec-list-item.selected { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-1)); }
 .kvmflow-rec-list-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .kvmflow-rec-list-name { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.kvmflow-mode-tabs { display: inline-flex; gap: 3px; padding: 2px; border: 0; border-radius: 7px; background: var(--dsw-alias-bg-layer-2); margin-bottom: 9px; }
-.kvmflow-mode-tab { appearance: none; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11.5px; line-height: 1; padding: 5px 9px; border-radius: 5px; cursor: pointer; }
-.kvmflow-mode-tab:hover { color: var(--dsw-alias-label-primary); }
-.kvmflow-mode-tab.active { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-weight: 600; box-shadow: 0 1px 2px color-mix(in srgb, #000 12%, transparent); }
+.kvmflow-mode-tabs, .kvmflow-rec-filters { display: inline-flex; align-self: flex-start; gap: 3px; padding: 2px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-layer-2); }
+.kvmflow-mode-tab, .kvmflow-rec-filter { appearance: none; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11.5px; line-height: 1; padding: 5px 9px; border-radius: 5px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+.kvmflow-mode-tab:hover, .kvmflow-rec-filter:hover { color: var(--dsw-alias-label-primary); }
+.kvmflow-mode-tab.active, .kvmflow-rec-filter.active { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-weight: 600; box-shadow: 0 1px 2px color-mix(in srgb, #000 12%, transparent); }
 .kvmflow-smart-banner { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 8px 9px; background: var(--dsw-alias-bg-layer-2); display: flex; flex-direction: column; gap: 5px; }
 .kvmflow-smart-banner.warn { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 50%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, var(--dsw-alias-bg-layer-1)); }
 .kvmflow-smart-banner.err { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 6%, var(--dsw-alias-bg-layer-1)); }

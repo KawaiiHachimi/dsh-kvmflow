@@ -111,27 +111,34 @@ function EditorInner(props: FlowEditorProps): ReactNode {
       ...(spec?.action ? { verify: ['task', 'click', 'text'].includes(type) ? { mode: 'vision', prompt: '' } : { mode: 'none' } } : {}),
     };
     const nodes = { ...current.nodes, [id]: node };
-    // Clicking a palette item while a node is selected continues from it:
-    // the selected node's first free forward port now leads to the new node.
+    // A drop places an independent node. Only double-click / Enter splices.
     const anchorId = point === undefined ? selected : undefined;
     if (anchorId !== undefined && nodes[anchorId] !== undefined) {
       const anchor = nodes[anchorId];
       const ports = portsFor(catalog.get(anchor.type), anchor.config);
       const free = ports.find(port => port.kind !== 'error' && anchor.next[port.name] === undefined);
       const port = free?.name ?? forwardPort(ports);
-      if (port !== undefined) {
-        const previousTarget = anchor.next[port];
-        const own = forwardPort(portsFor(spec, config));
-        if (previousTarget !== undefined && own !== undefined) node.next[own] = previousTarget;
-        nodes[anchorId] = { ...anchor, next: { ...anchor.next, [port]: id } };
+      if (port === undefined) {
+        notify(t('选中节点没有可用出口。请拖到画布上单独放置。', 'The selected node has no outgoing port. Drag onto the canvas to place a separate node.'), 'warn');
+        return;
       }
+      const previousTarget = anchor.next[port];
+      if (previousTarget !== undefined) {
+        const own = forwardPort(portsFor(spec, config));
+        if (own === undefined) {
+          notify(t('插入会断开已有连线，未添加节点。请拖到画布上单独放置。', 'Insertion would break an existing connection. Drag onto the canvas to place a separate node instead.'), 'warn');
+          return;
+        }
+        node.next[own] = previousTarget;
+      }
+      nodes[anchorId] = { ...anchor, next: { ...anchor.next, [port]: id } };
     }
     const nextDoc = { ...current, nodes, start: current.start === '' ? id : current.start };
     const where = point ?? placeAfter(anchorId === undefined ? undefined : latest.current.positions[anchorId], latest.current.positions);
     edit(nextDoc, { ...latest.current.positions, [id]: where });
     setSelected(id);
     setInspectorOpen(true);
-  }, [catalog, edit, latest, props.workflows, selected, t, workflowId]);
+  }, [catalog, edit, latest, notify, props.workflows, selected, t, workflowId]);
 
   const updateNode = useCallback((id: string, node: FlowNodeDoc) => {
     const current = latest.current.doc;

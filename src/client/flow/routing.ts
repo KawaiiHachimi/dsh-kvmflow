@@ -134,12 +134,14 @@ function simplify(points: readonly Point[]): Point[] {
   const out: Point[] = [];
   for (const point of points) {
     const prev = out[out.length - 1];
-    if (prev !== undefined && Math.abs(prev.x - point.x) < 0.5 && Math.abs(prev.y - point.y) < 0.5) continue;
+    // Orthogonal turns share an exact coordinate. Do not drop a fractional
+    // end segment: the last point also sets the arrowhead's direction.
+    if (prev !== undefined && prev.x === point.x && prev.y === point.y) continue;
     if (out.length >= 2) {
       const a = out[out.length - 2];
       const b = out[out.length - 1];
-      const sameX = Math.abs(a.x - b.x) < 0.5 && Math.abs(b.x - point.x) < 0.5;
-      const sameY = Math.abs(a.y - b.y) < 0.5 && Math.abs(b.y - point.y) < 0.5;
+      const sameX = a.x === b.x && b.x === point.x;
+      const sameY = a.y === b.y && b.y === point.y;
       if (sameX || sameY) {
         out[out.length - 1] = point;
         continue;
@@ -209,9 +211,13 @@ export function routeEdge(input: RouteInput): RouteResult {
   const laneShift = (lane % 2 === 0 ? 1 : -1) * Math.ceil(lane / 2) * LANE_STEP;
   const corridorShift = lane * DETOUR_ROW_STEP;
 
-  const sx = sourceX + STUB;
-  const tx = targetX - STUB;
-  const isBackEdge = sourceId === targetId || sx > tx;
+  // Direction comes from the handles, not from the space left after stubs.
+  // Leave the middle third for turns and parallel lanes in a narrow gap.
+  const gap = targetX - sourceX;
+  const isBackEdge = sourceId === targetId || gap < 0 || (gap === 0 && sourceY === targetY);
+  const stub = isBackEdge ? STUB : Math.min(STUB, gap / 3);
+  const sx = sourceX + stub;
+  const tx = targetX - stub;
 
   const others = rects
     .filter(rect => rect.id !== sourceId && rect.id !== targetId)
@@ -219,29 +225,55 @@ export function routeEdge(input: RouteInput): RouteResult {
 
   if (!isBackEdge) {
     const middle = (sx + tx) / 2;
-    const siblings = targetX - sourceX <= NODE_WIDTH ? input.siblings : undefined;
+    const siblings = gap > 0 && gap <= NODE_WIDTH ? input.siblings : undefined;
     let midX = Math.max(sx, Math.min(tx, middle + laneShift));
     if (siblings && siblings.count > 1) {
       // Turn the inner branch first, so a vertical leg never cuts across a sibling's outgoing stem.
       const rank = targetY <= sourceY ? siblings.index : siblings.count - 1 - siblings.index;
       midX = middle + rank * Math.min(LANE_STEP, (tx - middle) / (siblings.count - 1));
     }
-    const direct = simplify([
+    const through = (x: number) => simplify([
       { x: sourceX, y: sourceY },
-      { x: midX, y: sourceY },
-      { x: midX, y: targetY },
+      { x, y: sourceY },
+      { x, y: targetY },
       { x: targetX, y: targetY },
     ]);
-    if (!polylineHitsAny(direct, others)) {
+    // A nearby card's clearance may cover one lane but leave another open.
+    for (const turn of stub < STUB ? [midX, sx, tx] : [midX]) {
+      const direct = through(turn);
+      if (polylineHitsAny(direct, others)) continue;
       // The incoming segment is shared. Keep each short branch's label on its own stem.
-      const label = siblings ? { x: (sourceX + midX) / 2, y: sourceY } : labelPoint(direct);
-      return { path: roundedPolylinePath(direct), labelX: label.x, labelY: label.y, points: direct, detoured: false };
+      const label = siblings ? { x: (sourceX + turn) / 2, y: sourceY } : labelPoint(direct);
+      return { path: roundedPolylinePath(direct), labelX: label.x, labelY: label.y, points: direct, detoured: turn !== midX };
     }
 
     // Direct path hits an intermediate node: detour above or below all nodes in the horizontal span.
     const spanMinX = Math.min(sx, tx);
     const spanMaxX = Math.max(sx, tx);
     const spanObstacles = others.filter(rect => rect.x + rect.width > spanMinX && rect.x < spanMaxX);
+    // With vertically stacked cards, an obstacle can block *both* vertical
+    // legs. Moving only the horizontal corridor above/below it cannot help.
+    if (stub < STUB && sourceY !== targetY) {
+      const blockers = spanObstacles.filter(r => r.y < Math.max(sourceY, targetY) && r.y + r.height > Math.min(sourceY, targetY));
+      if (blockers.length) {
+        const left = Math.min(...blockers.map(r => r.x));
+        const right = Math.max(...blockers.map(r => r.x + r.width));
+        const top = Math.min(...blockers.map(r => r.y));
+        const bottom = Math.max(...blockers.map(r => r.y + r.height));
+        const [entry, exit] = sourceY < targetY ? [top, bottom] : [bottom, top];
+        const around = [
+          [{ x: sourceX, y: sourceY }, { x: right, y: sourceY }, { x: right, y: exit },
+            { x: tx, y: exit }, { x: tx, y: targetY }, { x: targetX, y: targetY }],
+          [{ x: sourceX, y: sourceY }, { x: sx, y: sourceY }, { x: sx, y: entry },
+            { x: left, y: entry }, { x: left, y: targetY }, { x: targetX, y: targetY }],
+        ].map(simplify).sort((a,b) => polylineLength(a) - polylineLength(b));
+        const side = around.find(path => !polylineHitsAny(path, others) && !polylineHitsAny(path, rects));
+        if (side) {
+          const label = labelPoint(side);
+          return { path: roundedPolylinePath(side), labelX: label.x, labelY: label.y, points: side, detoured: true };
+        }
+      }
+    }
     const topY = Math.min(...spanObstacles.map(rect => rect.y), Math.min(sourceY, targetY) - CLEARANCE) - corridorShift;
     const bottomY = Math.max(...spanObstacles.map(rect => rect.y + rect.height), Math.max(sourceY, targetY) + CLEARANCE) + corridorShift;
 

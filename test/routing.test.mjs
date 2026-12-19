@@ -24,10 +24,62 @@ test('routeEdge: keeps a clean direct path when no intermediate card is in the w
   assert.match(res.path, /^M /);
 });
 
+test('routeEdge: forward handles stay monotone across the old 48px cutoff, even after label spacing', () => {
+  const rects = ['branch', 'task', 'end'].map((id, i) => ({ id, x: i * 320, y: i * 20, width: 224, height: 120 }));
+  const moves = spaceLongLabels(rects, [{ source: 'branch', target: 'task', width: 110 }]);
+  const placed = rects.map(rect => ({...rect, ...moves[rect.id]}));
+  const sourceX = placed[1].x + placed[1].width + 8.5;
+  const gapAfterSpacing = placed[2].x - 4.5 - sourceX;
+  assert.equal(gapAfterSpacing, 35);
+  for (const gap of [0.25, 12, gapAfterSpacing, 45, 47.5, 48, 48.5, 58, 96]) {
+    const targetX = sourceX + gap;
+    for (const lane of [0, 1, 4]) for (const targetY of [75, 110, 130]) {
+      const route = routeEdge({sourceId: 'task', targetId: 'end', sourceX, sourceY: 110,
+        targetX, targetY, rects: placed, lane});
+      assert.equal(route.detoured, false, `gap=${gap} lane=${lane}`);
+      assert.deepEqual(route.points[0], {x: sourceX, y: 110});
+      assert.deepEqual(route.points.at(-1), {x: targetX, y: targetY});
+      assert.ok(route.points.length <= 4);
+      assert.ok(route.points.every((p, i, a) => !i || p.x >= a[i - 1].x));
+      assert.ok(route.points.at(-2).x < targetX, 'arrow approaches from the left');
+    }
+  }
+});
+
+test('routeEdge: aligned handles use a vertical line, self-loops and coincident endpoints stay visible', () => {
+  const base = { sourceId: 'a', targetId: 'b', sourceX: 224, sourceY: 40, targetX: 224, targetY: 130, rects: [] };
+  assert.deepEqual(routeEdge(base).points, [{x: 224, y: 40}, {x: 224, y: 130}]);
+  assert.ok(routeEdge({...base, targetY: 40}).points.length > 2);
+  const loop = routeEdge({...base, targetId: 'a', targetX: 0, targetY: 60,
+    rects: [{id:'a', x:0, y:0, width:224, height:120}]});
+  assert.ok(loop.detoured && loop.points.some(p => p.y < 0 || p.y > 120));
+});
+
+test('routeEdge: a blocked short bend uses a free lane instead of crossing the obstacle', () => {
+  const route = routeEdge({sourceId:'a', targetId:'b', sourceX:0, sourceY:0, targetX:36, targetY:200,
+    rects:[{ id:'mid', x:34, y:60, width:224, height:80 }]});
+  assert.ok(route.points.some(p => p.y === 200 && p.x <= 16), 'vertical segment stays outside padded card');
+  assert.ok(route.points.every((p,i,a) => !i || p.x >= a[i-1].x));
+});
+
+test('routeEdge: a card blocking the entire short vertical corridor is bypassed on the side', () => {
+  for (const gap of [0, 35]) for (const [sourceY, targetY] of [[0, 300], [300, 0]]) {
+    const rects = [
+      { id:'a', x:-224, y:sourceY-50, width:224, height:100 },
+      { id:'b', x:gap, y:targetY-50, width:224, height:100 },
+      { id:'mid', x:-70, y:100, width:224, height:100 },
+    ];
+    const route = routeEdge({sourceId:'a', targetId:'b', sourceX:0, sourceY, targetX:gap, targetY, rects});
+    assert.ok(route.detoured);
+    const throughMiddle = route.points.filter((p,i,a) => i && Math.min(a[i-1].y,p.y) < 150 && Math.max(a[i-1].y,p.y) > 150);
+    assert.equal(throughMiddle.length, 1);
+    assert.ok(throughMiddle[0].x <= -88 || throughMiddle[0].x >= 172);
+  }
+});
+
 test('routeEdge: short sibling branches keep labels on their own stems and turn in port order', () => {
   const sourceX = 224;
-  const targetX = 320;
-  for (const targetY of [20, 160]) {
+  for (const targetX of [236, 259, 272, 320]) for (const targetY of [20, 160]) {
     const turns = [60, 78, 96].map((sourceY, index) => {
       const route = routeEdge({ sourceId: 'find', targetId: 'done', sourceX, sourceY, targetX, targetY,
         rects: [], lane: index + 4, siblings: { index, count: 3 } });

@@ -207,6 +207,16 @@ plugin.apply(ctx);
 const root = createRoot(document.getElementById('root'));
 const settle = async (ms = 60) => { await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)); }); };
 const click = async node => { await act(async () => { node.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); }); await settle(); };
+const doubleClick = async node => {
+  await click(node);
+  await click(node);
+  await act(async () => { node.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true })); });
+  await settle();
+};
+const pressKey = async (node, key) => {
+  await act(async () => { node.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })); });
+  await settle();
+};
 const byText = (selector, text) => [...document.querySelectorAll(selector)].find(node => node.textContent.trim().includes(text));
 const errors = [];
 const originalError = console.error;
@@ -285,19 +295,61 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   const saved = await store.loadFlow(workflowId);
   assert.equal(saved.nodes.begin.name, '桌面就绪？', 'inspector edit was autosaved');
 
-  // Clicking a palette item while a node is selected appends after it.
+  // A single click only selects a palette item; it must not mutate the canvas.
   const before = Object.keys(saved.nodes).length;
-  await click([...document.querySelectorAll('.kf-palette-item')].find(item => item.textContent.includes('vision_classify')));
+  const canvasCount = () => document.querySelectorAll('.kf-workspace .react-flow__node').length;
+  const insertCalls = calls.length;
+  const classifyItem = [...document.querySelectorAll('.kf-palette-item')].find(item => item.textContent.includes('vision_classify'));
+  await click(classifyItem);
+  assert.equal(classifyItem.getAttribute('aria-pressed'), 'true');
+  assert.equal(canvasCount(), before);
+  assert.ok(byText('.kf-palette-hint', '只放置，不连线'));
+  await settle(950);
+  const wroteGraph = () => calls.slice(insertCalls).some(([method]) => method === 'flow.save' || method === 'flow.layout');
+  assert.equal(wroteGraph(), false, 'selection does not enqueue an autosave');
+  // Both ordinary outputs of begin are occupied. An end cannot forward to the old target.
+  const endItem = byText('.kf-palette-item', '结束');
+  await doubleClick(endItem);
+  assert.ok(byText('.kvmflow-notice', '插入会断开已有连线'));
+  assert.equal(canvasCount(), before);
+  await settle(950);
+  assert.equal(wroteGraph(), false, 'a rejected insertion cannot change saved edges or layout');
+  assert.deepEqual((await store.loadFlow(workflowId)).nodes, saved.nodes);
+
+  // Dropping a terminal node is safe: it does not splice the selected node's connections.
+  const data = new Map();
+  const transfer = { setData: (key, value) => data.set(key, value), getData: key => data.get(key) ?? '' };
+  const drag = async (node, type) => act(async () => {
+    const event = new dom.window.MouseEvent(type, {bubbles:true, cancelable:true, clientX:640, clientY:300});
+    Object.defineProperty(event, 'dataTransfer', {value:transfer});
+    node.dispatchEvent(event);
+  });
+  await drag(endItem, 'dragstart');
+  await drag(document.querySelector('.kf-canvas'), 'drop');
+  await settle(950);
+  const dropped = await store.loadFlow(workflowId);
+  assert.equal(Object.keys(dropped.nodes).length, before + 1);
+  assert.deepEqual(dropped.nodes.begin.next, saved.nodes.begin.next);
+  await doubleClick(classifyItem);
+  assert.ok(byText('.kvmflow-notice', '选中节点没有可用出口'));
+  assert.equal(canvasCount(), before + 1);
+  await click(document.querySelector('.kf-toolbar-actions button[aria-label="撤销"]'));
+  await settle(450);
+  await click(document.querySelector('.kf-workspace .react-flow__node[data-id="begin"]'));
+  // Double-clicking inserts; with a canvas node selected, it appends after it.
+  await doubleClick(classifyItem);
+  assert.equal(classifyItem.getAttribute('aria-pressed'), 'false');
   await settle(1200);
   const grown = await store.loadFlow(workflowId);
   assert.equal(Object.keys(grown.nodes).length, before + 1, 'a node was added and saved');
   const classify = Object.values(grown.nodes).find(node => node.type === 'vision_classify');
   assert.ok(classify, 'vision_classify node exists');
+  assert.ok(Object.values(classify.next).includes(saved.nodes.begin.next.true), 'insertion keeps the previous successor');
   assert.ok(Object.values(grown.nodes.begin.next).includes(classify.id) || grown.nodes.begin.next.true === classify.id || grown.nodes.begin.next.false === classify.id, 'connected after the selected node');
   assert.ok(byText('.kf-inspector-kind', '状态判断'), 'new node selected in inspector');
 
   // Target clicks require a visible control and a result, with no default coordinates.
-  await click(byText('.kf-palette-item', 'click'));
+  await doubleClick(byText('.kf-palette-item', 'click'));
   assert.equal(document.querySelector('select[aria-label="点击方式"]').value, 'target');
   const edit = async (selector, value) => {
     const input = document.querySelector('.kf-inspector ' + selector);
@@ -321,7 +373,10 @@ test('workflows tab renders the canvas, edits through the inspector and autosave
   const palette = [...document.querySelectorAll('.kf-palette details')];
   assert.equal(palette.length, 3);
   assert.equal(palette[2].open, false, 'advanced tools collapsed by default');
-  await click(byText('.kf-palette-item', '任务步骤'));
+  const taskItem = byText('.kf-palette-item', '任务步骤');
+  await click(taskItem);
+  assert.equal(taskItem.getAttribute('aria-pressed'), 'true');
+  await pressKey(taskItem, 'Enter');
   assert.ok(byText('.kf-inspector-kind', '任务步骤'));
   await edit('input[placeholder*="卸载"]', '应用菜单');
   await click(byText('.kf-inspector .kf-check', '仅导航').querySelector('input'));
@@ -1190,9 +1245,11 @@ test('live tab AI smart recording starts, guides, takes over/hands back, and sto
   const engine = document.querySelector('select[aria-label="录制方式"]');
   assert.deepEqual([...engine.options].map(option=>option.value), ['cua','panel','session']);
   assert.equal(engine.value,'cua');
-  assert.ok(document.querySelector('.kvmflow-mode-tabs'));
+  const modesBar = document.querySelector('.kvmflow-mode-tabs');
+  assert.deepEqual([...modesBar.children].map(button => button.textContent), ['AI 录制', '人工录制']);
+  assert.equal(getComputedStyle(modesBar).alignSelf, 'flex-start', 'mode switch does not stretch across the column');
   const modeBarCss = [...document.querySelectorAll('.kvmflow-root style')].map(style=>style.textContent).join('\n');
-  assert.match(modeBarCss, /\.kvmflow-mode-tabs\s*\{[^}]*border:\s*0;[^}]*background:\s*var\(--dsw-alias-bg-layer-2\)/,'AI and manual recording share a shaded strip without an outline');
+  assert.match(modeBarCss, /\.kvmflow-mode-tabs, \.kvmflow-rec-filters\s*\{[^}]*border:\s*1px solid var\(--dsw-alias-border-l1\)/);
   assert.equal(document.querySelector('.kvmflow-ai-start details'),null,'recording options are not folded under Advanced');
   assert.ok([...document.querySelectorAll('.kvmflow-ai-start label')].some(node=>node.textContent.includes('录制名称')),'recording name is directly visible');
   const nameInput = [...document.querySelectorAll('.kvmflow-card input')].find(input => (input.getAttribute('placeholder') ?? '').includes('关闭系统自动更新'));
